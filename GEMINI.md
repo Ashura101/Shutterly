@@ -22,3 +22,6 @@ Run after any relevant code edit before finishing:
 - Allowed imports & native packages: `docs/MODULE_BOUNDARIES.md`
 - Technical decisions (ADRs): `docs/DECISIONS.md`
 - Active milestone checklists: `docs/roadmap/`
+
+## User Shorthand Commands
+- **`cpo` (Commit, Push & Open PR):** Stage and commit all current changes with a concise descriptive commit message, push the working branch to `origin` (branching from updated `origin/main` if currently on `main`), and open a GitHub PR targeting `main` via `gh pr create` (or report/update the existing open PR if one already exists for the branch).
