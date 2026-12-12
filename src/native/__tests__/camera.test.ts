@@ -1,4 +1,5 @@
 import {
+  addAudioInputsListener,
   addBurstCaptureListener,
   addCameraStateListener,
   addDeviceOrientationListener,
@@ -8,6 +9,7 @@ import {
   addShutterListener,
   addVideoRecordingListener,
   addZoomChangedListener,
+  applyProPreset,
   cancelCameraFocus,
   capturePhoto,
   captureSmokePhoto,
@@ -21,23 +23,31 @@ import {
   clampShutterSpeedNs,
   clampZebraThreshold,
   clampZoomRatio,
+  deleteProPreset,
   focusCameraAtPoint,
+  getAudioInputs,
   getBurstCaptureStatus,
   getCameraCapabilities,
   getCameraPreferences,
   getMonitoringConfig,
   getProControlState,
+  getProPresets,
   getStillCaptureConfig,
   getSupportedStillResolutions,
+  getVideoConfig,
   getVideoRecordingStatus,
   isNativeCameraAvailable,
   normalizeCameraCapabilityMatrix,
   normalizeHistogramUpdatedEvent,
   normalizeMonitoringStatus,
   pauseVideoRecording,
+  renameProPreset,
   resetMonitoringConfig,
   resetProControls,
+  resetVideoConfig,
   resumeVideoRecording,
+  saveCurrentAsProPreset,
+  saveProPreset,
   selectManualLens,
   setCameraAspectRatio,
   setCameraExposureCompensation,
@@ -45,8 +55,10 @@ import {
   setCameraLinearZoom,
   setCameraZoomRatio,
   setMonitoringConfig,
+  setPreferredAudioInput,
   setProControls,
   setStillCaptureConfig,
+  setVideoConfig,
   startBurstCapture,
   startCameraPreview,
   startDeviceOrientationUpdates,
@@ -59,6 +71,7 @@ import {
 } from '../camera';
 import { NativeBridgeUnavailableError } from '../diagnostics';
 import type {
+  AudioInputsSnapshotPayload,
   BurstCaptureEventPayload,
   CameraCapabilityMatrixPayload,
   CameraStateChangedEventPayload,
@@ -475,6 +488,280 @@ function createFakeSpec(
       isFixedFocus: false,
     }),
     onHistogramUpdated: jest.fn().mockReturnValue({ remove: jest.fn() }),
+    getVideoConfig: jest.fn().mockResolvedValue({
+      cameraId: '0',
+      resolution: '4K',
+      fps: 30,
+      stabilizationMode: 'EIS',
+      codec: 'H264',
+      bitrateTier: 'STANDARD',
+      targetBitrateBps: 45000000,
+      hdrMode: 'SDR',
+      audioInputId: 'auto',
+      supportedResolutions: ['720P', '1080P', '4K'],
+      supportedFrameRates: [24, 30, 60],
+      supportedStabilizationModes: ['OFF', 'EIS', 'OIS', 'OIS_EIS'],
+      supportedCodecs: ['H264', 'HEVC'],
+      supportedHdrModes: ['SDR', 'HLG10'],
+    }),
+    setVideoConfig: jest.fn().mockResolvedValue({
+      cameraId: '0',
+      resolution: '4K',
+      fps: 60,
+      stabilizationMode: 'OIS_EIS',
+      codec: 'HEVC',
+      bitrateTier: 'HIGH',
+      targetBitrateBps: 74587500,
+      hdrMode: 'HLG10',
+      audioInputId: 'device_42',
+      supportedResolutions: ['720P', '1080P', '4K'],
+      supportedFrameRates: [24, 30, 60],
+      supportedStabilizationModes: ['OFF', 'EIS', 'OIS', 'OIS_EIS'],
+      supportedCodecs: ['H264', 'HEVC'],
+      supportedHdrModes: ['SDR', 'HLG10'],
+    }),
+    resetVideoConfig: jest.fn().mockResolvedValue({
+      cameraId: '0',
+      resolution: '4K',
+      fps: 30,
+      stabilizationMode: 'EIS',
+      codec: 'H264',
+      bitrateTier: 'STANDARD',
+      targetBitrateBps: 45000000,
+      hdrMode: 'SDR',
+      audioInputId: 'auto',
+      supportedResolutions: ['720P', '1080P', '4K'],
+      supportedFrameRates: [24, 30, 60],
+      supportedStabilizationModes: ['OFF', 'EIS', 'OIS', 'OIS_EIS'],
+      supportedCodecs: ['H264', 'HEVC'],
+      supportedHdrModes: ['SDR', 'HLG10'],
+    }),
+    getAudioInputs: jest.fn().mockResolvedValue({
+      devices: [
+        {
+          id: 'builtin',
+          deviceId: 1,
+          name: 'Built-in Mic',
+          type: 'BUILTIN',
+          isExternal: false,
+          isDefault: true,
+          sampleRates: [48000],
+          channelCounts: [2],
+        },
+      ],
+      selectedInputId: 'auto',
+      activeInputId: 'builtin',
+      activeInputType: 'BUILTIN',
+      activeInputName: 'Built-in Mic',
+      hasExternalMic: false,
+      fallbackToBuiltin: false,
+      timestampMs: 100,
+    }),
+    setPreferredAudioInput: jest.fn().mockResolvedValue({
+      devices: [
+        {
+          id: 'device_42',
+          deviceId: 42,
+          name: 'USB-C Mic',
+          type: 'USB',
+          isExternal: true,
+          isDefault: false,
+          sampleRates: [48000],
+          channelCounts: [1],
+        },
+      ],
+      selectedInputId: 'device_42',
+      activeInputId: 'device_42',
+      activeInputType: 'USB',
+      activeInputName: 'USB-C Mic',
+      hasExternalMic: true,
+      fallbackToBuiltin: false,
+      timestampMs: 200,
+    }),
+    onAudioInputsChanged: jest.fn().mockReturnValue({ remove: jest.fn() }),
+    getProPresets: jest.fn().mockResolvedValue([
+      {
+        id: 'preset_1',
+        name: 'Cinema 4K',
+        createdAtMs: 100,
+        updatedAtMs: 200,
+        cameraSettings: {
+          cameraId: '0',
+          lensFacing: 'BACK',
+          zoomRatio: 1.0,
+          aspectRatio: '4:3',
+          captureFormat: 'JPEG_RAW',
+          proPhotoMode: true,
+          fullResolution: true,
+          isoMode: 'MANUAL',
+          manualIso: 200,
+          shutterMode: 'AUTO',
+          focusMode: 'AUTO',
+          wbMode: 'AUTO',
+          exposureCompensationIndex: 0,
+        },
+        videoSettings: {
+          resolution: '4K',
+          fps: 24,
+          stabilizationMode: 'OIS_EIS',
+          codec: 'HEVC',
+          bitrateTier: 'PRO',
+          hdrMode: 'HLG10',
+          audioInputId: 'auto',
+        },
+      },
+    ]),
+    saveProPreset: jest.fn().mockResolvedValue({
+      id: 'preset_2',
+      name: 'Night Raw',
+      createdAtMs: 300,
+      updatedAtMs: 300,
+      cameraSettings: {
+        lensFacing: 'BACK',
+        aspectRatio: '4:3',
+        captureFormat: 'RAW',
+        proPhotoMode: true,
+        fullResolution: true,
+        isoMode: 'AUTO',
+        shutterMode: 'AUTO',
+        focusMode: 'AUTO',
+        wbMode: 'AUTO',
+        exposureCompensationIndex: 0,
+      },
+      videoSettings: {
+        resolution: '4K',
+        fps: 30,
+        stabilizationMode: 'EIS',
+        codec: 'H264',
+        bitrateTier: 'STANDARD',
+        hdrMode: 'SDR',
+        audioInputId: 'auto',
+      },
+    }),
+    saveCurrentAsProPreset: jest.fn().mockResolvedValue({
+      id: 'preset_3',
+      name: 'Current Snap',
+      createdAtMs: 400,
+      updatedAtMs: 400,
+      cameraSettings: {
+        lensFacing: 'BACK',
+        aspectRatio: '4:3',
+        captureFormat: 'JPEG',
+        proPhotoMode: false,
+        fullResolution: false,
+        isoMode: 'AUTO',
+        shutterMode: 'AUTO',
+        focusMode: 'AUTO',
+        wbMode: 'AUTO',
+        exposureCompensationIndex: 0,
+      },
+      videoSettings: {
+        resolution: '4K',
+        fps: 30,
+        stabilizationMode: 'EIS',
+        codec: 'H264',
+        bitrateTier: 'STANDARD',
+        hdrMode: 'SDR',
+        audioInputId: 'auto',
+      },
+    }),
+    applyProPreset: jest.fn().mockResolvedValue({
+      preset: {
+        id: 'preset_1',
+        name: 'Cinema 4K',
+        createdAtMs: 100,
+        updatedAtMs: 200,
+        cameraSettings: {
+          lensFacing: 'BACK',
+          aspectRatio: '4:3',
+          captureFormat: 'JPEG_RAW',
+          proPhotoMode: true,
+          fullResolution: true,
+          isoMode: 'MANUAL',
+          manualIso: 200,
+          shutterMode: 'AUTO',
+          focusMode: 'AUTO',
+          wbMode: 'AUTO',
+          exposureCompensationIndex: 0,
+        },
+        videoSettings: {
+          resolution: '4K',
+          fps: 24,
+          stabilizationMode: 'OIS_EIS',
+          codec: 'HEVC',
+          bitrateTier: 'PRO',
+          hdrMode: 'HLG10',
+          audioInputId: 'auto',
+        },
+      },
+      proControls: {
+        cameraId: '0',
+        isoMode: 'MANUAL',
+        manualIso: 200,
+        shutterMode: 'AUTO',
+        focusMode: 'AUTO',
+        wbMode: 'AUTO',
+        afLocked: false,
+        aeLocked: false,
+        isFixedFocus: false,
+        isManualSensorSupported: true,
+        isManualFocusSupported: true,
+        isManualWhiteBalanceSupported: true,
+        isAfLockSupported: true,
+        isAeLockSupported: true,
+      },
+      stillConfig: {
+        format: 'JPEG_RAW',
+        proPhotoMode: true,
+        fullResolution: true,
+        aspectRatio: '4:3',
+        requiresFullResStillBinding: true,
+      },
+      videoConfig: {
+        cameraId: '0',
+        resolution: '4K',
+        fps: 24,
+        stabilizationMode: 'OIS_EIS',
+        codec: 'HEVC',
+        bitrateTier: 'PRO',
+        targetBitrateBps: 90000000,
+        hdrMode: 'HLG10',
+        audioInputId: 'auto',
+        supportedResolutions: ['720P', '1080P', '4K'],
+        supportedFrameRates: [24, 30, 60],
+        supportedStabilizationModes: ['OFF', 'EIS', 'OIS', 'OIS_EIS'],
+        supportedCodecs: ['H264', 'HEVC'],
+        supportedHdrModes: ['SDR', 'HLG10'],
+      },
+    }),
+    renameProPreset: jest.fn().mockResolvedValue({
+      id: 'preset_1',
+      name: 'Renamed',
+      createdAtMs: 100,
+      updatedAtMs: 500,
+      cameraSettings: {
+        lensFacing: 'BACK',
+        aspectRatio: '4:3',
+        captureFormat: 'JPEG',
+        proPhotoMode: false,
+        fullResolution: false,
+        isoMode: 'AUTO',
+        shutterMode: 'AUTO',
+        focusMode: 'AUTO',
+        wbMode: 'AUTO',
+        exposureCompensationIndex: 0,
+      },
+      videoSettings: {
+        resolution: '4K',
+        fps: 30,
+        stabilizationMode: 'EIS',
+        codec: 'H264',
+        bitrateTier: 'STANDARD',
+        hdrMode: 'SDR',
+        audioInputId: 'auto',
+      },
+    }),
+    deleteProPreset: jest.fn().mockResolvedValue(true),
     getConstants: () => ({}),
     ...overrides,
   };
@@ -1349,6 +1636,110 @@ describe('NativeCamera TS wrapper', () => {
     histSub.remove();
     expect(removeHistListener).toHaveBeenCalledTimes(1);
     await expect(getMonitoringConfig(null)).rejects.toThrow(
+      NativeBridgeUnavailableError,
+    );
+  });
+
+  it('delegates advanced video config, audio input routing, and Pro preset CRUD across NativeCamera', async () => {
+    let audioHandler:
+      | ((payload: AudioInputsSnapshotPayload) => void)
+      | undefined;
+    const removeAudioListener = jest.fn();
+    const fakeSpec = createFakeSpec({
+      onAudioInputsChanged: jest.fn().mockImplementation(handler => {
+        audioHandler = handler;
+        return { remove: removeAudioListener };
+      }),
+    });
+
+    const initialVideo = await getVideoConfig(fakeSpec);
+    expect(initialVideo.resolution).toBe('4K');
+    expect(initialVideo.supportedHdrModes).toContain('HLG10');
+
+    const updatedVideo = await setVideoConfig(
+      {
+        resolution: '4K',
+        fps: 60,
+        stabilizationMode: 'OIS_EIS',
+        codec: 'HEVC',
+        bitrateTier: 'HIGH',
+        hdrMode: 'HLG10',
+        audioInputId: ' device_42 ',
+      },
+      fakeSpec,
+    );
+    expect(fakeSpec.setVideoConfig).toHaveBeenCalledWith({
+      resolution: '4K',
+      fps: 60,
+      stabilizationMode: 'OIS_EIS',
+      codec: 'HEVC',
+      bitrateTier: 'HIGH',
+      hdrMode: 'HLG10',
+      audioInputId: 'device_42',
+    });
+    expect(updatedVideo.codec).toBe('HEVC');
+    expect(updatedVideo.hdrMode).toBe('HLG10');
+
+    const resetVideo = await resetVideoConfig(fakeSpec);
+    expect(resetVideo.hdrMode).toBe('SDR');
+
+    const audioInitial = await getAudioInputs(fakeSpec);
+    expect(audioInitial.activeInputType).toBe('BUILTIN');
+    const audioSelected = await setPreferredAudioInput(' device_42 ', fakeSpec);
+    expect(fakeSpec.setPreferredAudioInput).toHaveBeenCalledWith('device_42');
+    expect(audioSelected.hasExternalMic).toBe(true);
+
+    const audioListener = jest.fn();
+    const audioSub = addAudioInputsListener(audioListener, fakeSpec);
+    audioHandler?.({
+      devices: [],
+      selectedInputId: 'device_42',
+      activeInputId: 'builtin',
+      activeInputType: 'BUILTIN',
+      activeInputName: 'Built-in Mic',
+      hasExternalMic: false,
+      fallbackToBuiltin: true,
+      timestampMs: 999,
+    });
+    expect(audioListener).toHaveBeenCalledWith(
+      expect.objectContaining({
+        fallbackToBuiltin: true,
+        activeInputId: 'builtin',
+      }),
+    );
+    audioSub.remove();
+    expect(removeAudioListener).toHaveBeenCalledTimes(1);
+
+    const presets = await getProPresets(fakeSpec);
+    expect(presets).toHaveLength(1);
+    expect(presets[0].name).toBe('Cinema 4K');
+
+    const saved = await saveProPreset({ name: ' Night Raw ' }, fakeSpec);
+    expect(saved.id).toBe('preset_2');
+
+    const savedCurrent = await saveCurrentAsProPreset(
+      ' Current Snap ',
+      fakeSpec,
+    );
+    expect(fakeSpec.saveCurrentAsProPreset).toHaveBeenCalledWith(
+      'Current Snap',
+    );
+    expect(savedCurrent.id).toBe('preset_3');
+
+    const applied = await applyProPreset(' preset_1 ', fakeSpec);
+    expect(applied.proControls.manualIso).toBe(200);
+    expect(applied.videoConfig.hdrMode).toBe('HLG10');
+
+    const renamed = await renameProPreset('preset_1', ' Renamed ', fakeSpec);
+    expect(renamed.name).toBe('Renamed');
+
+    const deleted = await deleteProPreset(' preset_1 ', fakeSpec);
+    expect(deleted).toBe(true);
+
+    await expect(getVideoConfig(null)).rejects.toThrow(
+      NativeBridgeUnavailableError,
+    );
+    await expect(getProPresets(null)).rejects.toThrow(
       NativeBridgeUnavailableError,
     );
   });

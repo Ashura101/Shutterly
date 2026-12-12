@@ -3,6 +3,8 @@ package com.shutterly.bridge.camera
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
+import com.shutterly.camera.AudioInputDeviceInfo
+import com.shutterly.camera.AudioInputsSnapshot
 import com.shutterly.camera.BurstCaptureEvent
 import com.shutterly.camera.BurstCaptureResult
 import com.shutterly.camera.BurstCaptureStatus
@@ -19,6 +21,7 @@ import com.shutterly.camera.MonitoringStatus
 import com.shutterly.camera.PhotoCaptureResult
 import com.shutterly.camera.ProControlState
 import com.shutterly.camera.ProTelemetryEvent
+import com.shutterly.camera.ResolvedVideoConfig
 import com.shutterly.camera.RggbGains
 import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.SmokeCaptureResult
@@ -29,6 +32,9 @@ import com.shutterly.camera.VideoRecordingStatus
 import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.media.CameraPreferences
 import com.shutterly.media.PreservedExifMetadata
+import com.shutterly.media.ProPresetCameraSettings
+import com.shutterly.media.ProPresetVideoSettings
+import com.shutterly.media.ProShootingPreset
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.CameraDeviceCapability
 import com.shutterly.camera.capabilities.CameraExtensionStatus
@@ -351,6 +357,10 @@ class CameraCapabilityMapper(
     status.outputUri?.let { map.putString("outputUri", it) }
     status.errorCode?.let { map.putString("errorCode", it) }
     status.errorMessage?.let { map.putString("errorMessage", it) }
+    status.activeAudioInputId?.let { map.putString("activeAudioInputId", it) }
+    status.activeAudioInputName?.let { map.putString("activeAudioInputName", it) }
+    status.activeAudioInputType?.let { map.putString("activeAudioInputType", it) }
+    map.putBoolean("audioFallbackToBuiltin", status.audioFallbackToBuiltin)
     return map
   }
 
@@ -372,6 +382,10 @@ class CameraCapabilityMapper(
     map.putDouble("recordedAtMs", result.recordedAtMs.toDouble())
     map.putString("cameraId", result.cameraId)
     map.putString("lensFacing", result.lensFacing)
+    result.activeAudioInputId?.let { map.putString("activeAudioInputId", it) }
+    result.activeAudioInputName?.let { map.putString("activeAudioInputName", it) }
+    result.activeAudioInputType?.let { map.putString("activeAudioInputType", it) }
+    map.putBoolean("audioFallbackToBuiltin", result.audioFallbackToBuiltin)
     return map
   }
 
@@ -392,6 +406,10 @@ class CameraCapabilityMapper(
     event.errorCode?.let { map.putString("errorCode", it) }
     event.errorMessage?.let { map.putString("errorMessage", it) }
     map.putDouble("timestampMs", event.timestampMs.toDouble())
+    event.activeAudioInputId?.let { map.putString("activeAudioInputId", it) }
+    event.activeAudioInputName?.let { map.putString("activeAudioInputName", it) }
+    event.activeAudioInputType?.let { map.putString("activeAudioInputType", it) }
+    map.putBoolean("audioFallbackToBuiltin", event.audioFallbackToBuiltin)
     return map
   }
 
@@ -644,6 +662,105 @@ class CameraCapabilityMapper(
     map.putDouble("highlightClippingRatio", event.highlightClippingRatio)
     map.putInt("sampleCount", event.sampleCount)
     map.putDouble("timestampMs", event.timestampMs.toDouble())
+    return map
+  }
+
+  fun toWritableMap(config: ResolvedVideoConfig): WritableMap {
+    val map = mapFactory()
+    config.cameraId?.let { map.putString("cameraId", it) }
+    map.putString("resolution", config.resolution.wireName)
+    map.putInt("fps", config.fps)
+    map.putString("stabilizationMode", config.stabilizationMode.name)
+    map.putString("codec", config.codec.name)
+    map.putString("bitrateTier", config.bitrateTier.name)
+    map.putInt("targetBitrateBps", config.targetBitrateBps)
+    map.putString("hdrMode", config.hdrMode.name)
+    map.putString("audioInputId", config.audioInputId)
+    map.putArray("supportedResolutions", stringArray(config.supportedResolutions.map { it.wireName }))
+    map.putArray("supportedFrameRates", intArray(config.supportedFrameRates))
+    map.putArray(
+        "supportedStabilizationModes",
+        stringArray(config.supportedStabilizationModes.map { it.name }),
+    )
+    map.putArray("supportedCodecs", stringArray(config.supportedCodecs.map { it.name }))
+    map.putArray("supportedHdrModes", stringArray(config.supportedHdrModes.map { it.name }))
+    return map
+  }
+
+  fun toWritableMap(snapshot: AudioInputsSnapshot): WritableMap {
+    val map = mapFactory()
+    val devicesArray = arrayFactory()
+    snapshot.devices.forEach { devicesArray.pushMap(toWritableMap(it)) }
+    map.putArray("devices", devicesArray)
+    map.putString("selectedInputId", snapshot.selectedInputId)
+    map.putString("activeInputId", snapshot.activeInputId)
+    map.putString("activeInputType", snapshot.activeInputType.name)
+    map.putString("activeInputName", snapshot.activeInputName)
+    map.putBoolean("hasExternalMic", snapshot.hasExternalMic)
+    map.putBoolean("fallbackToBuiltin", snapshot.fallbackToBuiltin)
+    map.putDouble("timestampMs", snapshot.timestampMs.toDouble())
+    return map
+  }
+
+  fun toWritableMap(device: AudioInputDeviceInfo): WritableMap {
+    val map = mapFactory()
+    map.putString("id", device.id)
+    device.deviceId?.let { map.putInt("deviceId", it) }
+    map.putString("name", device.name)
+    map.putString("type", device.type.name)
+    map.putBoolean("isExternal", device.isExternal)
+    map.putBoolean("isDefault", device.isDefault)
+    map.putArray("sampleRates", intArray(device.sampleRates))
+    map.putArray("channelCounts", intArray(device.channelCounts))
+    return map
+  }
+
+  fun toWritableMap(preset: ProShootingPreset): WritableMap {
+    val map = mapFactory()
+    map.putString("id", preset.id)
+    map.putString("name", preset.name)
+    map.putDouble("createdAtMs", preset.createdAtMs.toDouble())
+    map.putDouble("updatedAtMs", preset.updatedAtMs.toDouble())
+    map.putMap("cameraSettings", toWritableMap(preset.cameraSettings))
+    map.putMap("videoSettings", toWritableMap(preset.videoSettings))
+    return map
+  }
+
+  fun toWritableArray(presets: List<ProShootingPreset>): WritableArray =
+      arrayFactory().apply { presets.forEach { pushMap(toWritableMap(it)) } }
+
+  fun toWritableMap(cam: ProPresetCameraSettings): WritableMap {
+    val map = mapFactory()
+    cam.cameraId?.let { map.putString("cameraId", it) }
+    map.putString("lensFacing", cam.lensFacing)
+    cam.zoomRatio?.let { map.putDouble("zoomRatio", it.toDouble()) }
+    map.putString("aspectRatio", cam.aspectRatio)
+    map.putString("captureFormat", cam.captureFormat)
+    map.putBoolean("proPhotoMode", cam.proPhotoMode)
+    map.putBoolean("fullResolution", cam.fullResolution)
+    map.putString("isoMode", cam.isoMode)
+    cam.manualIso?.let { map.putInt("manualIso", it) }
+    map.putString("shutterMode", cam.shutterMode)
+    cam.manualShutterSpeedNs?.let { map.putDouble("manualShutterSpeedNs", it.toDouble()) }
+    map.putString("focusMode", cam.focusMode)
+    cam.manualFocusDistanceDiopters?.let {
+      map.putDouble("manualFocusDistanceDiopters", it.toDouble())
+    }
+    map.putString("wbMode", cam.wbMode)
+    cam.colorTemperatureKelvin?.let { map.putInt("colorTemperatureKelvin", it) }
+    map.putInt("exposureCompensationIndex", cam.exposureCompensationIndex)
+    return map
+  }
+
+  fun toWritableMap(vid: ProPresetVideoSettings): WritableMap {
+    val map = mapFactory()
+    map.putString("resolution", vid.resolution)
+    map.putInt("fps", vid.fps)
+    map.putString("stabilizationMode", vid.stabilizationMode)
+    map.putString("codec", vid.codec)
+    map.putString("bitrateTier", vid.bitrateTier)
+    map.putString("hdrMode", vid.hdrMode)
+    map.putString("audioInputId", vid.audioInputId)
     return map
   }
 

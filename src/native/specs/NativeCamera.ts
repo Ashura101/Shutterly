@@ -385,6 +385,7 @@ export type ShutterEventPayload = {
 export type StartVideoRecordingOptionsPayload = {
   enableAudio?: boolean;
   rotationDegrees?: number;
+  audioInputId?: string;
 };
 
 export type VideoRecordingStatusPayload = {
@@ -401,6 +402,10 @@ export type VideoRecordingStatusPayload = {
   outputUri?: string;
   errorCode?: string;
   errorMessage?: string;
+  activeAudioInputId?: string;
+  activeAudioInputName?: string;
+  activeAudioInputType?: string;
+  audioFallbackToBuiltin?: boolean;
 };
 
 export type VideoRecordingResultPayload = {
@@ -420,6 +425,10 @@ export type VideoRecordingResultPayload = {
   recordedAtMs: number;
   cameraId: string;
   lensFacing: string;
+  activeAudioInputId?: string;
+  activeAudioInputName?: string;
+  activeAudioInputType?: string;
+  audioFallbackToBuiltin?: boolean;
 };
 
 export type VideoRecordingEventPayload = {
@@ -438,6 +447,10 @@ export type VideoRecordingEventPayload = {
   errorCode?: string;
   errorMessage?: string;
   timestampMs: number;
+  activeAudioInputId?: string;
+  activeAudioInputName?: string;
+  activeAudioInputType?: string;
+  audioFallbackToBuiltin?: boolean;
 };
 
 export type DeviceOrientationEventPayload = {
@@ -555,6 +568,107 @@ export type HistogramUpdatedEventPayload = {
   timestampMs: number;
 };
 
+export type VideoConfigPatchPayload = {
+  resolution?: string;
+  fps?: number;
+  stabilizationMode?: string;
+  codec?: string;
+  bitrateTier?: string;
+  hdrMode?: string;
+  audioInputId?: string;
+};
+
+export type VideoConfigPayload = {
+  cameraId?: string;
+  resolution: string;
+  fps: number;
+  stabilizationMode: string;
+  codec: string;
+  bitrateTier: string;
+  targetBitrateBps: number;
+  hdrMode: string;
+  audioInputId: string;
+  supportedResolutions: ReadonlyArray<string>;
+  supportedFrameRates: ReadonlyArray<number>;
+  supportedStabilizationModes: ReadonlyArray<string>;
+  supportedCodecs: ReadonlyArray<string>;
+  supportedHdrModes: ReadonlyArray<string>;
+};
+
+export type AudioInputDevicePayload = {
+  id: string;
+  deviceId?: number;
+  name: string;
+  type: string;
+  isExternal: boolean;
+  isDefault: boolean;
+  sampleRates: ReadonlyArray<number>;
+  channelCounts: ReadonlyArray<number>;
+};
+
+export type AudioInputsSnapshotPayload = {
+  devices: ReadonlyArray<AudioInputDevicePayload>;
+  selectedInputId: string;
+  activeInputId: string;
+  activeInputType: string;
+  activeInputName: string;
+  hasExternalMic: boolean;
+  fallbackToBuiltin: boolean;
+  timestampMs: number;
+};
+
+export type ProPresetCameraSettingsPayload = {
+  cameraId?: string;
+  lensFacing: string;
+  zoomRatio?: number;
+  aspectRatio: string;
+  captureFormat: string;
+  proPhotoMode: boolean;
+  fullResolution: boolean;
+  isoMode: string;
+  manualIso?: number;
+  shutterMode: string;
+  manualShutterSpeedNs?: number;
+  focusMode: string;
+  manualFocusDistanceDiopters?: number;
+  wbMode: string;
+  colorTemperatureKelvin?: number;
+  exposureCompensationIndex: number;
+};
+
+export type ProPresetVideoSettingsPayload = {
+  resolution: string;
+  fps: number;
+  stabilizationMode: string;
+  codec: string;
+  bitrateTier: string;
+  hdrMode: string;
+  audioInputId: string;
+};
+
+export type ProShootingPresetPayload = {
+  id: string;
+  name: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  cameraSettings: ProPresetCameraSettingsPayload;
+  videoSettings: ProPresetVideoSettingsPayload;
+};
+
+export type SaveProPresetRequestPayload = {
+  id?: string;
+  name: string;
+  cameraSettings?: ProPresetCameraSettingsPayload;
+  videoSettings?: ProPresetVideoSettingsPayload;
+};
+
+export type ApplyProPresetResultPayload = {
+  preset: ProShootingPresetPayload;
+  proControls: ProControlStatePayload;
+  stillConfig: StillCaptureConfigPayload;
+  videoConfig: VideoConfigPayload;
+};
+
 export interface Spec extends TurboModule {
   getCameraCapabilities(): Promise<CameraCapabilityMatrixPayload>;
   startPreview(
@@ -611,6 +725,22 @@ export interface Spec extends TurboModule {
     patch: MonitoringConfigPatchPayload,
   ): Promise<MonitoringStatusPayload>;
   resetMonitoringConfig(): Promise<MonitoringStatusPayload>;
+  getVideoConfig(): Promise<VideoConfigPayload>;
+  setVideoConfig(patch: VideoConfigPatchPayload): Promise<VideoConfigPayload>;
+  resetVideoConfig(): Promise<VideoConfigPayload>;
+  getAudioInputs(): Promise<AudioInputsSnapshotPayload>;
+  setPreferredAudioInput(inputId: string): Promise<AudioInputsSnapshotPayload>;
+  getProPresets(): Promise<ReadonlyArray<ProShootingPresetPayload>>;
+  saveProPreset(
+    request: SaveProPresetRequestPayload,
+  ): Promise<ProShootingPresetPayload>;
+  saveCurrentAsProPreset(name: string): Promise<ProShootingPresetPayload>;
+  applyProPreset(presetId: string): Promise<ApplyProPresetResultPayload>;
+  renameProPreset(
+    presetId: string,
+    newName: string,
+  ): Promise<ProShootingPresetPayload>;
+  deleteProPreset(presetId: string): Promise<boolean>;
 
   readonly onCameraStateChanged: CodegenTypes.EventEmitter<CameraStateChangedEventPayload>;
   readonly onFocusStateChanged: CodegenTypes.EventEmitter<FocusStateChangedEventPayload>;
@@ -621,6 +751,7 @@ export interface Spec extends TurboModule {
   readonly onProTelemetryChanged: CodegenTypes.EventEmitter<ProTelemetryEventPayload>;
   readonly onBurstCaptureEvent: CodegenTypes.EventEmitter<BurstCaptureEventPayload>;
   readonly onHistogramUpdated: CodegenTypes.EventEmitter<HistogramUpdatedEventPayload>;
+  readonly onAudioInputsChanged: CodegenTypes.EventEmitter<AudioInputsSnapshotPayload>;
 }
 
 export default TurboModuleRegistry.get<Spec>('NativeCamera');

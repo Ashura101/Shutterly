@@ -2,6 +2,9 @@ package com.shutterly.bridge.camera
 
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
+import com.shutterly.camera.AudioInputDeviceInfo
+import com.shutterly.camera.AudioInputType
+import com.shutterly.camera.AudioInputsSnapshot
 import com.shutterly.camera.CameraExposureState
 import com.shutterly.camera.CameraFlashMode
 import com.shutterly.camera.CameraFlashState
@@ -18,13 +21,22 @@ import com.shutterly.camera.MonitoringStatus
 import com.shutterly.camera.ProControlMode
 import com.shutterly.camera.ProControlState
 import com.shutterly.camera.ProTelemetryEvent
+import com.shutterly.camera.ResolvedVideoConfig
 import com.shutterly.camera.RggbGains
 import com.shutterly.camera.SmokeCaptureResult
+import com.shutterly.camera.VideoBitrateTier
+import com.shutterly.camera.VideoCodec
+import com.shutterly.camera.VideoHdrMode
 import com.shutterly.camera.VideoRecordingEvent
 import com.shutterly.camera.VideoRecordingResult
 import com.shutterly.camera.VideoRecordingStatus
+import com.shutterly.camera.VideoResolutionPreset
+import com.shutterly.camera.VideoStabilizationMode
 import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.camera.CameraWhiteBalanceMode
+import com.shutterly.media.ProPresetCameraSettings
+import com.shutterly.media.ProPresetVideoSettings
+import com.shutterly.media.ProShootingPreset
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.CameraDeviceCapability
 import com.shutterly.camera.capabilities.CameraExtensionStatus
@@ -440,6 +452,73 @@ class CameraCapabilityMapperTest {
       map.putDouble("highlightClippingRatio", 0.12)
       map.putInt("sampleCount", 76800)
       map.putDouble("timestampMs", 888.0)
+    }
+  }
+
+  @Test
+  fun `toWritableMap maps ResolvedVideoConfig, AudioInputsSnapshot, and ProShootingPreset`() {
+    val map = mockk<WritableMap>(relaxed = true)
+    val array = mockk<WritableArray>(relaxed = true)
+    val mapper = CameraCapabilityMapper(mapFactory = { map }, arrayFactory = { array })
+
+    mapper.toWritableMap(
+        ResolvedVideoConfig(
+            cameraId = "0",
+            resolution = VideoResolutionPreset.UHD_4K,
+            fps = 60,
+            stabilizationMode = VideoStabilizationMode.OIS_EIS,
+            codec = VideoCodec.HEVC,
+            bitrateTier = VideoBitrateTier.PRO,
+            targetBitrateBps = 135_000_000,
+            hdrMode = VideoHdrMode.HLG10,
+            audioInputId = "device_42",
+        ),
+    )
+
+    mapper.toWritableMap(
+        AudioInputsSnapshot(
+            devices =
+                listOf(
+                    AudioInputDeviceInfo(
+                        id = "device_42",
+                        deviceId = 42,
+                        name = "USB-C Mic",
+                        type = AudioInputType.USB,
+                        isExternal = true,
+                        isDefault = false,
+                    ),
+                ),
+            selectedInputId = "device_42",
+            activeInputId = "device_42",
+            activeInputType = AudioInputType.USB,
+            activeInputName = "USB-C Mic",
+            hasExternalMic = true,
+            fallbackToBuiltin = false,
+            timestampMs = 500L,
+        ),
+    )
+
+    mapper.toWritableMap(
+        ProShootingPreset(
+            id = "preset_1",
+            name = "Cinema 4K",
+            createdAtMs = 100L,
+            updatedAtMs = 200L,
+            cameraSettings = ProPresetCameraSettings(cameraId = "0", manualIso = 100),
+            videoSettings = ProPresetVideoSettings(resolution = "4K", fps = 24, hdrMode = "HLG10"),
+        ),
+    )
+
+    verify {
+      map.putString("resolution", "4K")
+      map.putInt("fps", 60)
+      map.putString("codec", "HEVC")
+      map.putInt("targetBitrateBps", 135_000_000)
+      map.putString("hdrMode", "HLG10")
+      map.putBoolean("hasExternalMic", true)
+      map.putString("activeInputType", "USB")
+      map.putString("id", "preset_1")
+      map.putString("name", "Cinema 4K")
     }
   }
 }

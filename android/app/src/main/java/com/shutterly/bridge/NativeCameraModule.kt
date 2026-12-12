@@ -2,6 +2,7 @@ package com.shutterly.bridge
 
 import android.util.Log
 import androidx.lifecycle.LifecycleOwner
+import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReadableMap
@@ -10,6 +11,7 @@ import com.facebook.react.bridge.WritableMap
 import com.facebook.react.module.annotations.ReactModule
 import com.shutterly.bridge.camera.CameraCapabilityMapper
 import com.shutterly.bridge.generated.NativeCameraSpec
+import com.shutterly.camera.AudioInputsSnapshot
 import com.shutterly.camera.BurstCaptureEvent
 import com.shutterly.camera.BurstCaptureOptions
 import com.shutterly.camera.CameraFlashMode
@@ -34,13 +36,24 @@ import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.StartVideoRecordingOptions
 import com.shutterly.camera.StillCaptureConfigPatch
 import com.shutterly.camera.StillCaptureFormat
+import com.shutterly.camera.VideoBitrateTier
+import com.shutterly.camera.VideoCodec
+import com.shutterly.camera.VideoConfigPatch
+import com.shutterly.camera.VideoHdrMode
 import com.shutterly.camera.VideoRecordingEvent
+import com.shutterly.camera.VideoResolutionPreset
+import com.shutterly.camera.VideoStabilizationMode
 import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.SizeInfo
 import com.shutterly.media.CameraPreferencesPatch
 import com.shutterly.media.CameraPreferencesRepository
 import com.shutterly.media.DataStoreCameraPreferencesRepository
+import com.shutterly.media.ProPresetCameraSettings
+import com.shutterly.media.ProPresetVideoSettings
+import com.shutterly.media.ProPresetsRepository
+import com.shutterly.media.ProPresetsStore
+import com.shutterly.media.SaveProPresetRequest
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -68,6 +81,8 @@ interface CameraBridgeEventSink {
   fun emitBurstCaptureEvent(payload: WritableMap) {}
 
   fun emitHistogramUpdated(payload: WritableMap) {}
+
+  fun emitAudioInputsChanged(payload: WritableMap) {}
 }
 
 /**
@@ -83,10 +98,15 @@ class NativeCameraModule(
     dispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val eventSink: CameraBridgeEventSink? = null,
     preferencesRepository: CameraPreferencesRepository? = null,
+    proPresetsRepository: ProPresetsRepository? = null,
 ) : NativeCameraSpec(reactContext) {
 
   private val preferencesRepositoryDelegate: CameraPreferencesRepository by lazy {
     preferencesRepository ?: DataStoreCameraPreferencesRepository.getInstance(reactApplicationContext)
+  }
+
+  private val proPresetsRepositoryDelegate: ProPresetsRepository by lazy {
+    proPresetsRepository ?: ProPresetsStore.getInstance(reactApplicationContext)
   }
 
   private val orientationMonitor: DeviceOrientationMonitor by lazy {
@@ -184,6 +204,17 @@ class NativeCameraModule(
               eventSink.emitHistogramUpdated(payload)
             } else {
               emitOnHistogramUpdated(payload)
+            }
+          }
+        }
+
+        override fun onAudioInputsChanged(event: AudioInputsSnapshot) {
+          emitSafe("onAudioInputsChanged") {
+            val payload = mapper.toWritableMap(event)
+            if (eventSink != null) {
+              eventSink.emitAudioInputsChanged(payload)
+            } else {
+              emitOnAudioInputsChanged(payload)
             }
           }
         }
@@ -678,6 +709,194 @@ class NativeCameraModule(
     }
   }
 
+  override fun getVideoConfig(promise: Promise) {
+    try {
+      promise.resolve(mapper.toWritableMap(sessionManager.getVideoConfig()))
+    } catch (t: Throwable) {
+      promise.reject(ERROR_CONTROL_FAILED, "Failed to read video configuration", t)
+    }
+  }
+
+  override fun setVideoConfig(patch: ReadableMap, promise: Promise) {
+    val parsedPatch =
+        try {
+          parseVideoConfigPatch(patch)
+        } catch (e: IllegalArgumentException) {
+          promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+          return
+        }
+    scope.launch {
+      try {
+        val config = sessionManager.setVideoConfig(parsedPatch)
+        promise.resolve(mapper.toWritableMap(config))
+      } catch (e: IllegalArgumentException) {
+        promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+      } catch (t: Throwable) {
+        promise.reject(ERROR_CONTROL_FAILED, "Failed to update video configuration", t)
+      }
+    }
+  }
+
+  override fun resetVideoConfig(promise: Promise) {
+    scope.launch {
+      try {
+        val config = sessionManager.resetVideoConfig()
+        promise.resolve(mapper.toWritableMap(config))
+      } catch (t: Throwable) {
+        promise.reject(ERROR_CONTROL_FAILED, "Failed to reset video configuration", t)
+      }
+    }
+  }
+
+  override fun getAudioInputs(promise: Promise) {
+    try {
+      promise.resolve(mapper.toWritableMap(sessionManager.getAudioInputs()))
+    } catch (t: Throwable) {
+      promise.reject(ERROR_CONTROL_FAILED, "Failed to enumerate audio input devices", t)
+    }
+  }
+
+  override fun setPreferredAudioInput(inputId: String, promise: Promise) {
+    val trimmed = inputId.trim()
+    if (trimmed.isEmpty()) {
+      promise.reject(ERROR_INVALID_ARGUMENT, "inputId must not be blank.")
+      return
+    }
+    try {
+      val snapshot = sessionManager.setPreferredAudioInput(trimmed)
+      promise.resolve(mapper.toWritableMap(snapshot))
+    } catch (t: Throwable) {
+      promise.reject(ERROR_CONTROL_FAILED, "Failed to set preferred audio input", t)
+    }
+  }
+
+  override fun getProPresets(promise: Promise) {
+    scope.launch {
+      try {
+        val presets = proPresetsRepositoryDelegate.listPresets()
+        promise.resolve(mapper.toWritableArray(presets))
+      } catch (t: Throwable) {
+        promise.reject(ERROR_PREFERENCES_FAILED, "Failed to read Pro presets", t)
+      }
+    }
+  }
+
+  override fun saveProPreset(request: ReadableMap, promise: Promise) {
+    val parsed =
+        try {
+          parseSaveProPresetRequest(request)
+        } catch (e: IllegalArgumentException) {
+          promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+          return
+        }
+    scope.launch {
+      try {
+        val saved = proPresetsRepositoryDelegate.savePreset(parsed)
+        promise.resolve(mapper.toWritableMap(saved))
+      } catch (e: IllegalArgumentException) {
+        promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+      } catch (t: Throwable) {
+        promise.reject(ERROR_PREFERENCES_FAILED, "Failed to save Pro preset", t)
+      }
+    }
+  }
+
+  override fun saveCurrentAsProPreset(name: String, promise: Promise) {
+    val trimmedName = name.trim()
+    if (trimmedName.isEmpty()) {
+      promise.reject(ERROR_INVALID_ARGUMENT, "Preset name must not be blank.")
+      return
+    }
+    scope.launch {
+      try {
+        val (cameraSettings, videoSettings) = sessionManager.capturePresetSnapshot()
+        val saved =
+            proPresetsRepositoryDelegate.savePreset(
+                SaveProPresetRequest(
+                    name = trimmedName,
+                    cameraSettings = cameraSettings,
+                    videoSettings = videoSettings,
+                ),
+            )
+        promise.resolve(mapper.toWritableMap(saved))
+      } catch (e: IllegalArgumentException) {
+        promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+      } catch (t: Throwable) {
+        promise.reject(ERROR_PREFERENCES_FAILED, "Failed to save current Pro preset", t)
+      }
+    }
+  }
+
+  override fun applyProPreset(presetId: String, promise: Promise) {
+    val trimmedId = presetId.trim()
+    if (trimmedId.isEmpty()) {
+      promise.reject(ERROR_INVALID_ARGUMENT, "presetId must not be blank.")
+      return
+    }
+    scope.launch {
+      try {
+        val preset =
+            proPresetsRepositoryDelegate.getPreset(trimmedId)
+                ?: throw NoSuchElementException("Preset '$trimmedId' was not found.")
+        val lifecycleOwner = reactApplicationContext.currentActivity as? LifecycleOwner
+        sessionManager.applyShootingPreset(
+            lifecycleOwner = lifecycleOwner,
+            cameraSettings = preset.cameraSettings,
+            videoSettings = preset.videoSettings,
+        )
+        val resultMap = Arguments.createMap()
+        resultMap.putMap("preset", mapper.toWritableMap(preset))
+        resultMap.putMap("proControls", mapper.toWritableMap(sessionManager.getProControlState()))
+        resultMap.putMap("stillConfig", mapper.toWritableMap(sessionManager.getStillCaptureConfig()))
+        resultMap.putMap("videoConfig", mapper.toWritableMap(sessionManager.getVideoConfig()))
+        promise.resolve(resultMap)
+      } catch (e: NoSuchElementException) {
+        promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+      } catch (e: CameraPermissionException) {
+        promise.reject(ERROR_PERMISSION_DENIED, e.message, e)
+      } catch (t: Throwable) {
+        promise.reject(ERROR_CONTROL_FAILED, "Failed to apply Pro preset", t)
+      }
+    }
+  }
+
+  override fun renameProPreset(presetId: String, newName: String, promise: Promise) {
+    val trimmedId = presetId.trim()
+    val trimmedName = newName.trim()
+    if (trimmedId.isEmpty() || trimmedName.isEmpty()) {
+      promise.reject(ERROR_INVALID_ARGUMENT, "presetId and newName must not be blank.")
+      return
+    }
+    scope.launch {
+      try {
+        val renamed = proPresetsRepositoryDelegate.renamePreset(trimmedId, trimmedName)
+        promise.resolve(mapper.toWritableMap(renamed))
+      } catch (e: IllegalArgumentException) {
+        promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+      } catch (e: NoSuchElementException) {
+        promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+      } catch (t: Throwable) {
+        promise.reject(ERROR_PREFERENCES_FAILED, "Failed to rename Pro preset", t)
+      }
+    }
+  }
+
+  override fun deleteProPreset(presetId: String, promise: Promise) {
+    val trimmedId = presetId.trim()
+    if (trimmedId.isEmpty()) {
+      promise.reject(ERROR_INVALID_ARGUMENT, "presetId must not be blank.")
+      return
+    }
+    scope.launch {
+      try {
+        val deleted = proPresetsRepositoryDelegate.deletePreset(trimmedId)
+        promise.resolve(deleted)
+      } catch (t: Throwable) {
+        promise.reject(ERROR_PREFERENCES_FAILED, "Failed to delete Pro preset", t)
+      }
+    }
+  }
+
   private fun parseCaptureOptions(options: ReadableMap): CapturePhotoOptions {
     val aspectRatio =
         readOptionalString(options, "aspectRatio")?.let { raw ->
@@ -781,9 +1000,90 @@ class NativeCameraModule(
           require(raw.isFinite()) { "rotationDegrees must be a finite number." }
           raw.roundToInt()
         }
+    val audioInputId = readOptionalString(options, "audioInputId")
     return StartVideoRecordingOptions(
         enableAudio = enableAudio,
         rotationDegrees = rotationDegrees,
+        audioInputId = audioInputId,
+    )
+  }
+
+  private fun parseVideoConfigPatch(patch: ReadableMap): VideoConfigPatch {
+    val resolution = readOptionalString(patch, "resolution")?.let(VideoResolutionPreset::fromString)
+    val fps =
+        readOptionalNumber(patch, "fps")?.let { raw ->
+          require(raw.isFinite()) { "fps must be a finite number." }
+          raw.roundToInt()
+        }
+    val stabilizationMode =
+        readOptionalString(patch, "stabilizationMode")?.let(VideoStabilizationMode::fromString)
+    val codec = readOptionalString(patch, "codec")?.let(VideoCodec::fromString)
+    val bitrateTier = readOptionalString(patch, "bitrateTier")?.let(VideoBitrateTier::fromString)
+    val hdrMode = readOptionalString(patch, "hdrMode")?.let(VideoHdrMode::fromString)
+    val audioInputId = readOptionalString(patch, "audioInputId")
+    return VideoConfigPatch(
+        resolution = resolution,
+        fps = fps,
+        stabilizationMode = stabilizationMode,
+        codec = codec,
+        bitrateTier = bitrateTier,
+        hdrMode = hdrMode,
+        audioInputId = audioInputId,
+    )
+  }
+
+  private fun parseSaveProPresetRequest(map: ReadableMap): SaveProPresetRequest {
+    val id = readOptionalString(map, "id")
+    val name =
+        readOptionalString(map, "name")?.trim()?.takeIf(String::isNotEmpty)
+            ?: throw IllegalArgumentException("Preset name is required.")
+    val camMap = readOptionalMap(map, "cameraSettings")
+    val vidMap = readOptionalMap(map, "videoSettings")
+    val cameraSettings =
+        if (camMap != null) {
+          ProPresetCameraSettings(
+              cameraId = readOptionalString(camMap, "cameraId"),
+              lensFacing = readOptionalString(camMap, "lensFacing") ?: "BACK",
+              zoomRatio = readOptionalNumber(camMap, "zoomRatio")?.toFloat(),
+              aspectRatio = readOptionalString(camMap, "aspectRatio") ?: "4:3",
+              captureFormat = readOptionalString(camMap, "captureFormat") ?: "JPEG",
+              proPhotoMode = readOptionalBoolean(camMap, "proPhotoMode") ?: false,
+              fullResolution = readOptionalBoolean(camMap, "fullResolution") ?: false,
+              isoMode = readOptionalString(camMap, "isoMode") ?: "AUTO",
+              manualIso = readOptionalNumber(camMap, "manualIso")?.roundToInt(),
+              shutterMode = readOptionalString(camMap, "shutterMode") ?: "AUTO",
+              manualShutterSpeedNs = readOptionalNumber(camMap, "manualShutterSpeedNs")?.let(Math::round),
+              focusMode = readOptionalString(camMap, "focusMode") ?: "AUTO",
+              manualFocusDistanceDiopters =
+                  readOptionalNumber(camMap, "manualFocusDistanceDiopters")?.toFloat(),
+              wbMode = readOptionalString(camMap, "wbMode") ?: "AUTO",
+              colorTemperatureKelvin =
+                  readOptionalNumber(camMap, "colorTemperatureKelvin")?.roundToInt(),
+              exposureCompensationIndex =
+                  readOptionalNumber(camMap, "exposureCompensationIndex")?.roundToInt() ?: 0,
+          )
+        } else {
+          ProPresetCameraSettings()
+        }
+    val videoSettings =
+        if (vidMap != null) {
+          ProPresetVideoSettings(
+              resolution = readOptionalString(vidMap, "resolution") ?: "4K",
+              fps = readOptionalNumber(vidMap, "fps")?.roundToInt() ?: 30,
+              stabilizationMode = readOptionalString(vidMap, "stabilizationMode") ?: "EIS",
+              codec = readOptionalString(vidMap, "codec") ?: "H264",
+              bitrateTier = readOptionalString(vidMap, "bitrateTier") ?: "STANDARD",
+              hdrMode = readOptionalString(vidMap, "hdrMode") ?: "SDR",
+              audioInputId = readOptionalString(vidMap, "audioInputId") ?: "auto",
+          )
+        } else {
+          ProPresetVideoSettings()
+        }
+    return SaveProPresetRequest(
+        id = id,
+        name = name,
+        cameraSettings = cameraSettings,
+        videoSettings = videoSettings,
     )
   }
 
