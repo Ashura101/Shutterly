@@ -8,6 +8,7 @@ import com.facebook.react.module.model.ReactModuleInfo
 import com.facebook.react.module.model.ReactModuleInfoProvider
 import com.facebook.react.uimanager.ViewManager
 import com.shutterly.BuildConfig
+import com.shutterly.bridge.generated.NativeCameraSpec
 import com.shutterly.bridge.generated.NativeDiagnosticsSpec
 import com.shutterly.bridge.preview.ShutterlyCameraPreviewManager
 
@@ -17,11 +18,13 @@ class ShutterlyPackage : BaseReactPackage() {
   override fun getModule(name: String, reactContext: ReactApplicationContext): NativeModule? =
       when (name) {
         NativeDiagnosticsSpec.NAME -> NativeDiagnosticsModule(reactContext)
+        NativeCameraSpec.NAME -> NativeCameraModule(reactContext)
         else -> null
       }
 
   override fun getReactModuleInfoProvider(): ReactModuleInfoProvider {
-    val moduleList: Array<Class<out NativeModule?>> = arrayOf(NativeDiagnosticsModule::class.java)
+    val moduleList: Array<Class<out NativeModule?>> =
+        arrayOf(NativeDiagnosticsModule::class.java, NativeCameraModule::class.java)
     val reactModuleInfoMap: MutableMap<String, ReactModuleInfo> = HashMap()
 
     for (moduleClass in moduleList) {

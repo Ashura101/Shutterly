@@ -1,0 +1,198 @@
+package com.shutterly.bridge.camera
+
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.WritableArray
+import com.facebook.react.bridge.WritableMap
+import com.shutterly.camera.CameraPreviewStatus
+import com.shutterly.camera.SmokeCaptureResult
+import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
+import com.shutterly.camera.capabilities.CameraDeviceCapability
+import com.shutterly.camera.capabilities.CameraExtensionStatus
+import com.shutterly.camera.capabilities.FloatRangeInfo
+import com.shutterly.camera.capabilities.FormatStreamCapabilities
+import com.shutterly.camera.capabilities.IntRangeInfo
+import com.shutterly.camera.capabilities.LongRangeInfo
+import com.shutterly.camera.capabilities.ManualSensorCapabilities
+import com.shutterly.camera.capabilities.SizeInfo
+
+/** Maps [com.shutterly.camera] models into React Native [WritableMap] bridge payloads. */
+class CameraCapabilityMapper(
+    private val mapFactory: () -> WritableMap = { Arguments.createMap() },
+    private val arrayFactory: () -> WritableArray = { Arguments.createArray() },
+) {
+
+  fun toWritableMap(snapshot: CameraCapabilityMatrixSnapshot): WritableMap {
+    val map = mapFactory()
+    map.putDouble("generatedAtMs", snapshot.generatedAtMs.toDouble())
+    map.putString("deviceManufacturer", snapshot.deviceManufacturer)
+    map.putString("deviceModel", snapshot.deviceModel)
+    map.putInt("sdkInt", snapshot.sdkInt)
+    map.putInt("logicalCameraIdCount", snapshot.logicalCameraIdCount)
+    map.putInt("totalEnumeratedCameraCount", snapshot.totalEnumeratedCameraCount)
+    map.putBoolean("cameraXAvailable", snapshot.cameraXAvailable)
+    map.putBoolean("cameraXExtensionsAvailable", snapshot.cameraXExtensionsAvailable)
+    if (snapshot.cameraXError != null) {
+      map.putString("cameraXError", snapshot.cameraXError)
+    }
+
+    val camerasArray = arrayFactory()
+    snapshot.cameras.forEach { camera -> camerasArray.pushMap(toWritableMap(camera)) }
+    map.putArray("cameras", camerasArray)
+    return map
+  }
+
+  fun toWritableMap(status: CameraPreviewStatus): WritableMap {
+    val map = mapFactory()
+    map.putBoolean("isPreviewActive", status.isPreviewActive)
+    if (status.activeCameraId != null) {
+      map.putString("activeCameraId", status.activeCameraId)
+    }
+    if (status.lensFacing != null) {
+      map.putString("lensFacing", status.lensFacing)
+    }
+    map.putBoolean("hasAttachedSurface", status.hasAttachedSurface)
+    map.putBoolean("hasBoundImageCapture", status.hasBoundImageCapture)
+    return map
+  }
+
+  fun toWritableMap(result: SmokeCaptureResult): WritableMap {
+    val map = mapFactory()
+    map.putString("filePath", result.filePath)
+    map.putDouble("fileSizeBytes", result.fileSizeBytes.toDouble())
+    map.putInt("width", result.width)
+    map.putInt("height", result.height)
+    map.putDouble("captureDurationMs", result.captureDurationMs.toDouble())
+    map.putString("cameraId", result.cameraId)
+    return map
+  }
+
+  private fun toWritableMap(camera: CameraDeviceCapability): WritableMap {
+    val map = mapFactory()
+    map.putString("cameraId", camera.cameraId)
+    map.putBoolean("listedInCameraIdList", camera.listedInCameraIdList)
+    map.putBoolean("isPhysicalOnly", camera.isPhysicalOnly)
+    map.putArray("parentLogicalIds", stringArray(camera.parentLogicalIds))
+    map.putString("lensFacing", camera.lensFacing)
+    map.putString("hardwareLevel", camera.hardwareLevel)
+    map.putBoolean("isLogicalMultiCamera", camera.isLogicalMultiCamera)
+    map.putArray("physicalCameraIds", stringArray(camera.physicalCameraIds))
+    map.putInt("sensorOrientation", camera.sensorOrientation)
+    map.putArray("focalLengthsMm", floatArray(camera.focalLengthsMm))
+    map.putArray("aperturesFNumber", floatArray(camera.aperturesFNumber))
+    camera.sensorPhysicalSizeMm?.let { map.putArray("sensorPhysicalSizeMm", floatArray(it)) }
+    camera.pixelArraySize?.let { map.putMap("pixelArraySize", toWritableMap(it)) }
+    camera.activeArraySize?.let { map.putMap("activeArraySize", toWritableMap(it)) }
+    map.putArray("capabilities", stringArray(camera.capabilities))
+    map.putBoolean("supportsRaw", camera.supportsRaw)
+    map.putBoolean("supportsManualSensor", camera.supportsManualSensor)
+    map.putBoolean("supportsManualPostProcessing", camera.supportsManualPostProcessing)
+    map.putBoolean("supportsReadSensorSettings", camera.supportsReadSensorSettings)
+    map.putBoolean("supportsBurstCapture", camera.supportsBurstCapture)
+    map.putBoolean("supportsTenBitDynamicRange", camera.supportsTenBitDynamicRange)
+    map.putBoolean("supportsUltraHighResolution", camera.supportsUltraHighResolution)
+
+    val streamArray = arrayFactory()
+    camera.streamCapabilities.forEach { streamArray.pushMap(toWritableMap(it)) }
+    map.putArray("streamCapabilities", streamArray)
+
+    val maxResStreamArray = arrayFactory()
+    camera.maxResolutionStreamCapabilities.forEach { maxResStreamArray.pushMap(toWritableMap(it)) }
+    map.putArray("maxResolutionStreamCapabilities", maxResStreamArray)
+
+    map.putMap("manualSensor", toWritableMap(camera.manualSensor))
+
+    val extArray = arrayFactory()
+    camera.cameraXExtensions.forEach { extArray.pushMap(toWritableMap(it)) }
+    map.putArray("cameraXExtensions", extArray)
+
+    if (camera.inspectionError != null) {
+      map.putString("inspectionError", camera.inspectionError)
+    }
+
+    return map
+  }
+
+  private fun toWritableMap(stream: FormatStreamCapabilities): WritableMap {
+    val map = mapFactory()
+    map.putInt("formatCode", stream.formatCode)
+    map.putString("formatName", stream.formatName)
+    map.putInt("outputCount", stream.outputCount)
+    stream.maxResolution?.let { map.putMap("maxResolution", toWritableMap(it)) }
+    stream.minResolution?.let { map.putMap("minResolution", toWritableMap(it)) }
+    map.putInt("highResolutionCount", stream.highResolutionCount)
+    stream.maxHighResolution?.let { map.putMap("maxHighResolution", toWritableMap(it)) }
+
+    val samples = arrayFactory()
+    stream.sampleResolutions.forEach { samples.pushMap(toWritableMap(it)) }
+    map.putArray("sampleResolutions", samples)
+    return map
+  }
+
+  private fun toWritableMap(manual: ManualSensorCapabilities): WritableMap {
+    val map = mapFactory()
+    manual.isoRange?.let { map.putMap("isoRange", toWritableMap(it)) }
+    manual.exposureTimeRangeNs?.let { map.putMap("exposureTimeRangeNs", toWritableMap(it)) }
+    manual.maxAnalogSensitivity?.let { map.putInt("maxAnalogSensitivity", it) }
+    map.putString("focusDistanceCalibration", manual.focusDistanceCalibration)
+    manual.minimumFocusDistanceDiopters?.let {
+      map.putDouble("minimumFocusDistanceDiopters", it.toDouble())
+    }
+    manual.hyperfocalDistanceDiopters?.let {
+      map.putDouble("hyperfocalDistanceDiopters", it.toDouble())
+    }
+    manual.exposureCompensationRange?.let {
+      map.putMap("exposureCompensationRange", toWritableMap(it))
+    }
+    manual.exposureCompensationStep?.let { map.putDouble("exposureCompensationStep", it) }
+    manual.zoomRatioRange?.let { map.putMap("zoomRatioRange", toWritableMap(it)) }
+    map.putArray("aeModes", stringArray(manual.aeModes))
+    map.putArray("afModes", stringArray(manual.afModes))
+    map.putArray("awbModes", stringArray(manual.awbModes))
+    map.putArray("opticalStabilizationModes", stringArray(manual.opticalStabilizationModes))
+    map.putArray("videoStabilizationModes", stringArray(manual.videoStabilizationModes))
+    return map
+  }
+
+  private fun toWritableMap(ext: CameraExtensionStatus): WritableMap {
+    val map = mapFactory()
+    map.putString("mode", ext.mode)
+    map.putInt("modeCode", ext.modeCode)
+    map.putBoolean("supported", ext.supported)
+    return map
+  }
+
+  private fun toWritableMap(size: SizeInfo): WritableMap {
+    val map = mapFactory()
+    map.putInt("width", size.width)
+    map.putInt("height", size.height)
+    map.putDouble("megapixels", size.megapixels)
+    return map
+  }
+
+  private fun toWritableMap(range: IntRangeInfo): WritableMap {
+    val map = mapFactory()
+    map.putInt("min", range.min)
+    map.putInt("max", range.max)
+    return map
+  }
+
+  private fun toWritableMap(range: LongRangeInfo): WritableMap {
+    val map = mapFactory()
+    map.putDouble("min", range.min.toDouble())
+    map.putDouble("max", range.max.toDouble())
+    return map
+  }
+
+  private fun toWritableMap(range: FloatRangeInfo): WritableMap {
+    val map = mapFactory()
+    map.putDouble("min", range.min.toDouble())
+    map.putDouble("max", range.max.toDouble())
+    return map
+  }
+
+  private fun stringArray(items: List<String>): WritableArray =
+      arrayFactory().apply { items.forEach(::pushString) }
+
+  private fun floatArray(items: List<Float>): WritableArray =
+      arrayFactory().apply { items.forEach { pushDouble(it.toDouble()) } }
+}

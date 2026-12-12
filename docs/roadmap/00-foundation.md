@@ -28,11 +28,11 @@ Establish the structured repository skeleton, deterministic verification gates, 
 - [x] Add unit tests for native diagnostic mapper & TS bridge wrapper
 
 ### Phase C — Samsung Galaxy S25 Camera & CV Diagnostics
-- [ ] Enumerate all logical & physical camera IDs via `CameraManager` / Camera2
-- [ ] Inspect hardware levels, lens focal lengths, supported output sizes/formats, and manual sensor ranges (ISO, shutter, focus distance)
-- [ ] Validate RAW/DNG capability (`REQUEST_AVAILABLE_CAPABILITIES_RAW`) and CameraX extensions availability
-- [ ] Validate basic CameraX preview + single JPEG capture smoke test on S25
-- [ ] Record findings and hardware constraints in `docs/CAMERA_CAPABILITY_MATRIX.md`
+- [x] Enumerate all logical & physical camera IDs via `CameraManager` / Camera2
+- [x] Inspect hardware levels, lens focal lengths, supported output sizes/formats, and manual sensor ranges (ISO, shutter, focus distance)
+- [x] Validate RAW/DNG capability (`REQUEST_AVAILABLE_CAPABILITIES_RAW`) and CameraX extensions availability
+- [x] Validate basic CameraX preview + single JPEG capture smoke test on S25
+- [x] Record findings and hardware constraints in `docs/CAMERA_CAPABILITY_MATRIX.md`
 
 ## Acceptance Criteria
 1. App builds and launches cleanly on the Samsung Galaxy S25 (`newArchEnabled=true`).

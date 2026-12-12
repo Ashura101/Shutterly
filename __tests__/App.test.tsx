@@ -1,6 +1,7 @@
 import React from 'react';
 import ReactTestRenderer from 'react-test-renderer';
 import App from '../App';
+import * as camera from '../src/native/camera';
 import * as diagnostics from '../src/native/diagnostics';
 
 jest.mock(
@@ -13,7 +14,7 @@ describe('App foundation smoke test', () => {
     jest.restoreAllMocks();
   });
 
-  it('renders Fabric preview container and TurboModule diagnostics output', async () => {
+  it('renders Fabric preview container, diagnostics output, and camera capability matrix', async () => {
     jest
       .spyOn(diagnostics, 'isNativeDiagnosticsAvailable')
       .mockReturnValue(true);
@@ -33,6 +34,52 @@ describe('App foundation smoke test', () => {
       echo: 'shutterly-ping',
     });
 
+    jest.spyOn(camera, 'isNativeCameraAvailable').mockReturnValue(true);
+    jest.spyOn(camera, 'getCameraCapabilities').mockResolvedValue({
+      generatedAtMs: 1700000000000,
+      deviceManufacturer: 'samsung',
+      deviceModel: 'SM-S931B',
+      sdkInt: 35,
+      logicalCameraIdCount: 2,
+      totalEnumeratedCameraCount: 4,
+      cameraXAvailable: true,
+      cameraXExtensionsAvailable: true,
+      cameras: [
+        {
+          cameraId: '0',
+          listedInCameraIdList: true,
+          isPhysicalOnly: false,
+          parentLogicalIds: [],
+          lensFacing: 'BACK',
+          hardwareLevel: 'LEVEL_3',
+          isLogicalMultiCamera: true,
+          physicalCameraIds: ['2', '5'],
+          sensorOrientation: 90,
+          focalLengthsMm: [5.4],
+          aperturesFNumber: [1.8],
+          capabilities: ['BACKWARD_COMPATIBLE', 'RAW'],
+          supportsRaw: true,
+          supportsManualSensor: true,
+          supportsManualPostProcessing: true,
+          supportsReadSensorSettings: true,
+          supportsBurstCapture: true,
+          supportsTenBitDynamicRange: true,
+          supportsUltraHighResolution: true,
+          streamCapabilities: [],
+          maxResolutionStreamCapabilities: [],
+          manualSensor: {
+            focusDistanceCalibration: 'APPROXIMATE',
+            aeModes: ['ON'],
+            afModes: ['CONTINUOUS_PICTURE'],
+            awbModes: ['AUTO'],
+            opticalStabilizationModes: ['ON'],
+            videoStabilizationModes: ['ON'],
+          },
+          cameraXExtensions: [],
+        },
+      ],
+    });
+
     let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
     await ReactTestRenderer.act(async () => {
       renderer = ReactTestRenderer.create(<App />);
@@ -46,12 +93,18 @@ describe('App foundation smoke test', () => {
       testID: 'diagnostics-output',
     });
     expect(diagnosticsOutput).toBeDefined();
+
+    const matrixOutput = renderer?.root.findByProps({
+      testID: 'camera-matrix-output',
+    });
+    expect(matrixOutput).toBeDefined();
   });
 
-  it('renders unavailable state gracefully when NativeDiagnostics is absent', async () => {
+  it('renders unavailable states gracefully when native modules are absent', async () => {
     jest
       .spyOn(diagnostics, 'isNativeDiagnosticsAvailable')
       .mockReturnValue(false);
+    jest.spyOn(camera, 'isNativeCameraAvailable').mockReturnValue(false);
 
     let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
     await ReactTestRenderer.act(async () => {
@@ -63,6 +116,9 @@ describe('App foundation smoke test', () => {
       .map(node => node.props.children);
     expect(textNodes).toContain(
       'NativeDiagnostics TurboModule unavailable in current runtime.',
+    );
+    expect(textNodes).toContain(
+      'NativeCamera TurboModule unavailable in current runtime.',
     );
   });
 });
