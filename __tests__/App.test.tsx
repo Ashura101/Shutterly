@@ -1,4 +1,5 @@
 import React from 'react';
+import { PermissionsAndroid, Platform } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import App from '../App';
 import * as camera from '../src/native/camera';
@@ -9,12 +10,26 @@ jest.mock(
   () => require('react-native-safe-area-context/jest/mock').default,
 );
 
-describe('App foundation smoke test', () => {
+describe('App primary camera entrypoint', () => {
+  const originalPlatformOs = Platform.OS;
+
+  beforeEach(() => {
+    Object.defineProperty(Platform, 'OS', {
+      configurable: true,
+      value: 'android',
+    });
+  });
+
   afterEach(() => {
+    Object.defineProperty(Platform, 'OS', {
+      configurable: true,
+      value: originalPlatformOs,
+    });
     jest.restoreAllMocks();
   });
 
-  it('renders Fabric preview container, diagnostics output, and camera capability matrix', async () => {
+  it('launches primary camera experience and keeps M0 Diagnostics reachable from top bar', async () => {
+    jest.spyOn(PermissionsAndroid, 'check').mockResolvedValue(true);
     jest
       .spyOn(diagnostics, 'isNativeDiagnosticsAvailable')
       .mockReturnValue(true);
@@ -24,8 +39,8 @@ describe('App foundation smoke test', () => {
       model: 'SM-S931B',
       brand: 'samsung',
       device: 'pa1q',
-      sdkInt: 35,
-      osRelease: '15',
+      sdkInt: 36,
+      osRelease: '16',
       supportedAbis: ['arm64-v8a'],
       appVersion: '1.0',
       buildType: 'debug',
@@ -39,9 +54,9 @@ describe('App foundation smoke test', () => {
       generatedAtMs: 1700000000000,
       deviceManufacturer: 'samsung',
       deviceModel: 'SM-S931B',
-      sdkInt: 35,
-      logicalCameraIdCount: 2,
-      totalEnumeratedCameraCount: 4,
+      sdkInt: 36,
+      logicalCameraIdCount: 4,
+      totalEnumeratedCameraCount: 6,
       cameraXAvailable: true,
       cameraXExtensionsAvailable: true,
       cameras: [
@@ -53,7 +68,7 @@ describe('App foundation smoke test', () => {
           lensFacing: 'BACK',
           hardwareLevel: 'LEVEL_3',
           isLogicalMultiCamera: true,
-          physicalCameraIds: ['2', '5'],
+          physicalCameraIds: ['2', '5', '6'],
           sensorOrientation: 90,
           focalLengthsMm: [5.4],
           aperturesFNumber: [1.8],
@@ -64,12 +79,13 @@ describe('App foundation smoke test', () => {
           supportsReadSensorSettings: true,
           supportsBurstCapture: true,
           supportsTenBitDynamicRange: true,
-          supportsUltraHighResolution: true,
+          supportsUltraHighResolution: false,
           streamCapabilities: [],
           maxResolutionStreamCapabilities: [],
           manualSensor: {
             focusDistanceCalibration: 'APPROXIMATE',
-            aeModes: ['ON'],
+            zoomRatioRange: { min: 0.6, max: 10.0 },
+            aeModes: ['ON', 'ON_AUTO_FLASH'],
             afModes: ['CONTINUOUS_PICTURE'],
             awbModes: ['AUTO'],
             opticalStabilizationModes: ['ON'],
@@ -79,6 +95,53 @@ describe('App foundation smoke test', () => {
         },
       ],
     });
+    jest.spyOn(camera, 'getCameraPreferences').mockResolvedValue({
+      lensFacing: 'BACK',
+      aspectRatio: '4:3',
+      timerSeconds: 0,
+      flashMode: 'OFF',
+      gridEnabled: false,
+      levelEnabled: false,
+    });
+    jest.spyOn(camera, 'startCameraPreview').mockResolvedValue({
+      isPreviewActive: true,
+      activeCameraId: '0',
+      lensFacing: 'BACK',
+      hasAttachedSurface: true,
+      hasBoundImageCapture: true,
+      hasBoundVideoCapture: true,
+      sessionState: 'PREVIEWING',
+    });
+    jest.spyOn(camera, 'stopCameraPreview').mockResolvedValue({
+      isPreviewActive: false,
+      hasAttachedSurface: false,
+      hasBoundImageCapture: false,
+      sessionState: 'IDLE',
+    });
+    jest
+      .spyOn(camera, 'startDeviceOrientationUpdates')
+      .mockResolvedValue(true);
+    jest
+      .spyOn(camera, 'stopDeviceOrientationUpdates')
+      .mockResolvedValue(undefined);
+    jest
+      .spyOn(camera, 'addCameraStateListener')
+      .mockReturnValue({ remove: jest.fn() });
+    jest
+      .spyOn(camera, 'addFocusStateListener')
+      .mockReturnValue({ remove: jest.fn() });
+    jest
+      .spyOn(camera, 'addZoomChangedListener')
+      .mockReturnValue({ remove: jest.fn() });
+    jest
+      .spyOn(camera, 'addShutterListener')
+      .mockReturnValue({ remove: jest.fn() });
+    jest
+      .spyOn(camera, 'addVideoRecordingListener')
+      .mockReturnValue({ remove: jest.fn() });
+    jest
+      .spyOn(camera, 'addDeviceOrientationListener')
+      .mockReturnValue({ remove: jest.fn() });
 
     let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
     await ReactTestRenderer.act(async () => {
@@ -87,17 +150,25 @@ describe('App foundation smoke test', () => {
 
     const preview = renderer?.root.findByType('ShutterlyCameraPreview' as never);
     expect(preview).toBeDefined();
-    expect(preview?.props.testID).toBe('fabric-preview-container');
+    expect(preview?.props.testID).toBe('primary-camera-preview');
+    expect(preview?.props.implementationMode).toBe('performance');
 
-    const diagnosticsOutput = renderer?.root.findByProps({
-      testID: 'diagnostics-output',
+    await ReactTestRenderer.act(async () => {
+      renderer?.root
+        .findByProps({ testID: 'top-diagnostics-button' })
+        .props.onPress();
     });
-    expect(diagnosticsOutput).toBeDefined();
 
-    const matrixOutput = renderer?.root.findByProps({
-      testID: 'camera-matrix-output',
+    expect(
+      renderer?.root.findByProps({ testID: 'diagnostics-output' }),
+    ).toBeDefined();
+    expect(
+      renderer?.root.findByProps({ testID: 'camera-matrix-output' }),
+    ).toBeDefined();
+
+    await ReactTestRenderer.act(async () => {
+      renderer?.unmount();
     });
-    expect(matrixOutput).toBeDefined();
   });
 
   it('renders unavailable states gracefully when native modules are absent', async () => {
@@ -111,6 +182,16 @@ describe('App foundation smoke test', () => {
       renderer = ReactTestRenderer.create(<App />);
     });
 
+    expect(
+      renderer?.root.findByProps({ testID: 'camera-permission-fallback' }),
+    ).toBeDefined();
+
+    await ReactTestRenderer.act(async () => {
+      renderer?.root
+        .findByProps({ testID: 'fallback-open-diagnostics-button' })
+        .props.onPress();
+    });
+
     const textNodes = renderer?.root
       .findAllByType('Text' as never)
       .map(node => node.props.children);
@@ -120,51 +201,9 @@ describe('App foundation smoke test', () => {
     expect(textNodes).toContain(
       'NativeCamera TurboModule unavailable in current runtime.',
     );
-  });
 
-  it('renders captured smoke JPEG preview image after capture succeeds', async () => {
-    jest
-      .spyOn(diagnostics, 'isNativeDiagnosticsAvailable')
-      .mockReturnValue(false);
-    jest.spyOn(camera, 'isNativeCameraAvailable').mockReturnValue(true);
-    jest.spyOn(camera, 'getCameraCapabilities').mockResolvedValue({
-      generatedAtMs: 1700000000000,
-      deviceManufacturer: 'samsung',
-      deviceModel: 'SM-S931B',
-      sdkInt: 36,
-      logicalCameraIdCount: 1,
-      totalEnumeratedCameraCount: 1,
-      cameraXAvailable: true,
-      cameraXExtensionsAvailable: true,
-      cameras: [],
-    });
-    jest.spyOn(camera, 'captureSmokePhoto').mockResolvedValue({
-      filePath: '/data/user/0/com.shutterly/cache/smoke_captures/test.jpg',
-      fileSizeBytes: 512000,
-      width: 4080,
-      height: 3060,
-      captureDurationMs: 240,
-      cameraId: '0',
-    });
-
-    let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
     await ReactTestRenderer.act(async () => {
-      renderer = ReactTestRenderer.create(<App />);
-    });
-
-    const captureButton = renderer?.root.findByProps({
-      testID: 'smoke-capture-button',
-    });
-    await ReactTestRenderer.act(async () => {
-      captureButton?.props.onPress();
-    });
-
-    const image = renderer?.root.findByProps({
-      testID: 'smoke-capture-preview',
-    });
-    expect(image).toBeDefined();
-    expect(image?.props.source).toEqual({
-      uri: 'file:///data/user/0/com.shutterly/cache/smoke_captures/test.jpg',
+      renderer?.unmount();
     });
   });
 });

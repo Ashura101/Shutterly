@@ -1,5 +1,6 @@
 import {
   addCameraStateListener,
+  addDeviceOrientationListener,
   addFocusStateListener,
   addShutterListener,
   addVideoRecordingListener,
@@ -25,8 +26,10 @@ import {
   setCameraLinearZoom,
   setCameraZoomRatio,
   startCameraPreview,
+  startDeviceOrientationUpdates,
   startVideoRecording,
   stopCameraPreview,
+  stopDeviceOrientationUpdates,
   stopVideoRecording,
   updateCameraPreferences,
 } from '../camera';
@@ -34,6 +37,7 @@ import { NativeBridgeUnavailableError } from '../diagnostics';
 import type {
   CameraCapabilityMatrixPayload,
   CameraStateChangedEventPayload,
+  DeviceOrientationEventPayload,
   FocusStateChangedEventPayload,
   ShutterEventPayload,
   Spec as NativeCameraSpec,
@@ -289,6 +293,9 @@ function createFakeSpec(
       bytesWritten: -5,
     }),
     onVideoRecordingEvent: jest.fn().mockReturnValue({ remove: jest.fn() }),
+    startOrientationUpdates: jest.fn().mockResolvedValue(true),
+    stopOrientationUpdates: jest.fn().mockResolvedValue(undefined),
+    onDeviceOrientationChanged: jest.fn().mockReturnValue({ remove: jest.fn() }),
     getConstants: () => ({}),
     ...overrides,
   };
@@ -724,5 +731,43 @@ describe('NativeCamera TS wrapper', () => {
     });
     videoSub.remove();
     expect(removeVideoListener).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts/stops device orientation updates and normalizes orientation events', async () => {
+    let orientationHandler:
+      | ((payload: DeviceOrientationEventPayload) => void)
+      | undefined;
+    const removeOrientationListener = jest.fn();
+
+    const fakeSpec = createFakeSpec({
+      onDeviceOrientationChanged: jest.fn().mockImplementation(handler => {
+        orientationHandler = handler;
+        return { remove: removeOrientationListener };
+      }),
+    });
+
+    await expect(startDeviceOrientationUpdates(fakeSpec)).resolves.toBe(true);
+    await expect(stopDeviceOrientationUpdates(fakeSpec)).resolves.toBeUndefined();
+
+    const listener = jest.fn();
+    const sub = addDeviceOrientationListener(listener, fakeSpec);
+    orientationHandler?.({
+      rollDegrees: 91.2,
+      levelOffsetDegrees: 1.2,
+      orientationDegrees: 89,
+      isFlat: false,
+      isLevel: true,
+      timestampMs: 555,
+    });
+    expect(listener).toHaveBeenCalledWith({
+      rollDegrees: 91.2,
+      levelOffsetDegrees: 1.2,
+      orientationDegrees: 90,
+      isFlat: false,
+      isLevel: true,
+      timestampMs: 555,
+    });
+    sub.remove();
+    expect(removeOrientationListener).toHaveBeenCalledTimes(1);
   });
 });
