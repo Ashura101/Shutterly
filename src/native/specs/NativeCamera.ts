@@ -31,6 +31,7 @@ export type CameraStreamCapabilityPayload = {
   highResolutionCount: number;
   maxHighResolution?: CameraSizePayload;
   sampleResolutions: ReadonlyArray<CameraSizePayload>;
+  resolutions?: ReadonlyArray<CameraSizePayload>;
 };
 
 export type CameraManualSensorPayload = {
@@ -48,6 +49,28 @@ export type CameraManualSensorPayload = {
   awbModes: ReadonlyArray<string>;
   opticalStabilizationModes: ReadonlyArray<string>;
   videoStabilizationModes: ReadonlyArray<string>;
+  colorCorrectionModes?: ReadonlyArray<string>;
+  colorTemperatureRange?: CameraIntRangePayload;
+  aeLockAvailable?: boolean;
+  awbLockAvailable?: boolean;
+  aeTargetFpsRanges?: ReadonlyArray<CameraIntRangePayload>;
+  supportsManualWhiteBalance?: boolean;
+  supportsColorTemperature?: boolean;
+};
+
+export type VideoCapabilitiesSummaryPayload = {
+  supportedQualities: ReadonlyArray<string>;
+  supportedResolutions: ReadonlyArray<CameraSizePayload>;
+  aeTargetFpsRanges: ReadonlyArray<CameraIntRangePayload>;
+  supportedFrameRates: ReadonlyArray<number>;
+  highSpeedFpsRanges: ReadonlyArray<CameraIntRangePayload>;
+  stabilizationModes: ReadonlyArray<string>;
+  supportsVideoStabilization: boolean;
+  supportsOpticalStabilization: boolean;
+  supportedCodecs: ReadonlyArray<string>;
+  supportedDynamicRangeProfiles: ReadonlyArray<string>;
+  supportsTenBitHdr: boolean;
+  recommendedTenBitProfile?: string;
 };
 
 export type CameraExtensionStatusPayload = {
@@ -84,6 +107,11 @@ export type CameraDeviceCapabilityPayload = {
   manualSensor: CameraManualSensorPayload;
   cameraXExtensions: ReadonlyArray<CameraExtensionStatusPayload>;
   inspectionError?: string;
+  hasFlashUnit?: boolean;
+  supportsOpticalStabilization?: boolean;
+  oisSupportedPhysicalCameraIds?: ReadonlyArray<string>;
+  supportedStillFormats?: ReadonlyArray<string>;
+  videoCapabilities?: VideoCapabilitiesSummaryPayload;
 };
 
 export type CameraCapabilityMatrixPayload = {
@@ -326,6 +354,76 @@ export type DeviceOrientationEventPayload = {
   timestampMs: number;
 };
 
+export type RggbGainsPayload = {
+  red: number;
+  greenEven: number;
+  greenOdd: number;
+  blue: number;
+};
+
+export type ProControlsPatchPayload = {
+  isoMode?: string;
+  manualIso?: number;
+  shutterMode?: string;
+  manualShutterSpeedNs?: number;
+  focusMode?: string;
+  manualFocusDistanceDiopters?: number;
+  wbMode?: string;
+  colorTemperatureKelvin?: number;
+  rggbGains?: RggbGainsPayload;
+  afLocked?: boolean;
+  aeLocked?: boolean;
+};
+
+export type ProControlStatePayload = {
+  cameraId?: string;
+  isoMode: string;
+  manualIso?: number;
+  shutterMode: string;
+  manualShutterSpeedNs?: number;
+  focusMode: string;
+  manualFocusDistanceDiopters?: number;
+  wbMode: string;
+  colorTemperatureKelvin?: number;
+  rggbGains?: RggbGainsPayload;
+  afLocked: boolean;
+  aeLocked: boolean;
+  isFixedFocus: boolean;
+  isManualSensorSupported: boolean;
+  isManualFocusSupported: boolean;
+  isManualWhiteBalanceSupported: boolean;
+  isAfLockSupported: boolean;
+  isAeLockSupported: boolean;
+  activePhysicalCameraId?: string;
+};
+
+export type SelectManualLensOptionsPayload = {
+  cameraId: string;
+  zoomRatio?: number;
+};
+
+export type ProTelemetryEventPayload = {
+  cameraId: string;
+  activePhysicalCameraId?: string;
+  activeFocalLengthMm?: number;
+  activeApertureFNumber?: number;
+  iso?: number;
+  shutterSpeedNs?: number;
+  focusDistanceDiopters?: number;
+  colorTemperature?: number;
+  afLocked: boolean;
+  aeLocked: boolean;
+  isoMode: string;
+  shutterMode: string;
+  focusMode: string;
+  wbMode: string;
+  isFixedFocus: boolean;
+  afState?: string;
+  aeState?: string;
+  awbState?: string;
+  timestampMs: number;
+};
+
 export interface Spec extends TurboModule {
   getCameraCapabilities(): Promise<CameraCapabilityMatrixPayload>;
   startPreview(
@@ -362,6 +460,12 @@ export interface Spec extends TurboModule {
   ): Promise<CameraPreferencesPayload>;
   startOrientationUpdates(): Promise<boolean>;
   stopOrientationUpdates(): Promise<void>;
+  getProControlState(): Promise<ProControlStatePayload>;
+  setProControls(patch: ProControlsPatchPayload): Promise<ProControlStatePayload>;
+  resetProControls(): Promise<ProControlStatePayload>;
+  selectManualLens(
+    options: SelectManualLensOptionsPayload,
+  ): Promise<CameraPreviewStatusPayload>;
 
   readonly onCameraStateChanged: CodegenTypes.EventEmitter<CameraStateChangedEventPayload>;
   readonly onFocusStateChanged: CodegenTypes.EventEmitter<FocusStateChangedEventPayload>;
@@ -369,6 +473,7 @@ export interface Spec extends TurboModule {
   readonly onShutter: CodegenTypes.EventEmitter<ShutterEventPayload>;
   readonly onVideoRecordingEvent: CodegenTypes.EventEmitter<VideoRecordingEventPayload>;
   readonly onDeviceOrientationChanged: CodegenTypes.EventEmitter<DeviceOrientationEventPayload>;
+  readonly onProTelemetryChanged: CodegenTypes.EventEmitter<ProTelemetryEventPayload>;
 }
 
 export default TurboModuleRegistry.get<Spec>('NativeCamera');

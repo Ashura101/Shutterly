@@ -137,6 +137,7 @@ class CameraSessionManager internal constructor(
   private val latestZoomRequestId = AtomicLong(0L)
   private val latestFocusRequestId = AtomicLong(0L)
   private val latestRecordingId = AtomicLong(0L)
+  private val latestProRequestId = AtomicLong(0L)
   private val eventListeners = CopyOnWriteArraySet<CameraSessionEventListener>()
 
   private val cameraStateThrottler =
@@ -213,6 +214,33 @@ class CameraSessionManager internal constructor(
         eventListeners.forEach { it.onVideoRecordingEvent(event) }
       }
 
+  private val proTelemetryThrottler =
+      EventThrottler<ProTelemetryEvent>(
+          scope = scope,
+          minIntervalMs = eventThrottleMs,
+          clockMs = clockMs,
+          areEquivalent = { a, b ->
+            a.cameraId == b.cameraId &&
+                a.activePhysicalCameraId == b.activePhysicalCameraId &&
+                a.iso == b.iso &&
+                a.shutterSpeedNs == b.shutterSpeedNs &&
+                a.focusDistanceDiopters == b.focusDistanceDiopters &&
+                a.colorTemperature == b.colorTemperature &&
+                a.afLocked == b.afLocked &&
+                a.aeLocked == b.aeLocked &&
+                a.isoMode == b.isoMode &&
+                a.shutterMode == b.shutterMode &&
+                a.focusMode == b.focusMode &&
+                a.wbMode == b.wbMode &&
+                a.isFixedFocus == b.isFixedFocus &&
+                a.afState == b.afState &&
+                a.aeState == b.aeState &&
+                a.awbState == b.awbState
+          },
+      ) { event ->
+        eventListeners.forEach { it.onProTelemetryChanged(event) }
+      }
+
   private val stateMachine =
       CameraSessionStateMachine(
           onStateChanged = { state -> submitCameraStateEvent(state) },
@@ -236,11 +264,15 @@ class CameraSessionManager internal constructor(
   @Volatile private var wasStoppedInBackground: Boolean = false
   @Volatile private var lastClosedInBackground: Boolean = false
   @Volatile private var recoveryAttemptCount: Int = 0
+  @Volatile private var currentProControls: ProControlState = ProControlState()
+  @Volatile private var latestLiveTelemetry: LiveCaptureTelemetry? = null
+  @Volatile private var lockedFocusDistanceFallback: Float? = null
 
   private var observedLifecycleOwnerRef: WeakReference<LifecycleOwner>? = null
   private var lifecycleUnsubscribe: (() -> Unit)? = null
   private var cameraStateUnsubscribe: (() -> Unit)? = null
   private var zoomStateUnsubscribe: (() -> Unit)? = null
+  private var telemetryUnsubscribe: (() -> Unit)? = null
   private var recoveryJob: Job? = null
 
   /** Inspects all logical and physical cameras and populates [capabilityRegistry]. */
@@ -362,12 +394,15 @@ class CameraSessionManager internal constructor(
     lastClosedInBackground = false
     desiredConfig = config
 
-    return sessionMutex.withLock {
-      if (requestId != latestRequestId.get()) {
-        return@withLock getStatus()
-      }
-      bindDesiredConfigLocked(config = config, requestId = requestId, isRecovery = false)
-    }
+    val status =
+        sessionMutex.withLock {
+          if (requestId != latestRequestId.get()) {
+            return@withLock getStatus()
+          }
+          bindDesiredConfigLocked(config = config, requestId = requestId, isRecovery = false)
+        }
+    applyActiveProControlsBestEffort()
+    return status
   }
 
   /** Unbinds all CameraX use cases and resets session state to [CameraSessionState.Idle]. */
@@ -384,6 +419,7 @@ class CameraSessionManager internal constructor(
       withContext(mainDispatcher) {
         detachCameraStateObserver()
         detachZoomStateObserver()
+        detachTelemetryObserver()
         detachLifecycleObserver()
         activeSession?.setSurfaceProvider(null)
         backend.unbindAll()
@@ -391,12 +427,16 @@ class CameraSessionManager internal constructor(
         activeRecording = null
         lastVideoRecordingStatus = null
         videoEventThrottler.reset()
+        proTelemetryThrottler.reset()
         activeCameraId = null
         activeLensFacing = null
         currentZoomRatio = 1.0f
         currentExposureIndex = 0
         currentFlashMode = CameraFlashMode.OFF
         currentAspectRatio = ASPECT_RATIO_4_3
+        currentProControls = ProControlState()
+        latestLiveTelemetry = null
+        lockedFocusDistanceFallback = null
         stateMachine.resetToIdle()
         Log.i(TAG, "Stopped CameraX preview")
         getStatus()
@@ -436,6 +476,7 @@ class CameraSessionManager internal constructor(
         )
     currentZoomRatio = zoomState.zoomRatio
     submitZoomChangedEvent(zoomState)
+    onZoomOrLensStateChanged(session, cameraId, zoomState.zoomRatio)
     return zoomState
   }
 
@@ -472,7 +513,166 @@ class CameraSessionManager internal constructor(
         )
     currentZoomRatio = zoomState.zoomRatio
     submitZoomChangedEvent(zoomState)
+    onZoomOrLensStateChanged(session, cameraId, zoomState.zoomRatio)
     return zoomState
+  }
+
+  /** Returns the active Pro manual control state for the current camera and zoom. */
+  fun getProControlState(): ProControlState {
+    val cameraId = activeCameraId ?: activeSession?.resolvedCameraId
+    if (cameraId == null) {
+      return currentProControls
+    }
+    return ProControlResolver.resolve(
+        current = currentProControls,
+        patch = ProControlsPatch(),
+        profile = capabilityRegistry.getLensProfile(cameraId),
+        isFixedFocusAtActiveZoom = capabilityRegistry.isFixedFocusAtZoom(cameraId, currentZoomRatio),
+        liveTelemetry = latestLiveTelemetry,
+        activePhysicalCameraId = resolveActivePhysicalCameraId(cameraId, currentZoomRatio),
+    )
+  }
+
+  /**
+   * Updates Pro manual controls (ISO, shutter speed, manual focus, white balance, AF-L, AE-L),
+   * clamping parameters to hardware bounds, guarding fixed-focus / unsupported controls, and
+   * applying Camera2 [CaptureRequestOptions] via [Camera2CameraControl].
+   */
+  suspend fun setProControls(patch: ProControlsPatch): ProControlState {
+    val session =
+        activeSession
+            ?: throw CameraSessionException(
+                "Camera preview must be active before updating Pro controls.",
+            )
+    val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
+    val profile = capabilityRegistry.getLensProfile(cameraId)
+    val isFixed = capabilityRegistry.isFixedFocusAtZoom(cameraId, currentZoomRatio)
+    val physicalId = resolveActivePhysicalCameraId(cameraId, currentZoomRatio)
+
+    val previous = currentProControls
+    val next =
+        ProControlResolver.resolve(
+            current = previous,
+            patch = patch,
+            profile = profile,
+            isFixedFocusAtActiveZoom = isFixed,
+            liveTelemetry = latestLiveTelemetry,
+            activePhysicalCameraId = physicalId,
+        )
+
+    if (next.focusMode == ProControlMode.AUTO && next.afLocked) {
+      if (!previous.afLocked || previous.focusMode == ProControlMode.MANUAL ||
+          lockedFocusDistanceFallback == null) {
+        lockedFocusDistanceFallback =
+            latestLiveTelemetry?.focusDistanceDiopters ?: profile?.hyperfocalDistanceDiopters ?: 0.0f
+      }
+    } else {
+      lockedFocusDistanceFallback = null
+    }
+
+    currentProControls = next
+    val request =
+        ProControlResolver.toCamera2Request(
+            state = next,
+            profile = profile,
+            liveTelemetry = latestLiveTelemetry,
+            lockedFocusDistanceFallback = lockedFocusDistanceFallback,
+        )
+    val requestId = latestProRequestId.incrementAndGet()
+    try {
+      session.applyCamera2CaptureRequestOptions(request)
+    } catch (e: CameraOperationCancelledException) {
+      if (requestId != latestProRequestId.get() || activeSession !== session) {
+        return currentProControls
+      }
+      throw CameraSessionException("Pro control update cancelled", e)
+    }
+
+    submitProTelemetryEvent(cameraId = cameraId, forceImmediate = true)
+    return next
+  }
+
+  /** Resets all manual Pro controls and AF-L/AE-L locks back to AUTO defaults. */
+  suspend fun resetProControls(): ProControlState {
+    val session = activeSession
+    val cameraId = activeCameraId ?: session?.resolvedCameraId
+    val profile = cameraId?.let(capabilityRegistry::getLensProfile)
+    val isFixed =
+        cameraId?.let { capabilityRegistry.isFixedFocusAtZoom(it, currentZoomRatio) } ?: false
+    val physicalId = cameraId?.let { resolveActivePhysicalCameraId(it, currentZoomRatio) }
+
+    latestProRequestId.incrementAndGet()
+    lockedFocusDistanceFallback = null
+    val resetState =
+        ProControlResolver.resolve(
+            current = ProControlState(cameraId = cameraId),
+            patch = ProControlsPatch(),
+            profile = profile,
+            isFixedFocusAtActiveZoom = isFixed,
+            liveTelemetry = latestLiveTelemetry,
+            activePhysicalCameraId = physicalId,
+        )
+    currentProControls = resetState
+
+    if (session != null) {
+      try {
+        session.clearCamera2CaptureRequestOptions()
+      } catch (_: CameraOperationCancelledException) {
+        // Superseded by session change
+      }
+      if (cameraId != null) {
+        submitProTelemetryEvent(cameraId = cameraId, forceImmediate = true)
+      }
+    }
+    return resetState
+  }
+
+  /**
+   * Selects a specific camera lens (`0` Logical, `2` Ultrawide, `1` Front, `3` Front Secondary)
+   * with optional [ManualLensOptions.zoomRatio] (`1×` / `3×` on logical `0`). If a physical-only
+   * sub-camera ID (such as `5` or `6`) is supplied, routes through its parent logical camera at
+   * the matching optical zoom ratio when capabilities are cached.
+   */
+  suspend fun selectManualLens(
+      lifecycleOwner: LifecycleOwner,
+      options: ManualLensOptions,
+  ): CameraPreviewStatus {
+    val requestedId = options.cameraId.trim()
+    require(requestedId.isNotEmpty()) { "Manual lens cameraId must not be empty." }
+
+    val requestedProfile = capabilityRegistry.getLensProfile(requestedId)
+    val targetCameraId: String
+    val targetZoom: Float?
+    val targetFacing: String
+
+    if (requestedProfile != null && requestedProfile.isPhysicalOnly) {
+      val rawDevice =
+          capabilityRegistry.getCachedSnapshot()?.cameras?.firstOrNull { it.cameraId == requestedId }
+      val parentId = rawDevice?.parentLogicalIds?.firstOrNull()
+          ?: throw IllegalArgumentException(
+              "Physical-only lens '$requestedId' has no parent logical camera.",
+          )
+      val parentProfile = capabilityRegistry.getLensProfile(parentId)
+      targetCameraId = parentId
+      targetFacing = parentProfile?.lensFacing ?: requestedProfile.lensFacing
+      targetZoom =
+          options.zoomRatio ?: inferZoomRatioForPhysicalSubCamera(parentProfile, requestedProfile)
+    } else {
+      targetCameraId = requestedId
+      targetFacing = requestedProfile?.lensFacing ?: (activeLensFacing ?: "BACK")
+      targetZoom = options.zoomRatio
+    }
+
+    startPreview(
+        lifecycleOwner = lifecycleOwner,
+        cameraId = targetCameraId,
+        lensFacing = targetFacing,
+        aspectRatio = currentAspectRatio,
+    )
+    if (targetZoom != null) {
+      setZoomRatio(targetZoom)
+    }
+    return getStatus()
   }
 
   /**
@@ -501,8 +701,16 @@ class CameraSessionManager internal constructor(
         } ?: throw CameraSessionException("Preview metering surface is not ready.")
 
     val isFixedFocus = capabilityRegistry.isFixedFocusAtZoom(cameraId, currentZoomRatio)
-    if (isFixedFocus) {
-      val aeSupported = session.isFocusMeteringSupported(meteringPoint, FocusMeteringAction.FLAG_AE)
+    val manualOrLockedFocus =
+        !isFixedFocus &&
+            (currentProControls.focusMode == ProControlMode.MANUAL || currentProControls.afLocked)
+    if (isFixedFocus || manualOrLockedFocus) {
+      val aeAllowed =
+          currentProControls.isoMode == ProControlMode.AUTO &&
+              currentProControls.shutterMode == ProControlMode.AUTO &&
+              !currentProControls.aeLocked
+      val aeSupported =
+          aeAllowed && session.isFocusMeteringSupported(meteringPoint, FocusMeteringAction.FLAG_AE)
       var aeMetered = false
       if (aeSupported) {
         try {
@@ -519,11 +727,11 @@ class CameraSessionManager internal constructor(
       val result =
           CameraFocusStateResult(
               cameraId = cameraId,
-              state = CameraFocusState.FIXED_FOCUS,
+              state = if (isFixedFocus) CameraFocusState.FIXED_FOCUS else CameraFocusState.LOCKED,
               normalizedX = x,
               normalizedY = y,
-              isFixedFocus = true,
-              isFocusSuccessful = false,
+              isFixedFocus = isFixedFocus,
+              isFocusSuccessful = if (isFixedFocus) false else true,
               aeMetered = aeMetered,
           )
       if (requestId == latestFocusRequestId.get() && activeSession === session) {
@@ -836,17 +1044,26 @@ class CameraSessionManager internal constructor(
             croppedTempFile = cropped.file
           }
 
-          val lensProfile = capabilityRegistry.getLensProfile(cameraId)
+          val physicalId = resolveActivePhysicalCameraId(cameraId, currentZoomRatio)
+          val effectiveLensProfile = resolveEffectiveLensProfile(cameraId, currentZoomRatio, physicalId)
+          val effectiveIso = latestLiveTelemetry?.iso ?: currentProControls.manualIso
+          val effectiveShutterNs =
+              latestLiveTelemetry?.shutterSpeedNs ?: currentProControls.manualShutterSpeedNs
           val fallbackExif =
               CapturedPhotoExifMetadata(
                   orientation =
                       ExifMetadataPreserver.exifOrientationFromRotationDegrees(rotationDegrees),
                   timestampMs = capturedAtMs,
-                  focalLengthMm = lensProfile?.focalLengthsMm?.firstOrNull(),
-                  apertureFNumber = lensProfile?.aperturesFNumber?.firstOrNull(),
+                  focalLengthMm = effectiveLensProfile?.focalLengthsMm?.firstOrNull(),
+                  apertureFNumber = effectiveLensProfile?.aperturesFNumber?.firstOrNull(),
+                  iso = effectiveIso,
+                  exposureTimeNs = effectiveShutterNs,
                   make = Build.MANUFACTURER?.takeIf(String::isNotBlank),
                   model = Build.MODEL?.takeIf(String::isNotBlank),
-                  lensModel = lensProfile?.let { buildLensModelLabel(it.cameraId, it.focalLengthsMm) },
+                  lensModel =
+                      effectiveLensProfile?.let {
+                        buildLensModelLabel(cameraId, it.focalLengthsMm, physicalId)
+                      },
                   software = ExifMetadataPreserver.DEFAULT_SOFTWARE,
               )
 
@@ -1559,6 +1776,7 @@ class CameraSessionManager internal constructor(
           currentExposureIndex = appliedEv
         }
       }
+      applyActiveProControlsBestEffort()
     }
     return status
   }
@@ -1601,7 +1819,10 @@ class CameraSessionManager internal constructor(
 
       detachCameraStateObserver()
       detachZoomStateObserver()
+      detachTelemetryObserver()
       activeSession = null
+      latestLiveTelemetry = null
+      lockedFocusDistanceFallback = null
       ensureLifecycleObserver(lifecycleOwner)
       isForegroundActive = backend.isLifecycleAtLeastStarted(lifecycleOwner)
 
@@ -1645,6 +1866,7 @@ class CameraSessionManager internal constructor(
       currentExposureIndex = 0
       currentFlashMode = CameraFlashMode.OFF
       currentAspectRatio = config.aspectRatio
+      reconcileProControlsLocked(resolvedId, currentZoomRatio)
 
       cameraStateUnsubscribe =
           session.observeCameraState { event ->
@@ -1665,7 +1887,12 @@ class CameraSessionManager internal constructor(
                           capabilityRegistry.isFixedFocusAtZoom(resolvedId, rawZoom.zoomRatio),
                   ),
               )
+              onZoomOrLensStateChanged(session, resolvedId, rawZoom.zoomRatio)
             }
+          }
+      telemetryUnsubscribe =
+          session.observeCaptureTelemetry { telemetry ->
+            handleLiveCaptureTelemetry(session, resolvedId, telemetry)
           }
 
       if (stateMachine.current is CameraSessionState.Opening ||
@@ -1914,6 +2141,7 @@ class CameraSessionManager internal constructor(
     lastClosedInBackground = false
     detachCameraStateObserver()
     detachZoomStateObserver()
+    detachTelemetryObserver()
     detachLifecycleObserver()
     activeRecording?.let { tracker ->
       tracker.recordingHandle?.stop()
@@ -1925,6 +2153,7 @@ class CameraSessionManager internal constructor(
     activeRecording = null
     lastVideoRecordingStatus = null
     videoEventThrottler.reset()
+    proTelemetryThrottler.reset()
     activeSession = null
     activeCameraId = null
     activeLensFacing = null
@@ -1932,6 +2161,9 @@ class CameraSessionManager internal constructor(
     currentExposureIndex = 0
     currentFlashMode = CameraFlashMode.OFF
     currentAspectRatio = ASPECT_RATIO_4_3
+    currentProControls = ProControlState()
+    latestLiveTelemetry = null
+    lockedFocusDistanceFallback = null
     stateMachine.resetToIdle()
   }
 
@@ -1943,6 +2175,11 @@ class CameraSessionManager internal constructor(
   private fun detachZoomStateObserver() {
     zoomStateUnsubscribe?.invoke()
     zoomStateUnsubscribe = null
+  }
+
+  private fun detachTelemetryObserver() {
+    telemetryUnsubscribe?.invoke()
+    telemetryUnsubscribe = null
   }
 
   private fun resolveZoomRange(cameraId: String, session: BoundCameraSession): FloatRangeInfo {
@@ -2149,9 +2386,177 @@ class CameraSessionManager internal constructor(
   private fun useCaseAspectRatioBucket(aspectRatio: String): String =
       if (aspectRatio == ASPECT_RATIO_16_9) ASPECT_RATIO_16_9 else ASPECT_RATIO_4_3
 
-  private fun buildLensModelLabel(cameraId: String, focalLengthsMm: List<Float>): String {
+  private fun buildLensModelLabel(
+      cameraId: String,
+      focalLengthsMm: List<Float>,
+      physicalCameraId: String? = null,
+  ): String {
     val focalLabel = focalLengthsMm.firstOrNull()?.let { "${it}mm" } ?: "lens"
-    return "Shutterly Camera $cameraId ($focalLabel)"
+    val cameraTag =
+        if (physicalCameraId != null && physicalCameraId != cameraId) {
+          "$cameraId/$physicalCameraId"
+        } else {
+          cameraId
+        }
+    return "Shutterly Camera $cameraTag ($focalLabel)"
+  }
+
+  private fun reconcileProControlsLocked(cameraId: String, zoomRatio: Float): Boolean {
+    val previous = currentProControls
+    val profile = capabilityRegistry.getLensProfile(cameraId)
+    val isFixed = capabilityRegistry.isFixedFocusAtZoom(cameraId, zoomRatio)
+    val physicalId = resolveActivePhysicalCameraId(cameraId, zoomRatio)
+    val next =
+        ProControlResolver.resolve(
+            current = previous,
+            patch = ProControlsPatch(),
+            profile = profile,
+            isFixedFocusAtActiveZoom = isFixed,
+            liveTelemetry = latestLiveTelemetry,
+            activePhysicalCameraId = physicalId,
+        )
+    if (isFixed || next.focusMode == ProControlMode.MANUAL || !next.afLocked) {
+      lockedFocusDistanceFallback = null
+    }
+    currentProControls = next
+    return previous != next
+  }
+
+  private fun onZoomOrLensStateChanged(
+      session: BoundCameraSession,
+      cameraId: String,
+      zoomRatio: Float,
+  ) {
+    if (activeSession !== session) return
+    val zoomPhysicalId =
+        capabilityRegistry.resolvePhysicalSubCameraForZoom(cameraId, zoomRatio)?.cameraId
+    if (zoomPhysicalId != null && latestLiveTelemetry?.activePhysicalCameraId != zoomPhysicalId) {
+      latestLiveTelemetry = latestLiveTelemetry?.copy(activePhysicalCameraId = null)
+    }
+    val changed = reconcileProControlsLocked(cameraId, zoomRatio)
+    if (changed) {
+      val state = currentProControls
+      val profile = capabilityRegistry.getLensProfile(cameraId)
+      val request =
+          ProControlResolver.toCamera2Request(
+              state = state,
+              profile = profile,
+              liveTelemetry = latestLiveTelemetry,
+              lockedFocusDistanceFallback = lockedFocusDistanceFallback,
+          )
+      scope.launch {
+        if (activeSession === session) {
+          runCatching { session.applyCamera2CaptureRequestOptions(request) }
+        }
+      }
+    }
+    submitProTelemetryEvent(cameraId = cameraId, forceImmediate = changed)
+  }
+
+  private suspend fun applyActiveProControlsBestEffort() {
+    val session = activeSession ?: return
+    val cameraId = activeCameraId ?: session.resolvedCameraId ?: return
+    val profile = capabilityRegistry.getLensProfile(cameraId)
+    val request =
+        ProControlResolver.toCamera2Request(
+            state = currentProControls,
+            profile = profile,
+            liveTelemetry = latestLiveTelemetry,
+            lockedFocusDistanceFallback = lockedFocusDistanceFallback,
+        )
+    if (request.hasAnyOverride) {
+      runCatching { session.applyCamera2CaptureRequestOptions(request) }
+    }
+    submitProTelemetryEvent(cameraId = cameraId, forceImmediate = true)
+  }
+
+  private fun handleLiveCaptureTelemetry(
+      session: BoundCameraSession,
+      cameraId: String,
+      telemetry: LiveCaptureTelemetry,
+  ) {
+    if (activeSession !== session) return
+    latestLiveTelemetry = telemetry
+    val physicalId =
+        telemetry.activePhysicalCameraId ?: resolveActivePhysicalCameraId(cameraId, currentZoomRatio)
+    if (currentProControls.activePhysicalCameraId != physicalId) {
+      currentProControls = currentProControls.copy(activePhysicalCameraId = physicalId)
+    }
+    submitProTelemetryEvent(cameraId = cameraId, forceImmediate = false)
+  }
+
+  private fun submitProTelemetryEvent(cameraId: String, forceImmediate: Boolean) {
+    val state = currentProControls
+    val telemetry = latestLiveTelemetry
+    val physicalId =
+        telemetry?.activePhysicalCameraId
+            ?: state.activePhysicalCameraId
+            ?: resolveActivePhysicalCameraId(cameraId, currentZoomRatio)
+    val effectiveProfile = resolveEffectiveLensProfile(cameraId, currentZoomRatio, physicalId)
+
+    val event =
+        ProTelemetryEvent(
+            cameraId = cameraId,
+            activePhysicalCameraId = physicalId,
+            activeFocalLengthMm = effectiveProfile?.focalLengthsMm?.firstOrNull()?.toDouble(),
+            activeApertureFNumber = effectiveProfile?.aperturesFNumber?.firstOrNull()?.toDouble(),
+            iso = telemetry?.iso ?: state.manualIso,
+            shutterSpeedNs = telemetry?.shutterSpeedNs ?: state.manualShutterSpeedNs,
+            focusDistanceDiopters =
+                (telemetry?.focusDistanceDiopters ?: state.manualFocusDistanceDiopters)?.toDouble(),
+            colorTemperature = telemetry?.colorTemperature ?: state.colorTemperatureKelvin,
+            afLocked = state.afLocked,
+            aeLocked = state.aeLocked,
+            isoMode = state.isoMode.name,
+            shutterMode = state.shutterMode.name,
+            focusMode = state.focusMode.name,
+            wbMode = state.wbMode.name,
+            isFixedFocus = state.isFixedFocus,
+            afState = ProControlResolver.afStateName(telemetry?.afState),
+            aeState = ProControlResolver.aeStateName(telemetry?.aeState),
+            awbState = ProControlResolver.awbStateName(telemetry?.awbState),
+            timestampMs = clockMs(),
+        )
+    if (forceImmediate) {
+      proTelemetryThrottler.reset()
+      eventListeners.forEach { it.onProTelemetryChanged(event) }
+    } else {
+      proTelemetryThrottler.submit(event)
+    }
+  }
+
+  private fun resolveActivePhysicalCameraId(cameraId: String, zoomRatio: Float): String? {
+    val livePhysical = latestLiveTelemetry?.activePhysicalCameraId
+    if (!livePhysical.isNullOrBlank()) {
+      return livePhysical
+    }
+    return capabilityRegistry.resolvePhysicalSubCameraForZoom(cameraId, zoomRatio)?.cameraId
+  }
+
+  private fun resolveEffectiveLensProfile(
+      cameraId: String,
+      zoomRatio: Float,
+      physicalId: String? = resolveActivePhysicalCameraId(cameraId, zoomRatio),
+  ) =
+      physicalId?.let { capabilityRegistry.getLensProfile(it) }
+          ?: capabilityRegistry.getLensProfile(cameraId)
+
+  private fun inferZoomRatioForPhysicalSubCamera(
+      parent: com.shutterly.camera.capabilities.LensCapabilityProfile?,
+      sub: com.shutterly.camera.capabilities.LensCapabilityProfile,
+  ): Float {
+    val parentMin = parent?.zoomRatioRange?.min ?: 1.0f
+    val parentMax = parent?.zoomRatioRange?.max ?: 1.0f
+    val parentFocal = parent?.focalLengthsMm?.firstOrNull()
+    val subFocal = sub.focalLengthsMm.firstOrNull()
+    if (parentFocal != null && subFocal != null) {
+      return when {
+        subFocal < parentFocal - 0.2f -> maxOf(0.6f, parentMin)
+        subFocal > parentFocal + 0.2f -> minOf(3.0f, parentMax)
+        else -> 1.0f.coerceIn(parentMin, parentMax)
+      }
+    }
+    return 1.0f.coerceIn(parentMin, parentMax)
   }
 
   private fun normalizeAspectRatio(aspectRatio: String?): String =

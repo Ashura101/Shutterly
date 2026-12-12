@@ -231,6 +231,8 @@ interface CameraSessionEventListener {
   fun onShutter(event: ShutterEvent) {}
 
   fun onVideoRecordingEvent(event: VideoRecordingEvent) {}
+
+  fun onProTelemetryChanged(event: ProTelemetryEvent) {}
 }
 
 /** Provides CameraX [MeteringPoint] instances from normalized `[0..1]` preview coordinates. */

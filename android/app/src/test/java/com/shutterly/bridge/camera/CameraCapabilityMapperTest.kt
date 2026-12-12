@@ -12,11 +12,16 @@ import com.shutterly.camera.CameraStateChangedEvent
 import com.shutterly.camera.CameraVideoRecordingState
 import com.shutterly.camera.CameraZoomState
 import com.shutterly.camera.FocusStateChangedEvent
+import com.shutterly.camera.ProControlMode
+import com.shutterly.camera.ProControlState
+import com.shutterly.camera.ProTelemetryEvent
+import com.shutterly.camera.RggbGains
 import com.shutterly.camera.SmokeCaptureResult
 import com.shutterly.camera.VideoRecordingEvent
 import com.shutterly.camera.VideoRecordingResult
 import com.shutterly.camera.VideoRecordingStatus
 import com.shutterly.camera.ZoomChangedEvent
+import com.shutterly.camera.CameraWhiteBalanceMode
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.CameraDeviceCapability
 import com.shutterly.camera.capabilities.CameraExtensionStatus
@@ -313,6 +318,74 @@ class CameraCapabilityMapperTest {
       map.putString("state", "FINALIZED")
       map.putString("outputUri", "content://media/external/video/media/77")
       map.putDouble("timestampMs", 999.0)
+    }
+  }
+
+  @Test
+  fun `toWritableMap maps ProControlState and ProTelemetryEvent`() {
+    val map = mockk<WritableMap>(relaxed = true)
+    val array = mockk<WritableArray>(relaxed = true)
+    val mapper = CameraCapabilityMapper(mapFactory = { map }, arrayFactory = { array })
+
+    mapper.toWritableMap(
+        ProControlState(
+            cameraId = "0",
+            isoMode = ProControlMode.MANUAL,
+            manualIso = 400,
+            shutterMode = ProControlMode.MANUAL,
+            manualShutterSpeedNs = 10_000_000L,
+            focusMode = ProControlMode.MANUAL,
+            manualFocusDistanceDiopters = 2.5f,
+            wbMode = CameraWhiteBalanceMode.MANUAL,
+            colorTemperatureKelvin = 5500,
+            rggbGains = RggbGains(1.2f, 1.0f, 1.0f, 1.8f),
+            afLocked = false,
+            aeLocked = true,
+            isFixedFocus = false,
+            isManualSensorSupported = true,
+            isManualFocusSupported = true,
+            isManualWhiteBalanceSupported = true,
+            isAfLockSupported = true,
+            isAeLockSupported = true,
+            activePhysicalCameraId = "5",
+        ),
+    )
+
+    mapper.toWritableMap(
+        ProTelemetryEvent(
+            cameraId = "0",
+            activePhysicalCameraId = "6",
+            activeFocalLengthMm = 7.0,
+            activeApertureFNumber = 2.4,
+            iso = 200,
+            shutterSpeedNs = 8_000_000L,
+            focusDistanceDiopters = 1.5,
+            colorTemperature = 5400,
+            afLocked = true,
+            aeLocked = false,
+            isoMode = "AUTO",
+            shutterMode = "AUTO",
+            focusMode = "AUTO",
+            wbMode = "DAYLIGHT",
+            isFixedFocus = false,
+            afState = "FOCUSED_LOCKED",
+            aeState = "CONVERGED",
+            awbState = "CONVERGED",
+            timestampMs = 1234L,
+        ),
+    )
+
+    verify {
+      map.putInt("manualIso", 400)
+      map.putDouble("manualShutterSpeedNs", 10_000_000.0)
+      map.putDouble("manualFocusDistanceDiopters", 2.5)
+      map.putInt("colorTemperatureKelvin", 5500)
+      map.putBoolean("aeLocked", true)
+      map.putString("activePhysicalCameraId", "6")
+      map.putDouble("activeFocalLengthMm", 7.0)
+      map.putDouble("activeApertureFNumber", 2.4)
+      map.putInt("iso", 200)
+      map.putString("afState", "FOCUSED_LOCKED")
     }
   }
 }

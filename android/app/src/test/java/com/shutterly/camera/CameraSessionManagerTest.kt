@@ -810,6 +810,125 @@ class CameraSessionManagerTest {
         assertEquals("No valid data recorded", errorEvent.errorMessage)
       }
 
+  @Test
+  fun `setProControls applies clamped Camera2 requests, guards fixed-focus, and supports independent AF-L and AE-L`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val manager = createManager(backend, dispatcher)
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+        val telemetryEvents = mutableListOf<ProTelemetryEvent>()
+        manager.addEventListener(
+            object : CameraSessionEventListener {
+              override fun onProTelemetryChanged(event: ProTelemetryEvent) {
+                telemetryEvents.add(event)
+              }
+            },
+        )
+
+        manager.inspectCapabilities(forceRefresh = true)
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+
+        val session = backend.activeSessions.single()
+        session.emitTelemetry(
+            LiveCaptureTelemetry(
+                iso = 125,
+                shutterSpeedNs = 8_000_000L,
+                focusDistanceDiopters = 1.2f,
+                colorTemperature = 5300,
+                activePhysicalCameraId = "5",
+            ),
+        )
+        advanceUntilIdle()
+
+        val applied =
+            manager.setProControls(
+                ProControlsPatch(
+                    manualIso = 6400, // clamped to 3200
+                    manualShutterSpeedNs = 500_000_000L, // clamped to 149_993_768
+                    manualFocusDistanceDiopters = 15.0f, // clamped to 10.0
+                    wbMode = CameraWhiteBalanceMode.MANUAL,
+                    colorTemperatureKelvin = 5600,
+                ),
+            )
+        assertEquals(3200, applied.manualIso)
+        assertEquals(149_993_768L, applied.manualShutterSpeedNs)
+        assertEquals(10.0f, applied.manualFocusDistanceDiopters!!, 0.001f)
+        assertEquals(CameraWhiteBalanceMode.MANUAL, applied.wbMode)
+        assertEquals(5600, applied.colorTemperatureKelvin)
+        assertEquals(1, session.appliedRequests.size)
+        assertTrue(session.appliedRequests.last().aeModeOff)
+        assertTrue(session.appliedRequests.last().afModeOff)
+        assertTrue(session.appliedRequests.last().useColorTemperatureCct)
+
+        // Independent AF-L and AE-L in AUTO exposure/focus mode
+        manager.resetProControls()
+        val locked =
+            manager.setProControls(
+                ProControlsPatch(
+                    afLocked = true,
+                    aeLocked = true,
+                ),
+            )
+        assertTrue(locked.afLocked)
+        assertTrue(locked.aeLocked)
+        assertTrue(session.appliedRequests.last().afModeOff)
+        assertEquals(true, session.appliedRequests.last().aeLock)
+
+        // Tap-to-focus while AF-L is active meters AE only if AE isn't locked; when AE is locked, skips both
+        val tapResult = manager.focusAtPoint(0.5f, 0.5f)
+        assertEquals(CameraFocusState.LOCKED, tapResult.state)
+        assertFalse(tapResult.aeMetered)
+
+        // Zooming below 1.0x onto fixed-focus ultrawide sub-camera guards manual focus & AF-L
+        manager.setProControls(ProControlsPatch(manualFocusDistanceDiopters = 3.0f, afLocked = true))
+        manager.setZoomRatio(0.6f)
+        advanceUntilIdle()
+        val ultrawidePro = manager.getProControlState()
+        assertTrue(ultrawidePro.isFixedFocus)
+        assertEquals(ProControlMode.AUTO, ultrawidePro.focusMode)
+        assertFalse(ultrawidePro.afLocked)
+        assertTrue(telemetryEvents.any { it.activePhysicalCameraId == "2" && it.isFixedFocus })
+      }
+
+  @Test
+  fun `selectManualLens switches listed cameras and attributes 1x and 3x physical metadata in EXIF`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val mediaRepo = FakeMediaRepository()
+        val manager = createManager(backend, dispatcher, mediaRepository = mediaRepo)
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+        manager.inspectCapabilities(forceRefresh = true)
+
+        // Select 3x tele via physical sub-camera ID "6" -> binds logical "0" at 3.0x
+        val teleStatus =
+            manager.selectManualLens(lifecycleOwner, ManualLensOptions(cameraId = "6"))
+        advanceUntilIdle()
+        assertEquals("0", teleStatus.activeCameraId)
+
+        val teleCapture = manager.capturePhoto()
+        assertEquals(7.0, teleCapture.exif.focalLengthMm!!, 0.01)
+        assertEquals(2.4, teleCapture.exif.apertureFNumber!!, 0.01)
+        assertEquals("Shutterly Camera 0/6 (7.0mm)", teleCapture.exif.lensModel)
+
+        // Switch directly to listed ultrawide "2" -> fixed-focus guarded
+        val uwStatus =
+            manager.selectManualLens(lifecycleOwner, ManualLensOptions(cameraId = "2"))
+        advanceUntilIdle()
+        assertEquals("2", uwStatus.activeCameraId)
+        assertTrue(manager.getProControlState().isFixedFocus)
+
+        // Switch to front secondary "3"
+        val frontSecondary =
+            manager.selectManualLens(lifecycleOwner, ManualLensOptions(cameraId = "3"))
+        advanceUntilIdle()
+        assertEquals("3", frontSecondary.activeCameraId)
+        assertEquals("FRONT", frontSecondary.lensFacing)
+      }
+
   private fun createManager(
       backend: FakeCameraSessionBackend,
       dispatcher: TestDispatcher,
@@ -865,8 +984,8 @@ class CameraSessionManagerTest {
             deviceManufacturer = "samsung",
             deviceModel = "SM-S931B",
             sdkInt = 36,
-            logicalCameraIdCount = 3,
-            totalEnumeratedCameraCount = 3,
+            logicalCameraIdCount = 4,
+            totalEnumeratedCameraCount = 6,
             cameraXAvailable = true,
             cameraXExtensionsAvailable = true,
             cameraXError = null,
@@ -876,7 +995,7 @@ class CameraSessionManagerTest {
                         cameraId = "0",
                         facing = "BACK",
                         isLogical = true,
-                        physicalIds = listOf("2"),
+                        physicalIds = listOf("2", "5", "6"),
                         zoomRange = FloatRangeInfo(0.6f, 10.0f),
                         minFocusDiopters = 10.0f,
                         hasFlash = true,
@@ -898,6 +1017,41 @@ class CameraSessionManagerTest {
                         zoomRange = FloatRangeInfo(1.0f, 8.0f),
                         minFocusDiopters = 0.0f,
                         hasFlash = true,
+                    ),
+                    fakeCameraDevice(
+                        cameraId = "3",
+                        facing = "FRONT",
+                        isLogical = false,
+                        physicalIds = emptyList(),
+                        zoomRange = FloatRangeInfo(1.0f, 8.0f),
+                        minFocusDiopters = 5.0f,
+                        hasFlash = false,
+                    ),
+                    fakeCameraDevice(
+                        cameraId = "5",
+                        facing = "BACK",
+                        isLogical = false,
+                        listed = false,
+                        parentIds = listOf("0"),
+                        physicalIds = emptyList(),
+                        zoomRange = FloatRangeInfo(1.0f, 8.0f),
+                        minFocusDiopters = 10.0f,
+                        hasFlash = true,
+                        focalMm = 5.4f,
+                        aperture = 1.8f,
+                    ),
+                    fakeCameraDevice(
+                        cameraId = "6",
+                        facing = "BACK",
+                        isLogical = false,
+                        listed = false,
+                        parentIds = listOf("0"),
+                        physicalIds = emptyList(),
+                        zoomRange = FloatRangeInfo(1.0f, 8.0f),
+                        minFocusDiopters = 2.5f,
+                        hasFlash = true,
+                        focalMm = 7.0f,
+                        aperture = 2.4f,
                     ),
                 ),
         )
@@ -957,19 +1111,23 @@ class CameraSessionManagerTest {
         zoomRange: FloatRangeInfo,
         minFocusDiopters: Float,
         hasFlash: Boolean,
+        listed: Boolean = true,
+        parentIds: List<String> = emptyList(),
+        focalMm: Float = if (cameraId == "2") 2.2f else 5.4f,
+        aperture: Float = 1.8f,
     ): CameraDeviceCapability =
         CameraDeviceCapability(
             cameraId = cameraId,
-            listedInCameraIdList = true,
-            isPhysicalOnly = false,
-            parentLogicalIds = emptyList(),
+            listedInCameraIdList = listed,
+            isPhysicalOnly = !listed && parentIds.isNotEmpty(),
+            parentLogicalIds = parentIds,
             lensFacing = facing,
             hardwareLevel = "LEVEL_3",
             isLogicalMultiCamera = isLogical,
             physicalCameraIds = physicalIds,
             sensorOrientation = 90,
-            focalLengthsMm = listOf(if (cameraId == "2") 2.2f else 5.4f),
-            aperturesFNumber = listOf(1.8f),
+            focalLengthsMm = listOf(focalMm),
+            aperturesFNumber = listOf(aperture),
             sensorPhysicalSizeMm = null,
             pixelArraySize = SizeInfo(4080, 3060, 12.48),
             activeArraySize = SizeInfo(4080, 3060, 12.48),
@@ -997,9 +1155,15 @@ class CameraSessionManagerTest {
                     aeModes = listOf("ON"),
                     afModes =
                         if (minFocusDiopters > 0f) listOf("CONTINUOUS_PICTURE") else listOf("OFF"),
-                    awbModes = listOf("AUTO"),
-                    opticalStabilizationModes = listOf("OFF"),
-                    videoStabilizationModes = listOf("OFF"),
+                    awbModes = listOf("OFF", "AUTO", "DAYLIGHT"),
+                    opticalStabilizationModes = listOf("ON"),
+                    videoStabilizationModes = listOf("ON"),
+                    colorCorrectionModes = listOf("FAST", "TRANSFORM_MATRIX", "CCT"),
+                    colorTemperatureRange = IntRangeInfo(2000, 10000),
+                    aeLockAvailable = true,
+                    awbLockAvailable = true,
+                    supportsManualWhiteBalance = true,
+                    supportsColorTemperature = true,
                 ),
             cameraXExtensions = listOf(CameraExtensionStatus("NIGHT", 4, true)),
             hasFlashUnit = hasFlash,
@@ -1027,6 +1191,8 @@ class CameraSessionManagerTest {
     var lastVideoRecordingPaused = false
     var lastVideoRecordingStopped = false
     val focusFlagsHistory = mutableListOf<Int>()
+    val appliedRequests = mutableListOf<Camera2ManualCaptureRequest>()
+    var clearCamera2Count = 0
 
     private var currentZoom = 1.0f
     private var currentLinearZoom =
@@ -1034,6 +1200,7 @@ class CameraSessionManagerTest {
     private var currentExposureIndex = 0
     private var listener: ((CameraHardwareStateEvent) -> Unit)? = null
     private var zoomListener: ((RawZoomState) -> Unit)? = null
+    private var telemetryListener: ((LiveCaptureTelemetry) -> Unit)? = null
     private var videoEventListener: ((VideoRecordHardwareEvent) -> Unit)? = null
 
     override fun setSurfaceProvider(provider: Preview.SurfaceProvider?) = Unit
@@ -1120,6 +1287,23 @@ class CameraSessionManagerTest {
 
     override fun setVideoTargetRotation(surfaceRotation: Int) {
       lastVideoTargetRotation = surfaceRotation
+    }
+
+    override fun observeCaptureTelemetry(onTelemetry: (LiveCaptureTelemetry) -> Unit): () -> Unit {
+      telemetryListener = onTelemetry
+      return { telemetryListener = null }
+    }
+
+    override suspend fun applyCamera2CaptureRequestOptions(request: Camera2ManualCaptureRequest) {
+      appliedRequests.add(request)
+    }
+
+    override suspend fun clearCamera2CaptureRequestOptions() {
+      clearCamera2Count += 1
+    }
+
+    fun emitTelemetry(telemetry: LiveCaptureTelemetry) {
+      telemetryListener?.invoke(telemetry)
     }
 
     fun emitState(event: CameraHardwareStateEvent) {

@@ -88,6 +88,10 @@ class CameraCapabilityRegistryTest {
     assertEquals(10.0f, registry.clampZoomRatio("0", 25.0f), 0.001f)
     assertEquals(-20, registry.clampExposureCompensationIndex("0", -99))
     assertEquals(20, registry.clampExposureCompensationIndex("0", 99))
+
+    // Physical sub-camera attribution by zoom on logical "0"
+    assertEquals("2", registry.resolvePhysicalSubCameraForZoom("0", 0.6f)?.cameraId)
+    assertEquals("6", registry.resolvePhysicalSubCameraForZoom("0", 3.0f)?.cameraId)
   }
 
   @Test
@@ -133,6 +137,85 @@ class CameraCapabilityRegistryTest {
     assertEquals("2", presets[0].targetCameraId)
     assertEquals(1.0f, presets[0].zoomRatio, 0.001f)
     assertTrue(presets[0].isFixedFocus)
+  }
+
+  @Test
+  fun `clamps manual Pro parameters and resolves main wide physical sensor 5 at 1x`() {
+    val registry = CameraCapabilityRegistry()
+    val wide =
+        sampleDevice(
+            cameraId = "0",
+            listed = true,
+            facing = "BACK",
+            isLogical = true,
+            physicalIds = listOf("2", "5", "6"),
+            focalMm = 5.4f,
+            zoomRange = FloatRangeInfo(0.6f, 10.0f),
+            minFocusDiopters = 10.0f,
+            hasFlash = true,
+        )
+    val ultrawide =
+        sampleDevice(
+            cameraId = "2",
+            listed = true,
+            facing = "BACK",
+            parentIds = listOf("0"),
+            focalMm = 2.2f,
+            zoomRange = FloatRangeInfo(1.0f, 8.0f),
+            minFocusDiopters = 0.0f,
+            hasFlash = true,
+        )
+    val mainPhysical =
+        sampleDevice(
+            cameraId = "5",
+            listed = false,
+            facing = "BACK",
+            parentIds = listOf("0"),
+            focalMm = 5.4f,
+            zoomRange = FloatRangeInfo(1.0f, 8.0f),
+            minFocusDiopters = 10.0f,
+            hasFlash = true,
+        )
+    val telePhysical =
+        sampleDevice(
+            cameraId = "6",
+            listed = false,
+            facing = "BACK",
+            parentIds = listOf("0"),
+            focalMm = 7.0f,
+            zoomRange = FloatRangeInfo(1.0f, 8.0f),
+            minFocusDiopters = 2.5f,
+            hasFlash = true,
+        )
+
+    registry.update(
+        CameraCapabilityMatrixSnapshot(
+            generatedAtMs = 1L,
+            deviceManufacturer = "samsung",
+            deviceModel = "SM-S931B",
+            sdkInt = 36,
+            logicalCameraIdCount = 2,
+            totalEnumeratedCameraCount = 4,
+            cameraXAvailable = true,
+            cameraXExtensionsAvailable = true,
+            cameraXError = null,
+            cameras = listOf(wide, ultrawide, mainPhysical, telePhysical),
+        ),
+    )
+
+    assertEquals("2", registry.resolvePhysicalSubCameraForZoom("0", 0.6f)?.cameraId)
+    assertEquals("5", registry.resolvePhysicalSubCameraForZoom("0", 1.0f)?.cameraId)
+    assertEquals("6", registry.resolvePhysicalSubCameraForZoom("0", 3.0f)?.cameraId)
+
+    assertEquals(25, registry.clampIso("0", 5))
+    assertEquals(3200, registry.clampIso("0", 9999))
+    assertEquals(49_854L, registry.clampShutterSpeedNs("0", 10L))
+    assertEquals(149_993_768L, registry.clampShutterSpeedNs("0", 9_000_000_000L))
+    assertEquals(10.0f, registry.clampFocusDistanceDiopters("0", 20.0f, 1.0f)!!, 0.001f)
+    assertEquals(null, registry.clampFocusDistanceDiopters("0", 2.0f, 0.6f))
+    assertEquals(null, registry.clampFocusDistanceDiopters("2", 2.0f, 1.0f))
+    assertEquals(2000, registry.clampColorTemperatureKelvin("0", 500))
+    assertEquals(10000, registry.clampColorTemperatureKelvin("0", 20000))
   }
 
   private fun buildS25Snapshot(): CameraCapabilityMatrixSnapshot {
@@ -262,9 +345,15 @@ class CameraCapabilityRegistryTest {
                   aeModes = listOf("ON"),
                   afModes =
                       if (minFocusDiopters > 0f) listOf("CONTINUOUS_PICTURE") else listOf("OFF"),
-                  awbModes = listOf("AUTO"),
+                  awbModes = listOf("OFF", "AUTO", "DAYLIGHT"),
                   opticalStabilizationModes = listOf("OFF"),
                   videoStabilizationModes = listOf("OFF"),
+                  colorCorrectionModes = listOf("FAST", "TRANSFORM_MATRIX", "CCT"),
+                  colorTemperatureRange = IntRangeInfo(2000, 10000),
+                  aeLockAvailable = true,
+                  awbLockAvailable = true,
+                  supportsManualWhiteBalance = true,
+                  supportsColorTemperature = true,
               ),
           cameraXExtensions = listOf(CameraExtensionStatus("NIGHT", 4, true)),
           hasFlashUnit = hasFlash,

@@ -4,10 +4,21 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.RggbChannelVector
+import android.os.Build
 import android.util.Log
 import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
@@ -45,9 +56,11 @@ import com.shutterly.camera.capabilities.FloatRangeInfo
 import com.shutterly.camera.capabilities.IntRangeInfo
 import java.io.File
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -211,6 +224,12 @@ internal interface BoundCameraSession {
 
   fun setVideoTargetRotation(surfaceRotation: Int) {}
 
+  fun observeCaptureTelemetry(onTelemetry: (LiveCaptureTelemetry) -> Unit): () -> Unit = {}
+
+  suspend fun applyCamera2CaptureRequestOptions(request: Camera2ManualCaptureRequest) {}
+
+  suspend fun clearCamera2CaptureRequestOptions() {}
+
   suspend fun captureJpegToFile(outputFile: File): SmokeCaptureResult
 
   suspend fun captureJpegToFile(
@@ -284,8 +303,30 @@ internal class AndroidCameraXSessionBackend(
     val selector = buildCameraSelector(cameraId, lensFacing)
     val resolutionSelector = buildResolutionSelector(aspectRatio)
 
+    val telemetryListeners = CopyOnWriteArraySet<(LiveCaptureTelemetry) -> Unit>()
+    val lastColorSpaceTransform = AtomicReference<ColorSpaceTransform?>(null)
+
+    val previewBuilder = Preview.Builder().setResolutionSelector(resolutionSelector)
+    Camera2Interop.Extender(previewBuilder)
+        .setSessionCaptureCallback(
+            object : CameraCaptureSession.CaptureCallback() {
+              override fun onCaptureCompleted(
+                  session: CameraCaptureSession,
+                  request: CaptureRequest,
+                  result: TotalCaptureResult,
+              ) {
+                runCatching {
+                  result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let {
+                    lastColorSpaceTransform.set(it)
+                  }
+                  val telemetry = extractLiveTelemetry(result)
+                  telemetryListeners.forEach { listener -> listener(telemetry) }
+                }
+              }
+            },
+        )
     val preview =
-        Preview.Builder().setResolutionSelector(resolutionSelector).build().also { useCase ->
+        previewBuilder.build().also { useCase ->
           surfaceProvider?.let { useCase.setSurfaceProvider(it) }
         }
     val imageCapture =
@@ -344,6 +385,8 @@ internal class AndroidCameraXSessionBackend(
         videoCapture = if (boundResult.hasBoundVideoCapture) videoCapture else null,
         resolvedCameraId = resolvedId,
         ioExecutor = ioExecutor,
+        telemetryListeners = telemetryListeners,
+        colorSpaceTransformProvider = { lastColorSpaceTransform.get() },
     )
   }
 
@@ -446,6 +489,8 @@ internal class AndroidCameraXSessionBackend(
       private val videoCapture: VideoCapture<Recorder>?,
       override val resolvedCameraId: String?,
       private val ioExecutor: Executor,
+      private val telemetryListeners: CopyOnWriteArraySet<(LiveCaptureTelemetry) -> Unit>,
+      private val colorSpaceTransformProvider: () -> ColorSpaceTransform?,
   ) : BoundCameraSession {
 
     override val hasBoundImageCapture: Boolean
@@ -548,6 +593,83 @@ internal class AndroidCameraXSessionBackend(
 
     override fun setVideoTargetRotation(surfaceRotation: Int) {
       videoCapture?.targetRotation = surfaceRotation
+    }
+
+    override fun observeCaptureTelemetry(onTelemetry: (LiveCaptureTelemetry) -> Unit): () -> Unit {
+      telemetryListeners.add(onTelemetry)
+      return { telemetryListeners.remove(onTelemetry) }
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    override suspend fun applyCamera2CaptureRequestOptions(request: Camera2ManualCaptureRequest) {
+      val camera2Control = Camera2CameraControl.from(camera.cameraControl)
+      if (!request.hasAnyOverride) {
+        camera2Control.clearCaptureRequestOptions().awaitControl(ioExecutor)
+        return
+      }
+      val builder = CaptureRequestOptions.Builder()
+      if (request.aeModeOff) {
+        builder.setCaptureRequestOption(
+            CaptureRequest.CONTROL_AE_MODE,
+            CameraMetadata.CONTROL_AE_MODE_OFF,
+        )
+        request.sensorSensitivity?.let {
+          builder.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, it)
+        }
+        request.sensorExposureTimeNs?.let {
+          builder.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, it)
+        }
+      } else if (request.aeLock != null) {
+        builder.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, request.aeLock)
+      }
+
+      if (request.afModeOff) {
+        builder.setCaptureRequestOption(
+            CaptureRequest.CONTROL_AF_MODE,
+            CameraMetadata.CONTROL_AF_MODE_OFF,
+        )
+        request.lensFocusDistance?.let {
+          builder.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, it)
+        }
+      }
+
+      if (request.awbMode != null) {
+        builder.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, request.awbMode)
+      }
+      if (request.useColorTemperatureCct && Build.VERSION.SDK_INT >= SDK_ANDROID_16) {
+        builder.setCaptureRequestOption(
+            CaptureRequest.COLOR_CORRECTION_MODE,
+            CameraMetadata.COLOR_CORRECTION_MODE_CCT,
+        )
+        request.colorTemperatureKelvin?.let {
+          builder.setCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_COLOR_TEMPERATURE, it)
+        }
+        builder.setCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_COLOR_TINT, 0)
+      } else if (request.useTransformMatrix) {
+        builder.setCaptureRequestOption(
+            CaptureRequest.COLOR_CORRECTION_MODE,
+            CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX,
+        )
+        request.rggbGains?.let { gains ->
+          builder.setCaptureRequestOption(
+              CaptureRequest.COLOR_CORRECTION_GAINS,
+              RggbChannelVector(gains.red, gains.greenEven, gains.greenOdd, gains.blue),
+          )
+        }
+        builder.setCaptureRequestOption(
+            CaptureRequest.COLOR_CORRECTION_TRANSFORM,
+            colorSpaceTransformProvider() ?: IDENTITY_COLOR_SPACE_TRANSFORM,
+        )
+      }
+
+      camera2Control.setCaptureRequestOptions(builder.build()).awaitControl(ioExecutor)
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    override suspend fun clearCamera2CaptureRequestOptions() {
+      Camera2CameraControl.from(camera.cameraControl)
+          .clearCaptureRequestOptions()
+          .awaitControl(ioExecutor)
     }
 
     override suspend fun captureJpegToFile(outputFile: File): SmokeCaptureResult =
@@ -761,5 +883,57 @@ internal class AndroidCameraXSessionBackend(
 
   companion object {
     private const val TAG = "ShutterlyCameraBackend"
+    private const val SDK_ANDROID_16 = 36
+    private val IDENTITY_COLOR_SPACE_TRANSFORM =
+        ColorSpaceTransform(
+            intArrayOf(
+                1, 1, 0, 1, 0, 1,
+                0, 1, 1, 1, 0, 1,
+                0, 1, 0, 1, 1, 1,
+            ),
+        )
+
+    private fun extractLiveTelemetry(result: TotalCaptureResult): LiveCaptureTelemetry {
+      val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+      val exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+      val focusDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+      val gains =
+          result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { vec ->
+            RggbGains(
+                red = vec.red,
+                greenEven = vec.greenEven,
+                greenOdd = vec.greenOdd,
+                blue = vec.blue,
+            )
+          }
+      val directTemp =
+          if (Build.VERSION.SDK_INT >= SDK_ANDROID_16) {
+            runCatching { result.get(CaptureResult.COLOR_CORRECTION_COLOR_TEMPERATURE) }
+                .getOrNull()
+          } else {
+            null
+          }
+      val colorTemp =
+          directTemp ?: gains?.let { ColorTemperatureConverter.rggbGainsToKelvin(it) }
+      val activePhysicalId =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+              result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+            }.getOrNull()
+          } else {
+            null
+          }
+      return LiveCaptureTelemetry(
+          iso = iso,
+          shutterSpeedNs = exposureNs,
+          focusDistanceDiopters = focusDiopters,
+          colorTemperature = colorTemp,
+          rggbGains = gains,
+          activePhysicalCameraId = activePhysicalId,
+          afState = result.get(CaptureResult.CONTROL_AF_STATE),
+          aeState = result.get(CaptureResult.CONTROL_AE_STATE),
+          awbState = result.get(CaptureResult.CONTROL_AWB_STATE),
+      )
+    }
   }
 }
