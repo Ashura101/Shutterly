@@ -29,6 +29,11 @@ class ShutterlyCameraPreviewView(
         visibility = View.GONE
       }
 
+  private val monitoringOverlayView =
+      MonitoringOverlayView(context).apply {
+        visibility = View.GONE
+      }
+
   private val statusLabel =
       TextView(context).apply {
         setTextColor(Color.parseColor("#E5E7EB"))
@@ -87,6 +92,10 @@ class ShutterlyCameraPreviewView(
         LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER),
     )
     addView(
+        monitoringOverlayView,
+        LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER),
+    )
+    addView(
         statusLabel,
         LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
     )
@@ -97,11 +106,14 @@ class ShutterlyCameraPreviewView(
     super.onAttachedToWindow()
     sessionManager?.attachPreviewSurface(previewView.surfaceProvider)
     sessionManager?.attachMeteringPointSource(meteringPointSource)
+    sessionManager?.attachMonitoringOverlaySink(monitoringOverlayView)
   }
 
   override fun onDetachedFromWindow() {
+    sessionManager?.detachMonitoringOverlaySink(monitoringOverlayView)
     sessionManager?.detachMeteringPointSource(meteringPointSource)
     sessionManager?.detachPreviewSurface(previewView.surfaceProvider)
+    monitoringOverlayView.clear()
     super.onDetachedFromWindow()
   }
 
@@ -131,9 +143,13 @@ class ShutterlyCameraPreviewView(
   fun setPreviewActive(active: Boolean) {
     isPreviewActive = active
     previewView.visibility = if (active) View.VISIBLE else View.GONE
+    monitoringOverlayView.visibility = if (active) View.VISIBLE else View.GONE
     if (active) {
       sessionManager?.attachPreviewSurface(previewView.surfaceProvider)
       sessionManager?.attachMeteringPointSource(meteringPointSource)
+      sessionManager?.attachMonitoringOverlaySink(monitoringOverlayView)
+    } else {
+      monitoringOverlayView.clear()
     }
     updateAccessibilityDescription()
   }
@@ -141,6 +157,7 @@ class ShutterlyCameraPreviewView(
   fun setPreviewResizeMode(mode: String?) {
     previewResizeMode = PreviewLayoutMapper.normalizeResizeMode(mode)
     previewView.scaleType = PreviewLayoutMapper.toPreviewScaleType(previewResizeMode)
+    monitoringOverlayView.setResizeMode(previewResizeMode)
   }
 
   fun setImplementationMode(mode: String?) {
@@ -176,6 +193,8 @@ class ShutterlyCameraPreviewView(
         currentParams.height != frameSize.height ||
         currentParams.gravity != Gravity.CENTER) {
       previewView.layoutParams = LayoutParams(frameSize.width, frameSize.height, Gravity.CENTER)
+      monitoringOverlayView.layoutParams =
+          LayoutParams(frameSize.width, frameSize.height, Gravity.CENTER)
       requestLayout()
     }
   }

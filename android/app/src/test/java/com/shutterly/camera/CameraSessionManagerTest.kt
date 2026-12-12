@@ -5,6 +5,8 @@ import android.graphics.ImageFormat
 import android.view.Surface
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageInfo
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.MeteringPoint
 import androidx.camera.core.Preview
 import androidx.lifecycle.LifecycleOwner
@@ -23,8 +25,12 @@ import com.shutterly.media.PreservedExifMetadata
 import com.shutterly.media.SavedPhotoMedia
 import com.shutterly.media.SavedVideoMedia
 import com.shutterly.media.VideoSaveRequest
+import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import java.io.File
+import java.nio.ByteBuffer
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -1184,11 +1190,197 @@ class CameraSessionManagerTest {
         assertTrue(manager.sessionState.value is CameraSessionState.Previewing)
       }
 
+  @Test
+  fun `attaches ImageAnalysis only when monitoring enabled, emits throttled histogram, and cleans up on disable or stop`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val manager =
+            createManager(
+                backend = backend,
+                dispatcher = dispatcher,
+                histogramThrottleMs = 100L,
+                analyzerExecutor = Executor { it.run() },
+            )
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+        val overlayFrames = mutableListOf<MonitoringOverlayFrame>()
+        var overlayClears = 0
+        val sink =
+            object : MonitoringOverlaySink {
+              override fun onOverlayFrame(frame: MonitoringOverlayFrame) {
+                overlayFrames.add(frame)
+              }
+
+              override fun clear() {
+                overlayClears += 1
+              }
+            }
+        val histograms = mutableListOf<HistogramUpdatedEvent>()
+        manager.addEventListener(
+            object : CameraSessionEventListener {
+              override fun onHistogramUpdated(event: HistogramUpdatedEvent) {
+                histograms.add(event)
+              }
+            },
+        )
+        manager.attachMonitoringOverlaySink(sink)
+
+        // Populate capability registry so fixed-focus ultrawide (0.6x) detection is active
+        manager.inspectCapabilities()
+
+        // Default preview does NOT bind ImageAnalysis
+        val initialPreview = manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+        assertFalse(initialPreview.hasBoundImageAnalysis)
+        assertFalse(backend.bindCalls.last().enableImageAnalysis)
+        assertFalse(manager.getMonitoringConfig().isAnalyzerAttached)
+
+        // Enabling histogram binds ImageAnalysis & attaches analyzer
+        val enabledStatus =
+            manager.setMonitoringConfig(
+                MonitoringConfigPatch(
+                    histogramEnabled = true,
+                    focusPeakingEnabled = true,
+                    focusPeakingColor = FocusPeakingColor.CYAN,
+                    zebraEnabled = true,
+                    zebraThreshold = 0.90f,
+                ),
+            )
+        advanceUntilIdle()
+        assertTrue(enabledStatus.isAnalyzerAttached)
+        assertTrue(enabledStatus.focusPeakingActive)
+        assertTrue(backend.bindCalls.last().enableImageAnalysis)
+        val session = backend.activeSessions.last()
+        assertEquals(1, session.analyzerAttachCount)
+
+        // Feed two frames within 100ms throttle window (t=0 and t=20)
+        val frame1 = createSyntheticYuvImageProxy(width = 8, height = 8, lumaValue = 40)
+        val frame2 = createSyntheticYuvImageProxy(width = 8, height = 8, lumaValue = 250)
+        session.emitAnalysisFrame(frame1)
+        advanceTimeBy(20L)
+        session.emitAnalysisFrame(frame2)
+        assertEquals(1, histograms.size)
+        assertTrue(overlayFrames.isNotEmpty())
+        verify(exactly = 1) { frame1.close() }
+        verify(exactly = 1) { frame2.close() }
+
+        // Trailing coalesced histogram flushes after 100ms window expires
+        advanceTimeBy(100L)
+        assertEquals(2, histograms.size)
+        assertEquals(1.0, histograms.last().highlightClippingRatio, 1e-6)
+
+        // Switching to fixed-focus zoom (0.6x) auto-disables focus peaking while keeping zebra
+        manager.setZoomRatio(0.6f)
+        advanceUntilIdle()
+        val ultrawideStatus = manager.getMonitoringConfig()
+        assertTrue(ultrawideStatus.isFixedFocus)
+        assertTrue(ultrawideStatus.focusPeakingEnabled)
+        assertFalse(ultrawideStatus.focusPeakingActive)
+
+        // Frame processed at 0.6x with zebra=false and peaking=true should clear overlay
+        manager.setMonitoringConfig(MonitoringConfigPatch(zebraEnabled = false))
+        val clearsBeforeFixedFrame = overlayClears
+        val fixedFrame = createSyntheticYuvImageProxy(width = 8, height = 8, lumaValue = 40)
+        session.emitAnalysisFrame(fixedFrame)
+        verify(exactly = 1) { fixedFrame.close() }
+        assertTrue(overlayClears > clearsBeforeFixedFrame)
+
+        // Disabling peaking + zebra clears overlay immediately while keeping histogram analyzer
+        val histOnly =
+            manager.setMonitoringConfig(
+                MonitoringConfigPatch(focusPeakingEnabled = false, zebraEnabled = false),
+            )
+        assertTrue(histOnly.isAnalyzerAttached)
+        assertTrue(overlayClears >= 1)
+
+        // Resetting all monitoring tools detaches ImageAnalysis and clears analyzer
+        val resetStatus = manager.resetMonitoringConfig()
+        advanceUntilIdle()
+        assertFalse(resetStatus.isAnalyzerAttached)
+        assertFalse(backend.bindCalls.last().enableImageAnalysis)
+        assertTrue(session.analyzerClearCount >= 1)
+
+        // Re-enable then stopPreview cleans up everything cleanly
+        manager.setMonitoringConfig(MonitoringConfigPatch(histogramEnabled = true))
+        advanceUntilIdle()
+        val sessionBeforeStop = backend.activeSessions.last()
+        manager.stopPreview()
+        advanceUntilIdle()
+        assertTrue(sessionBeforeStop.analyzerClearCount >= 1)
+        assertFalse(manager.getMonitoringConfig().isAnalyzerAttached)
+      }
+
+  @Test
+  fun `bindWithStreamPolicy falls back gracefully when ImageAnalysis conflicts with 4-stream limits`() {
+    var fallbackCalls = 0
+    val result =
+        bindWithStreamPolicy(
+            streamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
+            preferVideoOnFallback = false,
+            enableImageAnalysis = true,
+            bindBoth = { "both" },
+            bindImageOnly = { "imageOnly" },
+            bindVideoOnly = { "videoOnly" },
+            bindBothWithAnalysis = { throw IllegalArgumentException("4-stream limit exceeded") },
+            bindImageWithAnalysis = { "imageWithAnalysis" },
+            bindVideoWithAnalysis = { "videoWithAnalysis" },
+            onFallback = { fallbackCalls += 1 },
+        )
+
+    assertEquals("imageWithAnalysis", result.camera)
+    assertTrue(result.hasBoundImageCapture)
+    assertFalse(result.hasBoundVideoCapture)
+    assertTrue(result.hasBoundImageAnalysis)
+    assertEquals(1, fallbackCalls)
+  }
+
+  private fun createSyntheticYuvImageProxy(
+      width: Int,
+      height: Int,
+      lumaValue: Int,
+  ): ImageProxy {
+    val yBytes = ByteArray(width * height) { lumaValue.toByte() }
+    // Inject a single contrast step so focus peaking also triggers when enabled
+    if (width >= 6 && height >= 4) {
+      yBytes[2 * width + 3] = 240.toByte()
+    }
+    val uBytes = ByteArray((width / 2) * (height / 2)) { 128.toByte() }
+    val vBytes = ByteArray((width / 2) * (height / 2)) { 128.toByte() }
+
+    val yPlane = mockk<ImageProxy.PlaneProxy>()
+    every { yPlane.buffer } returns ByteBuffer.wrap(yBytes)
+    every { yPlane.rowStride } returns width
+    every { yPlane.pixelStride } returns 1
+
+    val uPlane = mockk<ImageProxy.PlaneProxy>()
+    every { uPlane.buffer } returns ByteBuffer.wrap(uBytes)
+    every { uPlane.rowStride } returns width / 2
+    every { uPlane.pixelStride } returns 1
+
+    val vPlane = mockk<ImageProxy.PlaneProxy>()
+    every { vPlane.buffer } returns ByteBuffer.wrap(vBytes)
+    every { vPlane.rowStride } returns width / 2
+    every { vPlane.pixelStride } returns 1
+
+    val info = mockk<ImageInfo>()
+    every { info.rotationDegrees } returns 90
+
+    val proxy = mockk<ImageProxy>(relaxed = true)
+    every { proxy.format } returns ImageFormat.YUV_420_888
+    every { proxy.width } returns width
+    every { proxy.height } returns height
+    every { proxy.planes } returns arrayOf(yPlane, uPlane, vPlane)
+    every { proxy.imageInfo } returns info
+    return proxy
+  }
+
   private fun createManager(
       backend: FakeCameraSessionBackend,
       dispatcher: TestDispatcher,
       recoveryDelaysMs: List<Long> = listOf(10L, 20L, 30L),
       eventThrottleMs: Long = 0L,
+      histogramThrottleMs: Long = 0L,
+      analyzerExecutor: Executor? = null,
       mediaRepository: MediaRepository = FakeMediaRepository(),
       jpegCropper: JpegAspectCropper = FakeJpegAspectCropper(),
       audioPermissionGranted: Boolean = true,
@@ -1216,6 +1408,8 @@ class CameraSessionManagerTest {
         audioPermissionChecker = { audioPermissionGranted },
         heifEncoder = heifEncoder,
         ioDispatcher = dispatcher,
+        histogramThrottleMs = histogramThrottleMs,
+        analyzerExecutor = analyzerExecutor,
     )
   }
 
@@ -1231,6 +1425,7 @@ class CameraSessionManagerTest {
         val streamBindingMode: StreamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
         val stillOutputFormat: StillCaptureFormat = StillCaptureFormat.JPEG,
         val targetStillSize: SizeInfo? = null,
+        val enableImageAnalysis: Boolean = false,
     )
 
     val bindCalls = mutableListOf<BindCall>()
@@ -1328,6 +1523,7 @@ class CameraSessionManagerTest {
         streamBindingMode: StreamBindingMode,
         stillOutputFormat: StillCaptureFormat,
         targetStillSize: SizeInfo?,
+        enableImageAnalysis: Boolean,
     ): BoundCameraSession {
       if (failNextBinds > 0) {
         failNextBinds -= 1
@@ -1342,6 +1538,7 @@ class CameraSessionManagerTest {
               streamBindingMode = streamBindingMode,
               stillOutputFormat = stillOutputFormat,
               targetStillSize = targetStillSize,
+              enableImageAnalysis = enableImageAnalysis,
           ),
       )
       val resolvedId = cameraId ?: if (lensFacing == "FRONT") "1" else "0"
@@ -1369,6 +1566,7 @@ class CameraSessionManagerTest {
               hasFlash = resolvedId != "1",
               hasBoundImageCapture = hasImage,
               hasBoundVideoCapture = hasVideo,
+              hasBoundImageAnalysis = enableImageAnalysis,
               boundOutputFormat = stillOutputFormat,
           )
       activeSessions.add(session)
@@ -1490,8 +1688,12 @@ class CameraSessionManagerTest {
       var hasFlash: Boolean = true,
       override val hasBoundImageCapture: Boolean = true,
       override val hasBoundVideoCapture: Boolean = true,
+      override val hasBoundImageAnalysis: Boolean = false,
       override val boundOutputFormat: StillCaptureFormat = StillCaptureFormat.JPEG,
   ) : BoundCameraSession {
+    var analyzerAttachCount = 0
+    var analyzerClearCount = 0
+    private var imageAnalyzer: ((ImageProxy) -> Unit)? = null
     var rawCaptureCount = 0
     var rawJpegCaptureCount = 0
     var lastRawDescription: String? = null
@@ -1522,6 +1724,20 @@ class CameraSessionManagerTest {
     private var videoEventListener: ((VideoRecordHardwareEvent) -> Unit)? = null
 
     override fun setSurfaceProvider(provider: Preview.SurfaceProvider?) = Unit
+
+    override fun setImageAnalyzer(executor: Executor, analyzer: (ImageProxy) -> Unit) {
+      analyzerAttachCount += 1
+      imageAnalyzer = analyzer
+    }
+
+    override fun clearImageAnalyzer() {
+      analyzerClearCount += 1
+      imageAnalyzer = null
+    }
+
+    fun emitAnalysisFrame(imageProxy: ImageProxy) {
+      imageAnalyzer?.invoke(imageProxy)
+    }
 
     override fun observeCameraState(onEvent: (CameraHardwareStateEvent) -> Unit): () -> Unit {
       observerAttachCount += 1

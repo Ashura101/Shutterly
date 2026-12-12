@@ -21,8 +21,11 @@ import com.shutterly.camera.CameraWhiteBalanceMode
 import com.shutterly.camera.CapturePhotoOptions
 import com.shutterly.camera.DeviceOrientationMonitor
 import com.shutterly.camera.DeviceOrientationSample
+import com.shutterly.camera.FocusPeakingColor
 import com.shutterly.camera.FocusStateChangedEvent
+import com.shutterly.camera.HistogramUpdatedEvent
 import com.shutterly.camera.ManualLensOptions
+import com.shutterly.camera.MonitoringConfigPatch
 import com.shutterly.camera.ProControlMode
 import com.shutterly.camera.ProControlsPatch
 import com.shutterly.camera.ProTelemetryEvent
@@ -63,6 +66,8 @@ interface CameraBridgeEventSink {
   fun emitProTelemetryChanged(payload: WritableMap) {}
 
   fun emitBurstCaptureEvent(payload: WritableMap) {}
+
+  fun emitHistogramUpdated(payload: WritableMap) {}
 }
 
 /**
@@ -168,6 +173,17 @@ class NativeCameraModule(
               eventSink.emitBurstCaptureEvent(payload)
             } else {
               emitOnBurstCaptureEvent(payload)
+            }
+          }
+        }
+
+        override fun onHistogramUpdated(event: HistogramUpdatedEvent) {
+          emitSafe("onHistogramUpdated") {
+            val payload = mapper.toWritableMap(event)
+            if (eventSink != null) {
+              eventSink.emitHistogramUpdated(payload)
+            } else {
+              emitOnHistogramUpdated(payload)
             }
           }
         }
@@ -623,6 +639,45 @@ class NativeCameraModule(
     }
   }
 
+  override fun getMonitoringConfig(promise: Promise) {
+    try {
+      promise.resolve(mapper.toWritableMap(sessionManager.getMonitoringConfig()))
+    } catch (t: Throwable) {
+      promise.reject(ERROR_CONTROL_FAILED, "Failed to read monitoring configuration", t)
+    }
+  }
+
+  override fun setMonitoringConfig(patch: ReadableMap, promise: Promise) {
+    val parsedPatch =
+        try {
+          parseMonitoringConfigPatch(patch)
+        } catch (e: IllegalArgumentException) {
+          promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+          return
+        }
+    scope.launch {
+      try {
+        val status = sessionManager.setMonitoringConfig(parsedPatch)
+        promise.resolve(mapper.toWritableMap(status))
+      } catch (e: IllegalArgumentException) {
+        promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+      } catch (t: Throwable) {
+        promise.reject(ERROR_CONTROL_FAILED, "Failed to update monitoring configuration", t)
+      }
+    }
+  }
+
+  override fun resetMonitoringConfig(promise: Promise) {
+    scope.launch {
+      try {
+        val status = sessionManager.resetMonitoringConfig()
+        promise.resolve(mapper.toWritableMap(status))
+      } catch (t: Throwable) {
+        promise.reject(ERROR_CONTROL_FAILED, "Failed to reset monitoring configuration", t)
+      }
+    }
+  }
+
   private fun parseCaptureOptions(options: ReadableMap): CapturePhotoOptions {
     val aspectRatio =
         readOptionalString(options, "aspectRatio")?.let { raw ->
@@ -843,6 +898,34 @@ class NativeCameraModule(
           raw.toFloat()
         }
     return ManualLensOptions(cameraId = cameraId, zoomRatio = zoomRatio)
+  }
+
+  private fun parseMonitoringConfigPatch(patch: ReadableMap): MonitoringConfigPatch {
+    val histogramEnabled = readOptionalBoolean(patch, "histogramEnabled")
+    val rgbHistogramEnabled = readOptionalBoolean(patch, "rgbHistogramEnabled")
+    val focusPeakingEnabled = readOptionalBoolean(patch, "focusPeakingEnabled")
+    val focusPeakingColor =
+        readOptionalString(patch, "focusPeakingColor")?.let(FocusPeakingColor::fromString)
+    val focusPeakingSensitivity =
+        readOptionalNumber(patch, "focusPeakingSensitivity")?.let { raw ->
+          require(raw.isFinite()) { "focusPeakingSensitivity must be a finite number." }
+          raw.toFloat()
+        }
+    val zebraEnabled = readOptionalBoolean(patch, "zebraEnabled")
+    val zebraThreshold =
+        readOptionalNumber(patch, "zebraThreshold")?.let { raw ->
+          require(raw.isFinite()) { "zebraThreshold must be a finite number." }
+          raw.toFloat()
+        }
+    return MonitoringConfigPatch(
+        histogramEnabled = histogramEnabled,
+        rgbHistogramEnabled = rgbHistogramEnabled,
+        focusPeakingEnabled = focusPeakingEnabled,
+        focusPeakingColor = focusPeakingColor,
+        focusPeakingSensitivity = focusPeakingSensitivity,
+        zebraEnabled = zebraEnabled,
+        zebraThreshold = zebraThreshold,
+    )
   }
 
   private fun readRequiredFiniteFloat(map: ReadableMap, key: String): Float {

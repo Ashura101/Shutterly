@@ -1,7 +1,10 @@
 package com.shutterly.bridge.preview
 
+import android.graphics.Matrix
 import android.view.ViewGroup
 import androidx.camera.view.PreviewView
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** Computed pixel dimensions for the inner [PreviewView] inside its Fabric container. */
@@ -9,6 +12,25 @@ data class PreviewFrameSize(
     val width: Int,
     val height: Int,
 )
+
+/** Pure transform parameters aligning a rotated/mirrored overlay buffer to a preview surface. */
+data class OverlayDrawTransform(
+    val sourcePivotX: Float,
+    val sourcePivotY: Float,
+    val rotationDegrees: Float,
+    val scaleX: Float,
+    val scaleY: Float,
+    val targetCenterX: Float,
+    val targetCenterY: Float,
+) {
+  fun applyTo(matrix: Matrix) {
+    matrix.reset()
+    matrix.postTranslate(-sourcePivotX, -sourcePivotY)
+    matrix.postRotate(rotationDegrees)
+    matrix.postScale(scaleX, scaleY)
+    matrix.postTranslate(targetCenterX, targetCenterY)
+  }
+}
 
 /**
  * Pure mapping helpers between React Native preview props (`implementationMode`, `resizeMode`,
@@ -96,5 +118,42 @@ object PreviewLayoutMapper {
       height = (containerWidth / targetRatio).roundToInt().coerceIn(1, containerHeight)
     }
     return PreviewFrameSize(width = width, height = height)
+  }
+
+  fun computeOverlayDrawTransform(
+      sourceWidth: Int,
+      sourceHeight: Int,
+      viewWidth: Int,
+      viewHeight: Int,
+      rotationDegrees: Int,
+      isMirrored: Boolean,
+      resizeMode: String?,
+  ): OverlayDrawTransform? {
+    if (sourceWidth <= 0 || sourceHeight <= 0 || viewWidth <= 0 || viewHeight <= 0) {
+      return null
+    }
+    val normalizedRotation = ((rotationDegrees % 360) + 360) % 360
+    val swapsDimensions = normalizedRotation == 90 || normalizedRotation == 270
+    val uprightWidth = if (swapsDimensions) sourceHeight.toFloat() else sourceWidth.toFloat()
+    val uprightHeight = if (swapsDimensions) sourceWidth.toFloat() else sourceHeight.toFloat()
+
+    val sx = viewWidth.toFloat() / uprightWidth
+    val sy = viewHeight.toFloat() / uprightHeight
+    val uniformScale =
+        if (normalizeResizeMode(resizeMode) == RESIZE_CONTAIN) {
+          min(sx, sy)
+        } else {
+          max(sx, sy)
+        }
+
+    return OverlayDrawTransform(
+        sourcePivotX = sourceWidth / 2.0f,
+        sourcePivotY = sourceHeight / 2.0f,
+        rotationDegrees = normalizedRotation.toFloat(),
+        scaleX = if (isMirrored) -uniformScale else uniformScale,
+        scaleY = uniformScale,
+        targetCenterX = viewWidth / 2.0f,
+        targetCenterY = viewHeight / 2.0f,
+    )
   }
 }

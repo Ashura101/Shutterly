@@ -75,4 +75,41 @@ class PreviewLayoutMapperTest {
         PreviewLayoutMapper.computePreviewFrameSize(2340, 1080, "1:1"),
     )
   }
+
+  @Test
+  fun `computes overlay draw transform with rotation, front-camera mirroring, and resize mode`() {
+    // 320x240 landscape sensor buffer rotated 90 deg into 1080x1440 portrait cover view
+    val backTransform =
+        PreviewLayoutMapper.computeOverlayDrawTransform(
+            sourceWidth = 320,
+            sourceHeight = 240,
+            viewWidth = 1080,
+            viewHeight = 1440,
+            rotationDegrees = 90,
+            isMirrored = false,
+            resizeMode = PreviewLayoutMapper.RESIZE_COVER,
+        )
+    assertEquals(160f, backTransform!!.sourcePivotX, 1e-4f)
+    assertEquals(120f, backTransform.sourcePivotY, 1e-4f)
+    assertEquals(90f, backTransform.rotationDegrees, 1e-4f)
+    assertEquals(4.5f, backTransform.scaleX, 1e-4f)
+    assertEquals(4.5f, backTransform.scaleY, 1e-4f)
+    assertEquals(540f, backTransform.targetCenterX, 1e-4f)
+    assertEquals(720f, backTransform.targetCenterY, 1e-4f)
+
+    // Front camera mirrored in contain mode inside taller 1080x2400 view
+    val frontContain =
+        PreviewLayoutMapper.computeOverlayDrawTransform(
+            sourceWidth = 320,
+            sourceHeight = 240,
+            viewWidth = 1080,
+            viewHeight = 2400,
+            rotationDegrees = 270,
+            isMirrored = true,
+            resizeMode = PreviewLayoutMapper.RESIZE_CONTAIN,
+        )
+    assertEquals(270f, frontContain!!.rotationDegrees, 1e-4f)
+    assertEquals(-4.5f, frontContain.scaleX, 1e-4f)
+    assertEquals(4.5f, frontContain.scaleY, 1e-4f)
+  }
 }

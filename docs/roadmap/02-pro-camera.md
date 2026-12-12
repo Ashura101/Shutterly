@@ -44,10 +44,10 @@ Extend the Milestone 1 camera engine (`com.shutterly.camera`), storage layer (`c
 - [x] Add unit tests for `DngCreator` metadata wiring, `JPEG+RAW` pairing, HEIF gating, resolution selection, and burst lifecycle/backpressure
 
 ### Phase C — Native Monitoring Tools: Histogram, Focus Peaking & Zebra Warnings (`com.shutterly.camera`, `com.shutterly.bridge`)
-- [ ] Attach a lightweight `ImageAnalysis` (`STRATEGY_KEEP_ONLY_LATEST`, `OUTPUT_IMAGE_FORMAT_YUV_420_888`) stream in `CameraSessionManager` only when monitoring tools (histogram, focus peaking, or zebras) are enabled
-- [ ] Implement fast Kotlin luminance (and optional RGB) histogram sampler computing normalized 64-bin arrays on a background analyzer executor and emitting throttled `onHistogramUpdated` events across `NativeCamera`
-- [ ] Implement native GPU/overlay rendering inside `ShutterlyCameraPreviewView` for **Focus Peaking** (edge intensity on Y plane with configurable color/sensitivity, auto-disabled on fixed-focus lenses) and **Zebra Exposure Warnings** (configurable highlight threshold e.g. `90%–100%`) without passing image buffers to JS
-- [ ] Add unit tests for histogram bin normalization, peaking/zebra threshold math, analyzer lifecycle cleanup, and bridge event throttling
+- [x] Attach a lightweight `ImageAnalysis` (`STRATEGY_KEEP_ONLY_LATEST`, `OUTPUT_IMAGE_FORMAT_YUV_420_888`) stream in `CameraSessionManager` only when monitoring tools (histogram, focus peaking, or zebras) are enabled
+- [x] Implement fast Kotlin luminance (and optional RGB) histogram sampler computing normalized 64-bin arrays on a background analyzer executor and emitting throttled `onHistogramUpdated` events across `NativeCamera`
+- [x] Implement native GPU/overlay rendering inside `ShutterlyCameraPreviewView` for **Focus Peaking** (edge intensity on Y plane with configurable color/sensitivity, auto-disabled on fixed-focus lenses) and **Zebra Exposure Warnings** (configurable highlight threshold e.g. `90%–100%`) without passing image buffers to JS
+- [x] Add unit tests for histogram bin normalization, peaking/zebra threshold math, analyzer lifecycle cleanup, and bridge event throttling
 
 ### Phase D — Advanced Video Controls, External Audio & Custom Presets (`com.shutterly.camera`, `com.shutterly.media`)
 - [ ] Extend `CameraSessionManager` video pipeline with capability-gated resolution (`720p`, `1080p`, `4K UHD`, `8K` if supported), frame rate (`24`, `30`, `60` fps), video stabilization (CameraX `setVideoStabilizationEnabled` / Camera2 OIS+EIS), codec (`H.264`, `HEVC`), bitrate tiers, and 10-bit HDR (`HLG` / `HDR10` where supported)

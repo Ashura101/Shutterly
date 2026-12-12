@@ -14,6 +14,8 @@ import com.shutterly.camera.CameraStateChangedEvent
 import com.shutterly.camera.CameraZoomState
 import com.shutterly.camera.DeviceOrientationSample
 import com.shutterly.camera.FocusStateChangedEvent
+import com.shutterly.camera.HistogramUpdatedEvent
+import com.shutterly.camera.MonitoringStatus
 import com.shutterly.camera.PhotoCaptureResult
 import com.shutterly.camera.ProControlState
 import com.shutterly.camera.ProTelemetryEvent
@@ -87,6 +89,7 @@ class CameraCapabilityMapper(
     map.putBoolean("hasAttachedSurface", status.hasAttachedSurface)
     map.putBoolean("hasBoundImageCapture", status.hasBoundImageCapture)
     map.putBoolean("hasBoundVideoCapture", status.hasBoundVideoCapture)
+    map.putBoolean("hasBoundImageAnalysis", status.hasBoundImageAnalysis)
     map.putString("sessionState", status.sessionState)
     map.putString("activeCaptureFormat", status.activeCaptureFormat)
     map.putBoolean("isFullResStillMode", status.isFullResStillMode)
@@ -158,6 +161,7 @@ class CameraCapabilityMapper(
     map.putBoolean("hasAttachedSurface", event.hasAttachedSurface)
     map.putBoolean("hasBoundImageCapture", event.hasBoundImageCapture)
     map.putBoolean("hasBoundVideoCapture", event.hasBoundVideoCapture)
+    map.putBoolean("hasBoundImageAnalysis", event.hasBoundImageAnalysis)
     map.putString("activeCaptureFormat", event.activeCaptureFormat)
     map.putBoolean("isFullResStillMode", event.isFullResStillMode)
     event.errorCode?.let { map.putString("errorCode", it) }
@@ -613,6 +617,36 @@ class CameraCapabilityMapper(
     return map
   }
 
+  fun toWritableMap(status: MonitoringStatus): WritableMap {
+    val map = mapFactory()
+    map.putBoolean("histogramEnabled", status.histogramEnabled)
+    map.putBoolean("rgbHistogramEnabled", status.rgbHistogramEnabled)
+    map.putBoolean("focusPeakingEnabled", status.focusPeakingEnabled)
+    map.putBoolean("focusPeakingActive", status.focusPeakingActive)
+    map.putString("focusPeakingColor", status.focusPeakingColor.name)
+    map.putDouble("focusPeakingSensitivity", status.focusPeakingSensitivity.toDouble())
+    map.putBoolean("zebraEnabled", status.zebraEnabled)
+    map.putDouble("zebraThreshold", status.zebraThreshold.toDouble())
+    map.putBoolean("isAnalyzerAttached", status.isAnalyzerAttached)
+    map.putBoolean("isFixedFocus", status.isFixedFocus)
+    return map
+  }
+
+  fun toWritableMap(event: HistogramUpdatedEvent): WritableMap {
+    val map = mapFactory()
+    map.putString("cameraId", event.cameraId)
+    map.putArray("bins", doubleArray(event.bins))
+    event.redBins?.let { map.putArray("redBins", doubleArray(it)) }
+    event.greenBins?.let { map.putArray("greenBins", doubleArray(it)) }
+    event.blueBins?.let { map.putArray("blueBins", doubleArray(it)) }
+    map.putDouble("meanLuminance", event.meanLuminance)
+    map.putDouble("shadowClippingRatio", event.shadowClippingRatio)
+    map.putDouble("highlightClippingRatio", event.highlightClippingRatio)
+    map.putInt("sampleCount", event.sampleCount)
+    map.putDouble("timestampMs", event.timestampMs.toDouble())
+    return map
+  }
+
   private fun stringArray(items: List<String>): WritableArray =
       arrayFactory().apply { items.forEach(::pushString) }
 
@@ -624,4 +658,7 @@ class CameraCapabilityMapper(
 
   private fun floatArray(items: List<Float>): WritableArray =
       arrayFactory().apply { items.forEach { pushDouble(it.toDouble()) } }
+
+  private fun doubleArray(items: List<Double>): WritableArray =
+      arrayFactory().apply { items.forEach(::pushDouble) }
 }
