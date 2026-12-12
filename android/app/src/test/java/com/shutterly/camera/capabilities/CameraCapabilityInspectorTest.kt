@@ -32,6 +32,7 @@ class CameraCapabilityInspectorTest {
                 isoRange = IntRangeInfo(50, 3200),
                 exposureRangeNs = LongRangeInfo(100_000L, 30_000_000_000L),
                 zoomRange = FloatRangeInfo(0.6f, 30.0f),
+                hasFlash = true,
                 streams =
                     listOf(
                         FormatStreamCapabilities(
@@ -155,6 +156,7 @@ class CameraCapabilityInspectorTest {
         assertEquals(listOf("2", "5"), logical.physicalCameraIds)
         assertTrue(logical.supportsRaw)
         assertTrue(logical.supportsManualSensor)
+        assertTrue(logical.hasFlashUnit)
         assertEquals(IntRangeInfo(50, 3200), logical.manualSensor.isoRange)
         assertEquals(FloatRangeInfo(0.6f, 30.0f), logical.manualSensor.zoomRatioRange)
         assertEquals(1, logical.cameraXExtensions.size)
@@ -222,7 +224,9 @@ class CameraCapabilityInspectorTest {
       private val exposureRangeNs: LongRangeInfo?,
       private val zoomRange: FloatRangeInfo?,
       private val streams: List<FormatStreamCapabilities>,
+      private val hasFlash: Boolean = false,
   ) : CameraCharacteristicsReader {
+    override fun hasFlashUnit(): Boolean = hasFlash
     override fun lensFacing(): Int = lensFacing
 
     override fun hardwareLevel(): Int = hardwareLevel

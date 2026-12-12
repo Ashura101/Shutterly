@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Image,
   PermissionsAndroid,
   Platform,
   Pressable,
@@ -221,6 +222,7 @@ function FoundationSmokeScreen(): React.JSX.Element {
           overlayLabel={previewOverlay}
           isActive={previewStatus.isPreviewActive}
           resizeMode="cover"
+          implementationMode="compatible"
         />
       </View>
 
@@ -273,7 +275,25 @@ function FoundationSmokeScreen(): React.JSX.Element {
       )}
       {captureState.status === 'ready' && (
         <View testID="smoke-capture-output" style={styles.card}>
-          <Text style={styles.cardTitle}>Smoke JPEG Capture</Text>
+          <View style={styles.cardHeader}>
+            <Text style={styles.cardTitle}>Smoke JPEG Capture</Text>
+            <Pressable
+              testID="clear-smoke-capture-button"
+              onPress={() => {
+                setCaptureState({ status: 'idle' });
+              }}
+              style={styles.buttonSecondary}>
+              <Text style={styles.buttonText}>Clear</Text>
+            </Pressable>
+          </View>
+          <View style={styles.capturedImageFrame}>
+            <Image
+              testID="smoke-capture-preview"
+              source={{ uri: toFileUri(captureState.data.filePath) }}
+              style={styles.capturedImage}
+              resizeMode="contain"
+            />
+          </View>
           <DiagnosticRow
             label="Camera ID"
             value={captureState.data.cameraId}
@@ -470,6 +490,13 @@ async function ensureCameraPermission(): Promise<boolean> {
   return result === PermissionsAndroid.RESULTS.GRANTED;
 }
 
+function toFileUri(pathOrUri: string): string {
+  if (/^(file|content|https?|data):/i.test(pathOrUri)) {
+    return pathOrUri;
+  }
+  return `file://${pathOrUri}`;
+}
+
 function formatRange(range?: { min: number; max: number }): string {
   return range ? `${range.min}–${range.max}` : 'n/a';
 }
@@ -518,6 +545,18 @@ const styles = StyleSheet.create({
   },
   previewContainer: {
     flex: 1,
+  },
+  capturedImageFrame: {
+    height: 240,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#1F2937',
+    backgroundColor: '#050608',
+    overflow: 'hidden',
+  },
+  capturedImage: {
+    width: '100%',
+    height: '100%',
   },
   actionRow: {
     flexDirection: 'row',

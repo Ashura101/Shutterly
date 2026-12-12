@@ -1,6 +1,8 @@
 export {
   CameraPreviewContainer,
+  type CameraPreviewAspectRatio,
   type CameraPreviewContainerProps,
+  type CameraPreviewImplementationMode,
   type CameraPreviewResizeMode,
 } from './CameraPreviewContainer';
 export {

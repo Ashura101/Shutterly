@@ -26,11 +26,11 @@ Promote the Milestone 0 diagnostic prototype into a reliable, production-grade n
 ## Execution Checklist
 
 ### Phase A — Camera Engine Core, Capability Registry & Error Recovery (`com.shutterly.camera`)
-- [ ] Define `CameraSessionState` state machine (`Idle`, `Opening`, `Previewing`, `Capturing`, `Recording`, `Recovering`, `Error`) and thread-safe lifecycle ownership inside `CameraSessionManager`
-- [ ] Build runtime `CameraCapabilityRegistry` caching inspected lenses, zoom ratio ranges, presets (`0.6×`, `1×`, `3×` rear; `1×` front), flash/torch availability, EV range/step, and focus capability (`supportsAutoFocus` / `isFixedFocus`)
-- [ ] Implement foreground/background lifecycle recovery, CameraX/Camera2 `CameraState` error listeners, and clean unbind/rebind on rapid camera switches
-- [ ] Support `PreviewView.ImplementationMode.PERFORMANCE` for full-screen viewfinder (retaining `COMPATIBLE` option when clipped/transformed) and aspect-ratio/scale-type mapping
-- [ ] Add JVM unit tests for `CameraCapabilityRegistry`, `CameraSessionState` transitions, and error recovery
+- [x] Define `CameraSessionState` state machine (`Idle`, `Opening`, `Previewing`, `Capturing`, `Recording`, `Recovering`, `Error`) and thread-safe lifecycle ownership inside `CameraSessionManager`
+- [x] Build runtime `CameraCapabilityRegistry` caching inspected lenses, zoom ratio ranges, presets (`0.6×`, `1×`, `3×` rear; `1×` front), flash/torch availability, EV range/step, and focus capability (`supportsAutoFocus` / `isFixedFocus`)
+- [x] Implement foreground/background lifecycle recovery, CameraX/Camera2 `CameraState` error listeners, and clean unbind/rebind on rapid camera switches
+- [x] Support `PreviewView.ImplementationMode.PERFORMANCE` for full-screen viewfinder (retaining `COMPATIBLE` option when clipped/transformed) and aspect-ratio/scale-type mapping
+- [x] Add JVM unit tests for `CameraCapabilityRegistry`, `CameraSessionState` transitions, and error recovery
 
 ### Phase B — Camera Controls: Zoom, Tap-to-Focus, EV & Flash/Torch
 - [ ] Implement `setZoomRatio` / linear zoom control clamped to hardware `zoomRatioRange`
@@ -81,4 +81,4 @@ Promote the Milestone 0 diagnostic prototype into a reliable, production-grade n
 5. Camera recovers cleanly from foreground/background transitions and permission/hardware errors.
 
 ## Deviations & Notes
-*(Populate during execution if any implementation detail diverges from this spec.)*
+- **Phase A (`CameraPreviewContainerNativeComponent.ts`):** `aspectRatio` is typed as `string` in the Fabric Codegen native spec (`CameraPreviewContainerNativeComponent.ts`) while keeping the strict union `'full' | '4:3' | '16:9' | '1:1'` on `CameraPreviewContainer.tsx` and `PreviewLayoutMapper.kt`, because React Native C++ Codegen emits enum identifiers directly from string union literals (making `4:3` / `16:9` / `1:1` invalid C++ identifiers). The M0 diagnostic card in `App.tsx` retains `implementationMode="compatible"` for `borderRadius` clipping, while `CameraPreviewContainer` defaults to `performance`.
