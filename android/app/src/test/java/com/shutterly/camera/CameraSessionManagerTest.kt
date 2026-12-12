@@ -2,6 +2,7 @@ package com.shutterly.camera
 
 import android.content.Context
 import android.graphics.ImageFormat
+import android.media.MediaRecorder
 import android.view.Surface
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
@@ -19,9 +20,12 @@ import com.shutterly.camera.capabilities.IntRangeInfo
 import com.shutterly.camera.capabilities.LongRangeInfo
 import com.shutterly.camera.capabilities.ManualSensorCapabilities
 import com.shutterly.camera.capabilities.SizeInfo
+import com.shutterly.camera.capabilities.VideoCapabilitiesSummary
 import com.shutterly.media.MediaRepository
 import com.shutterly.media.PhotoSaveRequest
 import com.shutterly.media.PreservedExifMetadata
+import com.shutterly.media.ProPresetCameraSettings
+import com.shutterly.media.ProPresetVideoSettings
 import com.shutterly.media.SavedPhotoMedia
 import com.shutterly.media.SavedVideoMedia
 import com.shutterly.media.VideoSaveRequest
@@ -1334,6 +1338,137 @@ class CameraSessionManagerTest {
     assertEquals(1, fallbackCalls)
   }
 
+  @Test
+  fun `setVideoConfig gates capabilities, rebinds HDR to video-only, routes external mic, and applies presets`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val fakeAudioSource =
+            object : AudioDeviceSource {
+              var devices =
+                  listOf(
+                      AudioInputDeviceInfo(
+                          id = "builtin",
+                          deviceId = 1,
+                          name = "Built-in Mic",
+                          type = AudioInputType.BUILTIN,
+                          isExternal = false,
+                          isDefault = true,
+                      ),
+                      AudioInputDeviceInfo(
+                          id = "device_55",
+                          deviceId = 55,
+                          name = "USB-C Shure MV7",
+                          type = AudioInputType.USB,
+                          isExternal = true,
+                          isDefault = false,
+                      ),
+                  )
+              var preparedRoute: AudioRoutePlan? = null
+              var releaseCount = 0
+
+              override fun getInputDevices(): List<AudioInputDeviceInfo> = devices
+
+              override fun registerDeviceCallback(onChanged: () -> Unit): () -> Unit = {}
+
+              override fun prepareAudioRoute(plan: AudioRoutePlan) {
+                preparedRoute = plan
+              }
+
+              override fun releaseAudioRoute() {
+                releaseCount += 1
+              }
+            }
+        val manager =
+            createManager(
+                backend = backend,
+                dispatcher = dispatcher,
+                audioDeviceSource = fakeAudioSource,
+            )
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+        manager.inspectCapabilities()
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+
+        // Requesting 10-bit HLG with H264 forces HEVC + VIDEO_ONLY stream binding
+        val hdrVideo =
+            manager.setVideoConfig(
+                VideoConfigPatch(
+                    resolution = VideoResolutionPreset.UHD_4K,
+                    fps = 60,
+                    stabilizationMode = VideoStabilizationMode.OIS_EIS,
+                    codec = VideoCodec.H264,
+                    bitrateTier = VideoBitrateTier.HIGH,
+                    hdrMode = VideoHdrMode.HLG10,
+                    audioInputId = "device_55",
+                ),
+            )
+        advanceUntilIdle()
+        assertEquals(VideoCodec.HEVC, hdrVideo.codec)
+        assertEquals(VideoHdrMode.HLG10, hdrVideo.hdrMode)
+        assertEquals(60, hdrVideo.fps)
+        assertEquals(VideoStabilizationMode.OIS_EIS, hdrVideo.stabilizationMode)
+        assertEquals(StreamBindingMode.VIDEO_ONLY, backend.bindCalls.last().streamBindingMode)
+        assertEquals(hdrVideo, backend.bindCalls.last().videoConfig)
+
+        // Start recording using USB-C mic -> routes to MediaRecorder.AudioSource.MIC
+        val recStatus = manager.startRecording(StartVideoRecordingOptions(enableAudio = true))
+        advanceUntilIdle()
+        assertEquals("device_55", recStatus.activeAudioInputId)
+        assertEquals("USB", recStatus.activeAudioInputType)
+        assertFalse(recStatus.audioFallbackToBuiltin)
+        assertEquals(MediaRecorder.AudioSource.MIC, fakeAudioSource.preparedRoute?.mediaRecorderAudioSource)
+
+        val session = backend.activeSessions.last()
+        session.emitVideoEvent(
+            VideoRecordHardwareEvent.Finalized(
+                outputFile = session.lastVideoOutputFile!!,
+                elapsedDurationMs = 1500L,
+                bytesWritten = 123_456L,
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(fakeAudioSource.releaseCount >= 1)
+
+        // Applying a shooting preset restores Pro controls, still format, and video settings
+        manager.applyShootingPreset(
+            lifecycleOwner = lifecycleOwner,
+            cameraSettings =
+                ProPresetCameraSettings(
+                    cameraId = "0",
+                    lensFacing = "BACK",
+                    zoomRatio = 1.0f,
+                    aspectRatio = "4:3",
+                    captureFormat = "JPEG",
+                    proPhotoMode = false,
+                    isoMode = "MANUAL",
+                    manualIso = 200,
+                    exposureCompensationIndex = 4,
+                ),
+            videoSettings =
+                ProPresetVideoSettings(
+                    resolution = "1080P",
+                    fps = 30,
+                    stabilizationMode = "EIS",
+                    codec = "H264",
+                    bitrateTier = "STANDARD",
+                    hdrMode = "SDR",
+                    audioInputId = "builtin",
+                ),
+        )
+        advanceUntilIdle()
+
+        val restoredPro = manager.getProControlState()
+        assertEquals(ProControlMode.MANUAL, restoredPro.isoMode)
+        assertEquals(200, restoredPro.manualIso)
+        val restoredVideo = manager.getVideoConfig()
+        assertEquals(VideoResolutionPreset.FHD_1080P, restoredVideo.resolution)
+        assertEquals(30, restoredVideo.fps)
+        assertEquals(VideoHdrMode.SDR, restoredVideo.hdrMode)
+        assertEquals("builtin", restoredVideo.audioInputId)
+      }
+
   private fun createSyntheticYuvImageProxy(
       width: Int,
       height: Int,
@@ -1381,6 +1516,7 @@ class CameraSessionManagerTest {
       eventThrottleMs: Long = 0L,
       histogramThrottleMs: Long = 0L,
       analyzerExecutor: Executor? = null,
+      audioDeviceSource: AudioDeviceSource? = null,
       mediaRepository: MediaRepository = FakeMediaRepository(),
       jpegCropper: JpegAspectCropper = FakeJpegAspectCropper(),
       audioPermissionGranted: Boolean = true,
@@ -1410,6 +1546,7 @@ class CameraSessionManagerTest {
         ioDispatcher = dispatcher,
         histogramThrottleMs = histogramThrottleMs,
         analyzerExecutor = analyzerExecutor,
+        audioDeviceSource = audioDeviceSource,
     )
   }
 
@@ -1426,6 +1563,8 @@ class CameraSessionManagerTest {
         val stillOutputFormat: StillCaptureFormat = StillCaptureFormat.JPEG,
         val targetStillSize: SizeInfo? = null,
         val enableImageAnalysis: Boolean = false,
+        val videoConfig: ResolvedVideoConfig = ResolvedVideoConfig(),
+        val videoAudioSource: Int = MediaRecorder.AudioSource.CAMCORDER,
     )
 
     val bindCalls = mutableListOf<BindCall>()
@@ -1524,6 +1663,8 @@ class CameraSessionManagerTest {
         stillOutputFormat: StillCaptureFormat,
         targetStillSize: SizeInfo?,
         enableImageAnalysis: Boolean,
+        videoConfig: ResolvedVideoConfig,
+        videoAudioSource: Int,
     ): BoundCameraSession {
       if (failNextBinds > 0) {
         failNextBinds -= 1
@@ -1539,6 +1680,8 @@ class CameraSessionManagerTest {
               stillOutputFormat = stillOutputFormat,
               targetStillSize = targetStillSize,
               enableImageAnalysis = enableImageAnalysis,
+              videoConfig = videoConfig,
+              videoAudioSource = videoAudioSource,
           ),
       )
       val resolvedId = cameraId ?: if (lensFacing == "FRONT") "1" else "0"
@@ -1568,6 +1711,7 @@ class CameraSessionManagerTest {
               hasBoundVideoCapture = hasVideo,
               hasBoundImageAnalysis = enableImageAnalysis,
               boundOutputFormat = stillOutputFormat,
+              boundAudioSource = videoAudioSource,
           )
       activeSessions.add(session)
       return session
@@ -1679,6 +1823,30 @@ class CameraSessionManagerTest {
                 if (supportsHeif) listOf("JPEG", "RAW_SENSOR", "HEIC")
                 else listOf("JPEG", "RAW_SENSOR"),
             supportsHeif = supportsHeif,
+            supportsOpticalStabilization = cameraId == "0" || cameraId == "5" || cameraId == "6",
+            videoCapabilities =
+                VideoCapabilitiesSummary(
+                    supportedQualities = listOf("UHD", "FHD", "HD", "SD"),
+                    supportedResolutions =
+                        listOf(
+                            SizeInfo(3840, 2160, 8.29),
+                            SizeInfo(1920, 1080, 2.07),
+                            SizeInfo(1280, 720, 0.92),
+                        ),
+                    aeTargetFpsRanges =
+                        listOf(
+                            IntRangeInfo(24, 24),
+                            IntRangeInfo(30, 30),
+                            IntRangeInfo(60, 60),
+                        ),
+                    supportedFrameRates = listOf(24, 30, 60),
+                    stabilizationModes = listOf("OFF", "ON"),
+                    supportsVideoStabilization = true,
+                    supportsOpticalStabilization = cameraId == "0" || cameraId == "5" || cameraId == "6",
+                    supportedCodecs = listOf("H264", "HEVC"),
+                    supportedDynamicRangeProfiles = listOf("SDR", "HLG10", "HDR10"),
+                    supportsTenBitHdr = cameraId == "0",
+                ),
         )
   }
 
@@ -1690,6 +1858,7 @@ class CameraSessionManagerTest {
       override val hasBoundVideoCapture: Boolean = true,
       override val hasBoundImageAnalysis: Boolean = false,
       override val boundOutputFormat: StillCaptureFormat = StillCaptureFormat.JPEG,
+      override val boundAudioSource: Int = MediaRecorder.AudioSource.CAMCORDER,
   ) : BoundCameraSession {
     var analyzerAttachCount = 0
     var analyzerClearCount = 0

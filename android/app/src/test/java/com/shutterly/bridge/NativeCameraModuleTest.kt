@@ -8,6 +8,8 @@ import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.ReadableType
 import com.facebook.react.bridge.WritableMap
 import com.shutterly.bridge.camera.CameraCapabilityMapper
+import com.shutterly.camera.AudioInputType
+import com.shutterly.camera.AudioInputsSnapshot
 import com.shutterly.camera.BurstCaptureEvent
 import com.shutterly.camera.BurstCaptureOptions
 import com.shutterly.camera.BurstCaptureResult
@@ -37,16 +39,23 @@ import com.shutterly.camera.ProControlMode
 import com.shutterly.camera.ProControlState
 import com.shutterly.camera.ProControlsPatch
 import com.shutterly.camera.ProTelemetryEvent
+import com.shutterly.camera.ResolvedVideoConfig
 import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.SmokeCaptureResult
 import com.shutterly.camera.StartVideoRecordingOptions
 import com.shutterly.camera.StillCaptureConfig
 import com.shutterly.camera.StillCaptureConfigPatch
 import com.shutterly.camera.StillCaptureFormat
+import com.shutterly.camera.VideoBitrateTier
+import com.shutterly.camera.VideoCodec
+import com.shutterly.camera.VideoConfigPatch
+import com.shutterly.camera.VideoHdrMode
 import com.shutterly.camera.VideoRecordingEvent
 import com.shutterly.camera.VideoRecordingResult
 import com.shutterly.camera.VideoRecordingStatus
 import com.shutterly.camera.CameraVideoRecordingState
+import com.shutterly.camera.VideoResolutionPreset
+import com.shutterly.camera.VideoStabilizationMode
 import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.SizeInfo
@@ -54,6 +63,11 @@ import com.shutterly.media.CameraPreferences
 import com.shutterly.media.CameraPreferencesPatch
 import com.shutterly.media.CameraPreferencesRepository
 import com.shutterly.media.PreservedExifMetadata
+import com.shutterly.media.ProPresetCameraSettings
+import com.shutterly.media.ProPresetVideoSettings
+import com.shutterly.media.ProPresetsRepository
+import com.shutterly.media.ProShootingPreset
+import com.shutterly.media.SaveProPresetRequest
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -950,6 +964,136 @@ class NativeCameraModuleTest {
           promise.reject(NativeCameraModule.ERROR_INVALID_ARGUMENT, any<String>(), any<Throwable>())
         }
         verify(exactly = 1) { eventSink.emitHistogramUpdated(histMap) }
+        module.invalidate()
+      }
+
+  @Test
+  fun `video config, audio input routing, and Pro presets commands validate, delegate, and emit audio events`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val reactContext = mockk<ReactApplicationContext>(relaxed = true)
+        val sessionManager = mockk<CameraSessionManager>()
+        val listenerSlot = slot<CameraSessionEventListener>()
+        every { sessionManager.addEventListener(capture(listenerSlot)) } returns {}
+
+        val mapper = mockk<CameraCapabilityMapper>()
+        val eventSink = mockk<CameraBridgeEventSink>(relaxed = true)
+        val presetsRepo = mockk<ProPresetsRepository>()
+        val promise = mockk<Promise>(relaxed = true)
+
+        val videoCfg =
+            ResolvedVideoConfig(
+                cameraId = "0",
+                resolution = VideoResolutionPreset.UHD_4K,
+                fps = 60,
+                stabilizationMode = VideoStabilizationMode.OIS_EIS,
+                codec = VideoCodec.HEVC,
+                bitrateTier = VideoBitrateTier.HIGH,
+                hdrMode = VideoHdrMode.HLG10,
+                audioInputId = "device_42",
+            )
+        val audioSnapshot =
+            AudioInputsSnapshot(
+                devices = emptyList(),
+                selectedInputId = "device_42",
+                activeInputId = "device_42",
+                activeInputType = AudioInputType.USB,
+                activeInputName = "USB Mic",
+                hasExternalMic = true,
+                fallbackToBuiltin = false,
+                timestampMs = 777L,
+            )
+        val preset =
+            ProShootingPreset(
+                id = "preset_1",
+                name = "Studio 4K",
+                createdAtMs = 1L,
+                updatedAtMs = 2L,
+                cameraSettings = ProPresetCameraSettings(cameraId = "0"),
+                videoSettings = ProPresetVideoSettings(resolution = "4K", fps = 60),
+            )
+
+        val videoMap = mockk<WritableMap>()
+        val audioMap = mockk<WritableMap>()
+        val presetMap = mockk<WritableMap>()
+        val presetsArr = mockk<com.facebook.react.bridge.WritableArray>()
+
+        every { sessionManager.getVideoConfig() } returns videoCfg
+        coEvery {
+          sessionManager.setVideoConfig(
+              VideoConfigPatch(
+                  resolution = VideoResolutionPreset.UHD_4K,
+                  fps = 60,
+                  stabilizationMode = VideoStabilizationMode.OIS_EIS,
+                  codec = VideoCodec.HEVC,
+                  bitrateTier = VideoBitrateTier.HIGH,
+                  hdrMode = VideoHdrMode.HLG10,
+              ),
+          )
+        } returns videoCfg
+        coEvery { sessionManager.resetVideoConfig() } returns videoCfg
+        every { sessionManager.getAudioInputs() } returns audioSnapshot
+        every { sessionManager.setPreferredAudioInput("device_42") } returns audioSnapshot
+        every { sessionManager.capturePresetSnapshot() } returns
+            (ProPresetCameraSettings(cameraId = "0") to ProPresetVideoSettings())
+        coEvery { presetsRepo.listPresets() } returns listOf(preset)
+        coEvery { presetsRepo.savePreset(any<SaveProPresetRequest>()) } returns preset
+        coEvery { presetsRepo.renamePreset("preset_1", "Renamed") } returns preset
+        coEvery { presetsRepo.deletePreset("preset_1") } returns true
+
+        every { mapper.toWritableMap(videoCfg) } returns videoMap
+        every { mapper.toWritableMap(audioSnapshot) } returns audioMap
+        every { mapper.toWritableMap(preset) } returns presetMap
+        every { mapper.toWritableArray(listOf(preset)) } returns presetsArr
+
+        val module =
+            NativeCameraModule(
+                reactContext = reactContext,
+                sessionManager = sessionManager,
+                mapper = mapper,
+                dispatcher = dispatcher,
+                eventSink = eventSink,
+                preferencesRepository = createPreferencesRepoMock(),
+                proPresetsRepository = presetsRepo,
+            )
+
+        module.getVideoConfig(promise)
+        module.setVideoConfig(
+            mockReadableMap(
+                strings =
+                    mapOf(
+                        "resolution" to "4K",
+                        "stabilizationMode" to "OIS_EIS",
+                        "codec" to "HEVC",
+                        "bitrateTier" to "HIGH",
+                        "hdrMode" to "HLG10",
+                    ),
+                numbers = mapOf("fps" to 60.0),
+            ),
+            promise,
+        )
+        module.resetVideoConfig(promise)
+        module.getAudioInputs(promise)
+        module.setPreferredAudioInput("device_42", promise)
+        module.getProPresets(promise)
+        module.saveCurrentAsProPreset("Studio 4K", promise)
+        module.renameProPreset("preset_1", "Renamed", promise)
+        module.deleteProPreset("preset_1", promise)
+
+        // Invalid video codec rejects with E_CAMERA_INVALID_ARGUMENT
+        module.setVideoConfig(mockReadableMap(strings = mapOf("codec" to "VP8")), promise)
+        listenerSlot.captured.onAudioInputsChanged(audioSnapshot)
+        advanceUntilIdle()
+
+        verify(exactly = 3) { promise.resolve(videoMap) }
+        verify(exactly = 2) { promise.resolve(audioMap) }
+        verify(exactly = 1) { promise.resolve(presetsArr) }
+        verify(exactly = 2) { promise.resolve(presetMap) }
+        verify(exactly = 1) { promise.resolve(true) }
+        verify(exactly = 1) {
+          promise.reject(NativeCameraModule.ERROR_INVALID_ARGUMENT, any<String>(), any<Throwable>())
+        }
+        verify(exactly = 1) { eventSink.emitAudioInputsChanged(audioMap) }
         module.invalidate()
       }
 

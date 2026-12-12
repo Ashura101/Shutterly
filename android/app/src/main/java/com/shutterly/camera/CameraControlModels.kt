@@ -177,6 +177,7 @@ enum class CameraVideoRecordingState {
 data class StartVideoRecordingOptions(
     val enableAudio: Boolean = true,
     val rotationDegrees: Int? = null,
+    val audioInputId: String? = null,
 )
 
 /** Snapshot of active or idle video recording state returned by recording controls. */
@@ -194,6 +195,10 @@ data class VideoRecordingStatus(
     val outputUri: String? = null,
     val errorCode: String? = null,
     val errorMessage: String? = null,
+    val activeAudioInputId: String? = null,
+    val activeAudioInputName: String? = null,
+    val activeAudioInputType: String? = null,
+    val audioFallbackToBuiltin: Boolean = false,
 )
 
 /** Finalized MP4 video recording metadata returned after MediaStore persistence. */
@@ -214,6 +219,10 @@ data class VideoRecordingResult(
     val recordedAtMs: Long,
     val cameraId: String,
     val lensFacing: String,
+    val activeAudioInputId: String? = null,
+    val activeAudioInputName: String? = null,
+    val activeAudioInputType: String? = null,
+    val audioFallbackToBuiltin: Boolean = false,
 )
 
 /** Video recording telemetry event emitted on state transitions and throttled progress ticks. */
@@ -233,6 +242,10 @@ data class VideoRecordingEvent(
     val errorCode: String? = null,
     val errorMessage: String? = null,
     val timestampMs: Long = 0L,
+    val activeAudioInputId: String? = null,
+    val activeAudioInputName: String? = null,
+    val activeAudioInputType: String? = null,
+    val audioFallbackToBuiltin: Boolean = false,
 )
 
 /** Listener for throttled camera session, focus, zoom, shutter, and video recording events. */
@@ -252,6 +265,8 @@ interface CameraSessionEventListener {
   fun onBurstCaptureEvent(event: BurstCaptureEvent) {}
 
   fun onHistogramUpdated(event: HistogramUpdatedEvent) {}
+
+  fun onAudioInputsChanged(event: AudioInputsSnapshot) {}
 }
 
 /** Provides CameraX [MeteringPoint] instances from normalized `[0..1]` preview coordinates. */

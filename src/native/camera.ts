@@ -1,5 +1,8 @@
 import type { EventSubscription } from 'react-native';
 import NativeCamera, {
+  type ApplyProPresetResultPayload,
+  type AudioInputDevicePayload,
+  type AudioInputsSnapshotPayload,
   type BurstCaptureEventPayload,
   type BurstCaptureOptionsPayload,
   type BurstCaptureResultPayload,
@@ -30,8 +33,12 @@ import NativeCamera, {
   type PreservedExifMetadataPayload,
   type ProControlStatePayload,
   type ProControlsPatchPayload,
+  type ProPresetCameraSettingsPayload,
+  type ProPresetVideoSettingsPayload,
+  type ProShootingPresetPayload,
   type ProTelemetryEventPayload,
   type RggbGainsPayload,
+  type SaveProPresetRequestPayload,
   type SelectManualLensOptionsPayload,
   type ShutterEventPayload,
   type SmokeCaptureResultPayload,
@@ -39,6 +46,8 @@ import NativeCamera, {
   type StillCaptureConfigPatchPayload,
   type StillCaptureConfigPayload,
   type VideoCapabilitiesSummaryPayload,
+  type VideoConfigPatchPayload,
+  type VideoConfigPayload,
   type VideoRecordingEventPayload,
   type VideoRecordingResultPayload,
   type VideoRecordingStatusPayload,
@@ -271,6 +280,66 @@ export type CameraVideoRecordingState =
 export type StartVideoRecordingOptions = {
   enableAudio?: boolean;
   rotationDegrees?: number;
+  audioInputId?: string;
+};
+
+export type VideoResolutionPreset = '720P' | '1080P' | '4K' | '8K';
+export type VideoCodec = 'H264' | 'HEVC';
+export type VideoBitrateTier = 'LOW' | 'STANDARD' | 'HIGH' | 'PRO';
+export type VideoStabilizationMode = 'OFF' | 'EIS' | 'OIS' | 'OIS_EIS';
+export type VideoHdrMode = 'SDR' | 'HLG10' | 'HDR10';
+export type VideoFrameRateOption = 24 | 30 | 60;
+export type AudioInputType = 'AUTO' | 'BUILTIN' | 'WIRED' | 'USB' | 'BLUETOOTH';
+
+export type VideoConfigPatch = {
+  resolution?: VideoResolutionPreset;
+  fps?: VideoFrameRateOption;
+  stabilizationMode?: VideoStabilizationMode;
+  codec?: VideoCodec;
+  bitrateTier?: VideoBitrateTier;
+  hdrMode?: VideoHdrMode;
+  audioInputId?: string;
+};
+
+export type VideoConfig = {
+  cameraId?: string;
+  resolution: VideoResolutionPreset;
+  fps: VideoFrameRateOption;
+  stabilizationMode: VideoStabilizationMode;
+  codec: VideoCodec;
+  bitrateTier: VideoBitrateTier;
+  targetBitrateBps: number;
+  hdrMode: VideoHdrMode;
+  audioInputId: string;
+  supportedResolutions: ReadonlyArray<VideoResolutionPreset>;
+  supportedFrameRates: ReadonlyArray<VideoFrameRateOption>;
+  supportedStabilizationModes: ReadonlyArray<VideoStabilizationMode>;
+  supportedCodecs: ReadonlyArray<VideoCodec>;
+  supportedHdrModes: ReadonlyArray<VideoHdrMode>;
+};
+
+export type AudioInputDevice = Omit<AudioInputDevicePayload, 'type'> & {
+  type: AudioInputType;
+};
+
+export type AudioInputsSnapshot = Omit<
+  AudioInputsSnapshotPayload,
+  'devices' | 'activeInputType'
+> & {
+  devices: ReadonlyArray<AudioInputDevice>;
+  activeInputType: AudioInputType;
+};
+
+export type ProPresetCameraSettings = ProPresetCameraSettingsPayload;
+export type ProPresetVideoSettings = ProPresetVideoSettingsPayload;
+export type ProShootingPreset = ProShootingPresetPayload;
+export type SaveProPresetRequest = SaveProPresetRequestPayload;
+
+export type ApplyProPresetResult = {
+  preset: ProShootingPreset;
+  proControls: ProControlState;
+  stillConfig: StillCaptureConfig;
+  videoConfig: VideoConfig;
 };
 
 export type VideoRecordingStatus = Omit<
@@ -866,6 +935,9 @@ export async function startVideoRecording(
     Number.isFinite(options.rotationDegrees)
       ? { rotationDegrees: Math.round(options.rotationDegrees) }
       : {}),
+    ...(options.audioInputId !== undefined
+      ? { audioInputId: options.audioInputId.trim() }
+      : {}),
   });
   return normalizeVideoRecordingStatus(payload);
 }
@@ -1227,6 +1299,162 @@ export function addHistogramListener(
   });
 }
 
+export async function getVideoConfig(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<VideoConfig> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.getVideoConfig();
+  return normalizeVideoConfig(payload);
+}
+
+export async function setVideoConfig(
+  patch: VideoConfigPatch,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<VideoConfig> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payloadPatch: VideoConfigPatchPayload = {
+    ...(patch.resolution !== undefined ? { resolution: patch.resolution } : {}),
+    ...(patch.fps !== undefined ? { fps: patch.fps } : {}),
+    ...(patch.stabilizationMode !== undefined
+      ? { stabilizationMode: patch.stabilizationMode }
+      : {}),
+    ...(patch.codec !== undefined ? { codec: patch.codec } : {}),
+    ...(patch.bitrateTier !== undefined
+      ? { bitrateTier: patch.bitrateTier }
+      : {}),
+    ...(patch.hdrMode !== undefined ? { hdrMode: patch.hdrMode } : {}),
+    ...(patch.audioInputId !== undefined
+      ? { audioInputId: patch.audioInputId.trim() }
+      : {}),
+  };
+  const payload = await nativeModule.setVideoConfig(payloadPatch);
+  return normalizeVideoConfig(payload);
+}
+
+export async function resetVideoConfig(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<VideoConfig> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.resetVideoConfig();
+  return normalizeVideoConfig(payload);
+}
+
+export async function getAudioInputs(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<AudioInputsSnapshot> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.getAudioInputs();
+  return normalizeAudioInputsSnapshot(payload);
+}
+
+export async function setPreferredAudioInput(
+  inputId: string,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<AudioInputsSnapshot> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.setPreferredAudioInput(inputId.trim());
+  return normalizeAudioInputsSnapshot(payload);
+}
+
+export function addAudioInputsListener(
+  listener: (snapshot: AudioInputsSnapshot) => void,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): EventSubscription {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  return nativeModule.onAudioInputsChanged(payload => {
+    listener(normalizeAudioInputsSnapshot(payload));
+  });
+}
+
+export async function getProPresets(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<ReadonlyArray<ProShootingPreset>> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const list = await nativeModule.getProPresets();
+  return Array.isArray(list) ? list.map(normalizeProShootingPreset) : [];
+}
+
+export async function saveProPreset(
+  request: SaveProPresetRequest,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<ProShootingPreset> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.saveProPreset({
+    ...request,
+    name: request.name.trim(),
+  });
+  return normalizeProShootingPreset(payload);
+}
+
+export async function saveCurrentAsProPreset(
+  name: string,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<ProShootingPreset> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.saveCurrentAsProPreset(name.trim());
+  return normalizeProShootingPreset(payload);
+}
+
+export async function applyProPreset(
+  presetId: string,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<ApplyProPresetResult> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload: ApplyProPresetResultPayload =
+    await nativeModule.applyProPreset(presetId.trim());
+  return {
+    preset: normalizeProShootingPreset(payload.preset),
+    proControls: normalizeProControlState(payload.proControls),
+    stillConfig: normalizeStillCaptureConfig(payload.stillConfig),
+    videoConfig: normalizeVideoConfig(payload.videoConfig),
+  };
+}
+
+export async function renameProPreset(
+  presetId: string,
+  newName: string,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<ProShootingPreset> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.renameProPreset(
+    presetId.trim(),
+    newName.trim(),
+  );
+  return normalizeProShootingPreset(payload);
+}
+
+export async function deleteProPreset(
+  presetId: string,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<boolean> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  return Boolean(await nativeModule.deleteProPreset(presetId.trim()));
+}
+
 export function normalizeCameraZoomState(
   payload: CameraZoomStatePayload,
 ): CameraZoomState {
@@ -1528,6 +1756,18 @@ export function normalizeVideoRecordingStatus(
     ...(payload.outputUri ? { outputUri: payload.outputUri } : {}),
     ...(payload.errorCode ? { errorCode: payload.errorCode.trim() } : {}),
     ...(payload.errorMessage ? { errorMessage: payload.errorMessage } : {}),
+    ...(payload.activeAudioInputId
+      ? { activeAudioInputId: payload.activeAudioInputId }
+      : {}),
+    ...(payload.activeAudioInputName
+      ? { activeAudioInputName: payload.activeAudioInputName }
+      : {}),
+    ...(payload.activeAudioInputType
+      ? { activeAudioInputType: payload.activeAudioInputType }
+      : {}),
+    ...(payload.audioFallbackToBuiltin != null
+      ? { audioFallbackToBuiltin: Boolean(payload.audioFallbackToBuiltin) }
+      : {}),
   };
 }
 
@@ -1565,6 +1805,18 @@ export function normalizeVideoRecordingResult(
       : 0,
     cameraId: normalizeLabel(payload.cameraId),
     lensFacing: normalizeLensFacing(payload.lensFacing),
+    ...(payload.activeAudioInputId
+      ? { activeAudioInputId: payload.activeAudioInputId }
+      : {}),
+    ...(payload.activeAudioInputName
+      ? { activeAudioInputName: payload.activeAudioInputName }
+      : {}),
+    ...(payload.activeAudioInputType
+      ? { activeAudioInputType: payload.activeAudioInputType }
+      : {}),
+    ...(payload.audioFallbackToBuiltin != null
+      ? { audioFallbackToBuiltin: Boolean(payload.audioFallbackToBuiltin) }
+      : {}),
   };
 }
 
@@ -1593,6 +1845,18 @@ export function normalizeVideoRecordingEvent(
     ...(payload.errorCode ? { errorCode: payload.errorCode.trim() } : {}),
     ...(payload.errorMessage ? { errorMessage: payload.errorMessage } : {}),
     timestampMs: Number.isFinite(payload.timestampMs) ? payload.timestampMs : 0,
+    ...(payload.activeAudioInputId
+      ? { activeAudioInputId: payload.activeAudioInputId }
+      : {}),
+    ...(payload.activeAudioInputName
+      ? { activeAudioInputName: payload.activeAudioInputName }
+      : {}),
+    ...(payload.activeAudioInputType
+      ? { activeAudioInputType: payload.activeAudioInputType }
+      : {}),
+    ...(payload.audioFallbackToBuiltin != null
+      ? { audioFallbackToBuiltin: Boolean(payload.audioFallbackToBuiltin) }
+      : {}),
   };
 }
 
@@ -2139,5 +2403,225 @@ export function normalizeHistogramUpdatedEvent(
       ? Math.max(0, Math.trunc(payload.sampleCount))
       : 0,
     timestampMs: Number.isFinite(payload.timestampMs) ? payload.timestampMs : 0,
+  };
+}
+
+function normalizeVideoResolution(
+  value: string | undefined,
+): VideoResolutionPreset {
+  const upper = value?.trim().toUpperCase();
+  switch (upper) {
+    case '720P':
+    case 'HD':
+      return '720P';
+    case '1080P':
+    case 'FHD':
+      return '1080P';
+    case '8K':
+      return '8K';
+    default:
+      return '4K';
+  }
+}
+
+function normalizeVideoFps(value: number | undefined): VideoFrameRateOption {
+  if (value === 24 || value === 60) {
+    return value;
+  }
+  return 30;
+}
+
+function normalizeVideoStabilizationMode(
+  value: string | undefined,
+): VideoStabilizationMode {
+  const upper = value?.trim().toUpperCase();
+  switch (upper) {
+    case 'OFF':
+    case 'OIS':
+    case 'OIS_EIS':
+      return upper;
+    default:
+      return 'EIS';
+  }
+}
+
+function normalizeVideoCodec(value: string | undefined): VideoCodec {
+  return value?.trim().toUpperCase() === 'HEVC' ? 'HEVC' : 'H264';
+}
+
+function normalizeVideoBitrateTier(
+  value: string | undefined,
+): VideoBitrateTier {
+  const upper = value?.trim().toUpperCase();
+  switch (upper) {
+    case 'LOW':
+    case 'HIGH':
+    case 'PRO':
+      return upper;
+    default:
+      return 'STANDARD';
+  }
+}
+
+function normalizeVideoHdrMode(value: string | undefined): VideoHdrMode {
+  const upper = value?.trim().toUpperCase();
+  switch (upper) {
+    case 'HLG10':
+    case 'HDR10':
+      return upper;
+    default:
+      return 'SDR';
+  }
+}
+
+function normalizeAudioInputType(value: string | undefined): AudioInputType {
+  const upper = value?.trim().toUpperCase();
+  switch (upper) {
+    case 'AUTO':
+    case 'WIRED':
+    case 'USB':
+    case 'BLUETOOTH':
+      return upper;
+    default:
+      return 'BUILTIN';
+  }
+}
+
+export function normalizeVideoConfig(payload: VideoConfigPayload): VideoConfig {
+  return {
+    ...(payload.cameraId ? { cameraId: normalizeLabel(payload.cameraId) } : {}),
+    resolution: normalizeVideoResolution(payload.resolution),
+    fps: normalizeVideoFps(payload.fps),
+    stabilizationMode: normalizeVideoStabilizationMode(
+      payload.stabilizationMode,
+    ),
+    codec: normalizeVideoCodec(payload.codec),
+    bitrateTier: normalizeVideoBitrateTier(payload.bitrateTier),
+    targetBitrateBps: Number.isFinite(payload.targetBitrateBps)
+      ? Math.max(1, Math.trunc(payload.targetBitrateBps))
+      : 45_000_000,
+    hdrMode: normalizeVideoHdrMode(payload.hdrMode),
+    audioInputId: payload.audioInputId?.trim() || 'auto',
+    supportedResolutions: Array.isArray(payload.supportedResolutions)
+      ? payload.supportedResolutions.map(normalizeVideoResolution)
+      : ['720P', '1080P', '4K'],
+    supportedFrameRates: Array.isArray(payload.supportedFrameRates)
+      ? payload.supportedFrameRates.map(normalizeVideoFps)
+      : [24, 30],
+    supportedStabilizationModes: Array.isArray(
+      payload.supportedStabilizationModes,
+    )
+      ? payload.supportedStabilizationModes.map(normalizeVideoStabilizationMode)
+      : ['OFF', 'EIS'],
+    supportedCodecs: Array.isArray(payload.supportedCodecs)
+      ? payload.supportedCodecs.map(normalizeVideoCodec)
+      : ['H264', 'HEVC'],
+    supportedHdrModes: Array.isArray(payload.supportedHdrModes)
+      ? payload.supportedHdrModes.map(normalizeVideoHdrMode)
+      : ['SDR'],
+  };
+}
+
+export function normalizeAudioInputsSnapshot(
+  payload: AudioInputsSnapshotPayload,
+): AudioInputsSnapshot {
+  return {
+    devices: Array.isArray(payload.devices)
+      ? payload.devices.map(device => ({
+          id: device.id,
+          ...(device.deviceId != null ? { deviceId: device.deviceId } : {}),
+          name: device.name?.trim() || 'Microphone',
+          type: normalizeAudioInputType(device.type),
+          isExternal: Boolean(device.isExternal),
+          isDefault: Boolean(device.isDefault),
+          sampleRates: Array.isArray(device.sampleRates)
+            ? device.sampleRates
+            : [],
+          channelCounts: Array.isArray(device.channelCounts)
+            ? device.channelCounts
+            : [],
+        }))
+      : [],
+    selectedInputId: payload.selectedInputId?.trim() || 'auto',
+    activeInputId: payload.activeInputId?.trim() || 'builtin',
+    activeInputType: normalizeAudioInputType(payload.activeInputType),
+    activeInputName: payload.activeInputName?.trim() || 'Built-in Mic',
+    hasExternalMic: Boolean(payload.hasExternalMic),
+    fallbackToBuiltin: Boolean(payload.fallbackToBuiltin),
+    timestampMs: Number.isFinite(payload.timestampMs) ? payload.timestampMs : 0,
+  };
+}
+
+export function normalizeProShootingPreset(
+  payload: ProShootingPresetPayload,
+): ProShootingPreset {
+  return {
+    id: payload.id,
+    name: payload.name?.trim() || 'Preset',
+    createdAtMs: Number.isFinite(payload.createdAtMs) ? payload.createdAtMs : 0,
+    updatedAtMs: Number.isFinite(payload.updatedAtMs) ? payload.updatedAtMs : 0,
+    cameraSettings: {
+      ...(payload.cameraSettings?.cameraId
+        ? { cameraId: normalizeLabel(payload.cameraSettings.cameraId) }
+        : {}),
+      lensFacing: normalizeLensFacing(payload.cameraSettings?.lensFacing),
+      ...(payload.cameraSettings?.zoomRatio != null &&
+      Number.isFinite(payload.cameraSettings.zoomRatio)
+        ? { zoomRatio: payload.cameraSettings.zoomRatio }
+        : {}),
+      aspectRatio: normalizeAspectRatio(payload.cameraSettings?.aspectRatio),
+      captureFormat: normalizeStillCaptureFormat(
+        payload.cameraSettings?.captureFormat,
+      ),
+      proPhotoMode: Boolean(payload.cameraSettings?.proPhotoMode),
+      fullResolution: Boolean(payload.cameraSettings?.fullResolution),
+      isoMode: normalizeProControlMode(payload.cameraSettings?.isoMode),
+      ...(payload.cameraSettings?.manualIso != null
+        ? { manualIso: Math.trunc(payload.cameraSettings.manualIso) }
+        : {}),
+      shutterMode: normalizeProControlMode(
+        payload.cameraSettings?.shutterMode,
+      ),
+      ...(payload.cameraSettings?.manualShutterSpeedNs != null
+        ? {
+            manualShutterSpeedNs: Math.trunc(
+              payload.cameraSettings.manualShutterSpeedNs,
+            ),
+          }
+        : {}),
+      focusMode: normalizeProControlMode(payload.cameraSettings?.focusMode),
+      ...(payload.cameraSettings?.manualFocusDistanceDiopters != null
+        ? {
+            manualFocusDistanceDiopters:
+              payload.cameraSettings.manualFocusDistanceDiopters,
+          }
+        : {}),
+      wbMode: normalizeWhiteBalanceMode(payload.cameraSettings?.wbMode),
+      ...(payload.cameraSettings?.colorTemperatureKelvin != null
+        ? {
+            colorTemperatureKelvin: Math.trunc(
+              payload.cameraSettings.colorTemperatureKelvin,
+            ),
+          }
+        : {}),
+      exposureCompensationIndex: Number.isFinite(
+        payload.cameraSettings?.exposureCompensationIndex,
+      )
+        ? Math.trunc(payload.cameraSettings.exposureCompensationIndex)
+        : 0,
+    },
+    videoSettings: {
+      resolution: normalizeVideoResolution(payload.videoSettings?.resolution),
+      fps: normalizeVideoFps(payload.videoSettings?.fps),
+      stabilizationMode: normalizeVideoStabilizationMode(
+        payload.videoSettings?.stabilizationMode,
+      ),
+      codec: normalizeVideoCodec(payload.videoSettings?.codec),
+      bitrateTier: normalizeVideoBitrateTier(
+        payload.videoSettings?.bitrateTier,
+      ),
+      hdrMode: normalizeVideoHdrMode(payload.videoSettings?.hdrMode),
+      audioInputId: payload.videoSettings?.audioInputId?.trim() || 'auto',
+    },
   };
 }

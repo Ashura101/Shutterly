@@ -14,8 +14,10 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.RggbChannelVector
+import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
@@ -28,6 +30,7 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraControl
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraState
+import androidx.camera.core.DynamicRange
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
@@ -325,6 +328,9 @@ internal interface BoundCameraSession {
   val hasBoundImageAnalysis: Boolean
     get() = false
 
+  val boundAudioSource: Int
+    get() = MediaRecorder.AudioSource.CAMCORDER
+
   val boundOutputFormat: StillCaptureFormat
     get() = StillCaptureFormat.JPEG
 
@@ -411,6 +417,13 @@ internal interface BoundCameraSession {
   ): ActiveVideoRecording {
     throw CameraSessionException("VideoCapture is not bound for the active session.")
   }
+
+  fun startVideoRecording(
+      outputFile: File,
+      withAudioEnabled: Boolean,
+      audioSource: Int,
+      onEvent: (VideoRecordHardwareEvent) -> Unit,
+  ): ActiveVideoRecording = startVideoRecording(outputFile, withAudioEnabled, onEvent)
 }
 
 /** Abstraction over CameraX/Camera2 platform APIs so [CameraSessionManager] is JVM-testable. */
@@ -428,6 +441,8 @@ internal interface CameraSessionBackend {
       stillOutputFormat: StillCaptureFormat = StillCaptureFormat.JPEG,
       targetStillSize: SizeInfo? = null,
       enableImageAnalysis: Boolean = false,
+      videoConfig: ResolvedVideoConfig = ResolvedVideoConfig(),
+      videoAudioSource: Int = MediaRecorder.AudioSource.CAMCORDER,
   ): BoundCameraSession
 
   fun unbindAll()
@@ -472,6 +487,8 @@ internal class AndroidCameraXSessionBackend(
       stillOutputFormat: StillCaptureFormat,
       targetStillSize: SizeInfo?,
       enableImageAnalysis: Boolean,
+      videoConfig: ResolvedVideoConfig,
+      videoAudioSource: Int,
   ): BoundCameraSession {
     val provider = getOrCreateProvider()
     provider.unbindAll()
@@ -542,6 +559,9 @@ internal class AndroidCameraXSessionBackend(
         }
 
     val previewBuilder = Preview.Builder().setResolutionSelector(previewResolutionSelector)
+    if (videoConfig.hdrMode.isTenBitHdr && streamBindingMode == StreamBindingMode.VIDEO_ONLY) {
+      previewBuilder.setDynamicRange(DynamicRange.UNSPECIFIED)
+    }
     Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(sessionCaptureCallback)
     val preview =
         previewBuilder.build().also { useCase ->
@@ -559,17 +579,8 @@ internal class AndroidCameraXSessionBackend(
     }
     Camera2Interop.Extender(imageCaptureBuilder).setSessionCaptureCallback(sessionCaptureCallback)
     val imageCapture = imageCaptureBuilder.build()
-    val recorder =
-        Recorder.Builder()
-            .setExecutor(ioExecutor)
-            .setQualitySelector(
-                QualitySelector.fromOrderedList(
-                    listOf(Quality.UHD, Quality.FHD, Quality.HD, Quality.SD),
-                    FallbackStrategy.lowerQualityOrHigherThan(Quality.SD),
-                ),
-            )
-            .build()
-    val videoCapture = VideoCapture.withOutput(recorder)
+    val recorder = buildConfiguredRecorder(videoConfig, videoAudioSource)
+    val videoCapture = buildConfiguredVideoCapture(recorder, videoConfig)
     val imageAnalysis =
         if (enableImageAnalysis) {
           ImageAnalysis.Builder()
@@ -656,6 +667,7 @@ internal class AndroidCameraXSessionBackend(
         imageAnalysis = if (boundResult.hasBoundImageAnalysis) imageAnalysis else null,
         resolvedCameraId = resolvedId,
         boundOutputFormat = stillOutputFormat,
+        boundAudioSource = videoAudioSource,
         ioExecutor = ioExecutor,
         telemetryListeners = telemetryListeners,
         colorSpaceTransformProvider = { lastColorSpaceTransform.get() },
@@ -739,6 +751,71 @@ internal class AndroidCameraXSessionBackend(
               )
         }
     return ResolutionSelector.Builder().setAspectRatioStrategy(strategy).build()
+  }
+
+  private fun buildConfiguredRecorder(
+      videoConfig: ResolvedVideoConfig,
+      videoAudioSource: Int,
+  ): Recorder {
+    val preferredQuality = videoConfig.resolution.toCameraXQuality()
+    val orderedQualities =
+        (listOf(preferredQuality, Quality.UHD, Quality.FHD, Quality.HD, Quality.SD)).distinct()
+    val qualitySelector =
+        QualitySelector.fromOrderedList(
+            orderedQualities,
+            FallbackStrategy.lowerQualityOrHigherThan(Quality.SD),
+        )
+    // CameraX 1.5.2 automatically encodes HEVC Main10 when DynamicRange is 10-bit HDR and
+    // uses CamcorderProfile / CodecCapabilities for SDR streams via public Recorder.Builder APIs.
+    val capabilitiesSource =
+        if (videoConfig.codec == VideoCodec.HEVC && !videoConfig.hdrMode.isTenBitHdr) {
+          Recorder.VIDEO_CAPABILITIES_SOURCE_CODEC_CAPABILITIES
+        } else {
+          Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE
+        }
+    return Recorder.Builder()
+        .setExecutor(ioExecutor)
+        .setQualitySelector(qualitySelector)
+        .setVideoCapabilitiesSource(capabilitiesSource)
+        .setTargetVideoEncodingBitRate(videoConfig.targetBitrateBps)
+        .setAudioSource(videoAudioSource)
+        .build()
+  }
+
+  @OptIn(ExperimentalCamera2Interop::class)
+  private fun buildConfiguredVideoCapture(
+      recorder: Recorder,
+      videoConfig: ResolvedVideoConfig,
+  ): VideoCapture<Recorder> {
+    val builder =
+        VideoCapture.Builder(recorder)
+            .setVideoStabilizationEnabled(videoConfig.stabilizationMode.enablesEis)
+            .setTargetFrameRate(
+                Range(videoConfig.targetFpsRange.min, videoConfig.targetFpsRange.max),
+            )
+    if (videoConfig.hdrMode.isTenBitHdr) {
+      builder.setDynamicRange(videoConfig.hdrMode.toDynamicRange())
+    }
+    val extender = Camera2Interop.Extender(builder)
+    extender.setCaptureRequestOption(
+        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+        if (videoConfig.stabilizationMode.enablesEis) {
+          CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+        } else {
+          CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+        },
+    )
+    if (videoConfig.supportedStabilizationModes.any { it.enablesOis }) {
+      extender.setCaptureRequestOption(
+          CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+          if (videoConfig.stabilizationMode.enablesOis) {
+            CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+          } else {
+            CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF
+          },
+      )
+    }
+    return builder.build()
   }
 
   private fun buildAnalysisResolutionSelector(aspectRatio: String): ResolutionSelector {
@@ -829,6 +906,7 @@ internal class AndroidCameraXSessionBackend(
       private val imageAnalysis: ImageAnalysis?,
       override val resolvedCameraId: String?,
       override val boundOutputFormat: StillCaptureFormat,
+      override val boundAudioSource: Int,
       private val ioExecutor: Executor,
       private val telemetryListeners: CopyOnWriteArraySet<(LiveCaptureTelemetry) -> Unit>,
       private val colorSpaceTransformProvider: () -> ColorSpaceTransform?,

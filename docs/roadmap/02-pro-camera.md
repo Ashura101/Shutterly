@@ -50,10 +50,10 @@ Extend the Milestone 1 camera engine (`com.shutterly.camera`), storage layer (`c
 - [x] Add unit tests for histogram bin normalization, peaking/zebra threshold math, analyzer lifecycle cleanup, and bridge event throttling
 
 ### Phase D — Advanced Video Controls, External Audio & Custom Presets (`com.shutterly.camera`, `com.shutterly.media`)
-- [ ] Extend `CameraSessionManager` video pipeline with capability-gated resolution (`720p`, `1080p`, `4K UHD`, `8K` if supported), frame rate (`24`, `30`, `60` fps), video stabilization (CameraX `setVideoStabilizationEnabled` / Camera2 OIS+EIS), codec (`H.264`, `HEVC`), bitrate tiers, and 10-bit HDR (`HLG` / `HDR10` where supported)
-- [ ] Implement external audio input detection and routing (`AudioManager.GET_DEVICES_INPUTS` for wired/USB-C/Bluetooth mics + `onAudioInputsChanged` event) with automatic fallback to built-in mic or silent recording
-- [ ] Implement `ProPresetsStore` in `com.shutterly.media` (`DataStore` JSON persistence) for saving, loading, renaming, and deleting custom shooting presets (lens, capture format, ISO/shutter/WB/focus mode, video profile)
-- [ ] Add unit tests for video profile capability filtering, HDR/stabilization compatibility guards, audio device mapping, and preset serialization/persistence
+- [x] Extend `CameraSessionManager` video pipeline with capability-gated resolution (`720p`, `1080p`, `4K UHD`, `8K` if supported), frame rate (`24`, `30`, `60` fps), video stabilization (CameraX `setVideoStabilizationEnabled` / Camera2 OIS+EIS), codec (`H.264`, `HEVC`), bitrate tiers, and 10-bit HDR (`HLG` / `HDR10` where supported)
+- [x] Implement external audio input detection and routing (`AudioManager.GET_DEVICES_INPUTS` for wired/USB-C/Bluetooth mics + `onAudioInputsChanged` event) with automatic fallback to built-in mic or silent recording
+- [x] Implement `ProPresetsStore` in `com.shutterly.media` (`DataStore` JSON persistence) for saving, loading, renaming, and deleting custom shooting presets (lens, capture format, ISO/shutter/WB/focus mode, video profile)
+- [x] Add unit tests for video profile capability filtering, HDR/stabilization compatibility guards, audio device mapping, and preset serialization/persistence
 
 ### Phase E — Pro Mode & Advanced Video UI + Metadata Inspector (`src/features/camera`, `src/shared`)
 - [ ] Add `Photo` / `Pro` / `Video` mode selector and Pro HUD layout in `src/features/camera/` built from `src/shared/` tokens and primitives

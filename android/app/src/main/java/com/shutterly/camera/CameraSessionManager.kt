@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
+import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
 import android.view.Display
@@ -25,6 +26,8 @@ import com.shutterly.media.ExifMetadataPreserver
 import com.shutterly.media.MediaRepository
 import com.shutterly.media.MediaStoreMediaRepository
 import com.shutterly.media.PhotoSaveRequest
+import com.shutterly.media.ProPresetCameraSettings
+import com.shutterly.media.ProPresetVideoSettings
 import com.shutterly.media.VideoSaveRequest
 import java.io.File
 import java.lang.ref.WeakReference
@@ -117,6 +120,7 @@ class CameraSessionManager internal constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val histogramThrottleMs: Long = DEFAULT_HISTOGRAM_THROTTLE_MS,
     private val analyzerExecutor: Executor? = null,
+    audioDeviceSource: AudioDeviceSource? = null,
 ) {
 
   private data class DesiredPreviewConfig(
@@ -129,6 +133,8 @@ class CameraSessionManager internal constructor(
       val stillOutputFormat: StillCaptureFormat = StillCaptureFormat.JPEG,
       val targetStillSize: SizeInfo? = null,
       val enableImageAnalysis: Boolean = false,
+      val videoConfig: ResolvedVideoConfig = ResolvedVideoConfig(),
+      val videoAudioSource: Int = MediaRecorder.AudioSource.CAMCORDER,
   )
 
   private class ActiveBurstTracker(
@@ -168,6 +174,10 @@ class CameraSessionManager internal constructor(
       val hasAudio: Boolean,
       val audioPermissionGranted: Boolean,
       val mutedFallback: Boolean,
+      val activeAudioInputId: String? = null,
+      val activeAudioInputName: String? = null,
+      val activeAudioInputType: String? = null,
+      val audioFallbackToBuiltin: Boolean = false,
       val finalizeDeferred: CompletableDeferred<VideoRecordingResult> = CompletableDeferred(),
   ) {
     @Volatile var recordingHandle: ActiveVideoRecording? = null
@@ -336,6 +346,26 @@ class CameraSessionManager internal constructor(
   private val monitoringOverlayGeneration = AtomicLong(0L)
   private val monitoringHistogramGeneration = AtomicLong(0L)
 
+  private val audioInputMonitor =
+      AudioInputMonitor(
+          deviceSource = audioDeviceSource ?: AndroidAudioDeviceSource(appContext),
+          clockMs = clockMs,
+      )
+  private val audioInputsThrottler =
+      EventThrottler<AudioInputsSnapshot>(
+          scope = scope,
+          minIntervalMs = eventThrottleMs,
+          clockMs = clockMs,
+          areEquivalent = { a, b ->
+            a.selectedInputId == b.selectedInputId &&
+                a.activeInputId == b.activeInputId &&
+                a.devices == b.devices
+          },
+      ) { snapshot ->
+        eventListeners.forEach { it.onAudioInputsChanged(snapshot) }
+      }
+  @Volatile private var audioMonitorUnsubscribe: (() -> Unit)? = null
+
   private val stateMachine =
       CameraSessionStateMachine(
           onStateChanged = { state -> submitCameraStateEvent(state) },
@@ -367,6 +397,7 @@ class CameraSessionManager internal constructor(
   @Volatile private var lockedFocusDistanceFallback: Float? = null
   @Volatile private var currentMonitoringConfig: MonitoringConfig = MonitoringConfig()
   @Volatile private var monitoringOverlaySink: MonitoringOverlaySink? = null
+  @Volatile private var currentVideoConfig: VideoConfig = VideoConfig()
 
   private var observedLifecycleOwnerRef: WeakReference<LifecycleOwner>? = null
   private var lifecycleUnsubscribe: (() -> Unit)? = null
@@ -435,10 +466,16 @@ class CameraSessionManager internal constructor(
     }
   }
 
-  /** Registers a listener for throttled state, focus, and zoom events; returns an unsubscribe fn. */
+  /** Registers a listener for throttled state, focus, zoom, and audio input events; returns an unsubscribe fn. */
   fun addEventListener(listener: CameraSessionEventListener): () -> Unit {
     eventListeners.add(listener)
-    return { eventListeners.remove(listener) }
+    ensureAudioMonitorActive()
+    return {
+      eventListeners.remove(listener)
+      if (eventListeners.isEmpty() && activeSession == null) {
+        stopAudioMonitor()
+      }
+    }
   }
 
   fun hasCameraPermission(): Boolean = permissionChecker()
@@ -556,10 +593,17 @@ class CameraSessionManager internal constructor(
         proTelemetryThrottler.reset()
         burstEventThrottler.reset()
         histogramThrottler.reset()
+        audioInputsThrottler.reset()
+        audioInputMonitor.releaseRoute()
+        if (eventListeners.isEmpty()) {
+          stopAudioMonitor()
+        }
         monitoringOverlayGeneration.incrementAndGet()
         monitoringHistogramGeneration.incrementAndGet()
         monitoringOverlaySink?.clear()
         currentMonitoringConfig = MonitoringConfig()
+        currentVideoConfig = VideoConfig()
+        audioInputMonitor.setPreferredInputId(VideoConfig.DEFAULT_AUDIO_INPUT_ID)
         activeCameraId = null
         activeLensFacing = null
         currentZoomRatio = 1.0f
@@ -709,6 +753,205 @@ class CameraSessionManager internal constructor(
               zebraThreshold = MonitoringConfig.DEFAULT_ZEBRA_THRESHOLD,
           ),
       )
+
+  /** Returns the capability-filtered active video configuration for the current camera. */
+  fun getVideoConfig(): ResolvedVideoConfig {
+    val cameraId = activeCameraId ?: activeSession?.resolvedCameraId ?: desiredConfig?.cameraId
+    val profile = cameraId?.let(capabilityRegistry::getLensProfile)
+    return VideoProfileResolver.resolve(cameraId, currentVideoConfig, profile)
+  }
+
+  /**
+   * Updates advanced video configuration (resolution, FPS, stabilization, codec, bitrate tier,
+   * 10-bit HDR, audio input) gated against the active camera's capabilities. Rebinds
+   * `VideoCapture` when hardware recording pipeline properties change.
+   */
+  suspend fun setVideoConfig(patch: VideoConfigPatch): ResolvedVideoConfig {
+    val preCameraId = activeCameraId ?: desiredConfig?.cameraId
+    if (preCameraId != null && capabilityRegistry.getLensProfile(preCameraId) == null) {
+      runCatching { ensureCapabilitiesCached() }
+    }
+
+    return sessionMutex.withLock {
+      if (activeRecording != null || stateMachine.current is CameraSessionState.Recording) {
+        throw CameraSessionException("Cannot update video configuration while recording is active.")
+      }
+
+      val nextRequested = VideoProfileResolver.applyPatch(currentVideoConfig, patch)
+      val previousAudioId = currentVideoConfig.audioInputId
+      currentVideoConfig = nextRequested
+      if (nextRequested.audioInputId != previousAudioId) {
+        audioInputMonitor.setPreferredInputId(nextRequested.audioInputId)
+      }
+
+      val cameraId = activeCameraId ?: activeSession?.resolvedCameraId ?: desiredConfig?.cameraId
+      val profile = cameraId?.let(capabilityRegistry::getLensProfile)
+      val previousResolved = desiredConfig?.videoConfig
+      val nextResolved = VideoProfileResolver.resolve(cameraId, nextRequested, profile)
+
+      val existingDesired = desiredConfig
+      if (existingDesired != null) {
+        val routePlan = audioInputMonitor.planRouteForRecording(nextResolved.audioInputId)
+        val updatedDesired =
+            applyStillPolicyToDesiredConfig(
+                existingDesired.copy(
+                    videoConfig = nextResolved,
+                    videoAudioSource = routePlan.mediaRecorderAudioSource,
+                ),
+                cameraIdOverride = cameraId,
+            )
+        desiredConfig = updatedDesired
+        val hwChanged =
+            previousResolved == null || previousResolved.hardwareKey != nextResolved.hardwareKey
+        val streamModeChanged = updatedDesired.streamBindingMode != existingDesired.streamBindingMode
+        if (activeSession != null && (hwChanged || streamModeChanged)) {
+          rebindPreservingControlsLocked(updatedDesired)
+        }
+      }
+
+      nextResolved
+    }
+  }
+
+  /** Resets advanced video configuration back to default `4K/30fps/EIS/H264/SDR/auto` settings. */
+  suspend fun resetVideoConfig(): ResolvedVideoConfig =
+      setVideoConfig(
+          VideoConfigPatch(
+              resolution = VideoResolutionPreset.UHD_4K,
+              fps = VideoConfig.DEFAULT_FPS,
+              stabilizationMode = VideoStabilizationMode.EIS,
+              codec = VideoCodec.H264,
+              bitrateTier = VideoBitrateTier.STANDARD,
+              hdrMode = VideoHdrMode.SDR,
+              audioInputId = VideoConfig.DEFAULT_AUDIO_INPUT_ID,
+          ),
+      )
+
+  /** Returns connected microphone inputs (built-in, wired, USB-C, Bluetooth) and active route. */
+  fun getAudioInputs(): AudioInputsSnapshot = audioInputMonitor.getSnapshot()
+
+  /** Sets the preferred audio input ID (`auto`, `builtin`, or `device_<id>`). */
+  fun setPreferredAudioInput(inputId: String): AudioInputsSnapshot {
+    val trimmed = inputId.trim().takeIf(String::isNotEmpty) ?: VideoConfig.DEFAULT_AUDIO_INPUT_ID
+    currentVideoConfig = currentVideoConfig.copy(audioInputId = trimmed)
+    return audioInputMonitor.setPreferredInputId(trimmed)
+  }
+
+  /** Captures current active lens, still, Pro manual, and video configuration for preset saving. */
+  fun capturePresetSnapshot(): Pair<ProPresetCameraSettings, ProPresetVideoSettings> {
+    val cameraSettings =
+        ProPresetCameraSettings(
+            cameraId = activeCameraId ?: desiredConfig?.cameraId,
+            lensFacing = activeLensFacing ?: desiredConfig?.lensFacing ?: "BACK",
+            zoomRatio = currentZoomRatio,
+            aspectRatio = currentAspectRatio,
+            captureFormat = currentStillConfig.format.name,
+            proPhotoMode = currentStillConfig.proPhotoMode,
+            fullResolution = currentStillConfig.fullResolution,
+            isoMode = currentProControls.isoMode.name,
+            manualIso = currentProControls.manualIso,
+            shutterMode = currentProControls.shutterMode.name,
+            manualShutterSpeedNs = currentProControls.manualShutterSpeedNs,
+            focusMode = currentProControls.focusMode.name,
+            manualFocusDistanceDiopters = currentProControls.manualFocusDistanceDiopters,
+            wbMode = currentProControls.wbMode.name,
+            colorTemperatureKelvin = currentProControls.colorTemperatureKelvin,
+            exposureCompensationIndex = currentExposureIndex,
+        )
+    val videoSettings =
+        ProPresetVideoSettings(
+            resolution = currentVideoConfig.resolution.wireName,
+            fps = currentVideoConfig.fps,
+            stabilizationMode = currentVideoConfig.stabilizationMode.name,
+            codec = currentVideoConfig.codec.name,
+            bitrateTier = currentVideoConfig.bitrateTier.name,
+            hdrMode = currentVideoConfig.hdrMode.name,
+            audioInputId = currentVideoConfig.audioInputId,
+        )
+    return cameraSettings to videoSettings
+  }
+
+  /** Applies a saved shooting preset (lens, still format, Pro manual controls, and video profile). */
+  suspend fun applyShootingPreset(
+      lifecycleOwner: LifecycleOwner?,
+      cameraSettings: ProPresetCameraSettings,
+      videoSettings: ProPresetVideoSettings,
+  ) {
+    if (activeRecording != null || stateMachine.current is CameraSessionState.Recording) {
+      throw CameraSessionException("Cannot apply shooting preset while video recording is active.")
+    }
+    if (activeBurst != null) {
+      throw CameraSessionException("Cannot apply shooting preset while burst capture is active.")
+    }
+
+    val targetCameraId = cameraSettings.cameraId?.trim()?.takeIf(String::isNotEmpty)
+    if (lifecycleOwner != null) {
+      val needsLensSwitch =
+          activeSession == null ||
+              (targetCameraId != null && targetCameraId != activeCameraId) ||
+              (!cameraSettings.lensFacing.equals(activeLensFacing ?: "", ignoreCase = true))
+      if (needsLensSwitch) {
+        if (targetCameraId != null) {
+          selectManualLens(
+              lifecycleOwner = lifecycleOwner,
+              options =
+                  ManualLensOptions(
+                      cameraId = targetCameraId,
+                      zoomRatio = cameraSettings.zoomRatio,
+                  ),
+          )
+        } else {
+          startPreview(
+              lifecycleOwner = lifecycleOwner,
+              cameraId = null,
+              lensFacing = cameraSettings.lensFacing,
+              aspectRatio = cameraSettings.aspectRatio,
+          )
+          cameraSettings.zoomRatio?.let { setZoomRatio(it) }
+        }
+      } else if (cameraSettings.zoomRatio != null) {
+        setZoomRatio(cameraSettings.zoomRatio)
+      }
+    }
+
+    setStillCaptureConfig(
+        StillCaptureConfigPatch(
+            format = runCatching { StillCaptureFormat.fromString(cameraSettings.captureFormat) }.getOrNull(),
+            proPhotoMode = cameraSettings.proPhotoMode,
+            fullResolution = cameraSettings.fullResolution,
+            aspectRatio = cameraSettings.aspectRatio,
+        ),
+    )
+
+    setVideoConfig(
+        VideoConfigPatch(
+            resolution = runCatching { VideoResolutionPreset.fromString(videoSettings.resolution) }.getOrNull(),
+            fps = videoSettings.fps.takeIf { it in VideoConfig.SUPPORTED_FPS_OPTIONS },
+            stabilizationMode =
+                runCatching { VideoStabilizationMode.fromString(videoSettings.stabilizationMode) }.getOrNull(),
+            codec = runCatching { VideoCodec.fromString(videoSettings.codec) }.getOrNull(),
+            bitrateTier = runCatching { VideoBitrateTier.fromString(videoSettings.bitrateTier) }.getOrNull(),
+            hdrMode = runCatching { VideoHdrMode.fromString(videoSettings.hdrMode) }.getOrNull(),
+            audioInputId = videoSettings.audioInputId,
+        ),
+    )
+
+    if (activeSession != null) {
+      setProControls(
+          ProControlsPatch(
+              isoMode = runCatching { ProControlMode.fromString(cameraSettings.isoMode) }.getOrNull(),
+              manualIso = cameraSettings.manualIso,
+              shutterMode = runCatching { ProControlMode.fromString(cameraSettings.shutterMode) }.getOrNull(),
+              manualShutterSpeedNs = cameraSettings.manualShutterSpeedNs,
+              focusMode = runCatching { ProControlMode.fromString(cameraSettings.focusMode) }.getOrNull(),
+              manualFocusDistanceDiopters = cameraSettings.manualFocusDistanceDiopters,
+              wbMode = runCatching { CameraWhiteBalanceMode.fromString(cameraSettings.wbMode) }.getOrNull(),
+              colorTemperatureKelvin = cameraSettings.colorTemperatureKelvin,
+          ),
+      )
+      setExposureCompensationIndex(cameraSettings.exposureCompensationIndex)
+    }
+  }
 
   /** Returns the active Pro manual control state for the current camera and zoom. */
   fun getProControlState(): ProControlState {
@@ -1715,17 +1958,38 @@ class CameraSessionManager internal constructor(
                 ?: throw CameraSessionException(
                     "Camera preview must be active before recording video.",
                 )
-        if (!session.hasBoundVideoCapture) {
+        val audioPermitted = hasAudioPermission()
+        val withAudio = options.enableAudio && audioPermitted
+        val mutedFallback = options.enableAudio && !audioPermitted
+        val routePlan =
+            if (withAudio) {
+              audioInputMonitor.planRouteForRecording(options.audioInputId)
+            } else {
+              AudioRoutePlan(resolvedInput = null, fallbackToBuiltin = false)
+            }
+        val desiredAudioSource = routePlan.mediaRecorderAudioSource
+        if (!session.hasBoundVideoCapture ||
+            (withAudio && session.boundAudioSource != desiredAudioSource)) {
           val config =
               desiredConfig
                   ?: throw CameraSessionException("Camera configuration is unavailable for video bind.")
+          val camId = activeCameraId ?: config.cameraId
+          val profile = camId?.let(capabilityRegistry::getLensProfile)
+          val resolvedVideo = VideoProfileResolver.resolve(camId, currentVideoConfig, profile)
           val videoConfig =
               config.copy(
                   preferVideoOnFallback = true,
-                  streamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
+                  streamBindingMode =
+                      if (resolvedVideo.hdrMode.isTenBitHdr) {
+                        StreamBindingMode.VIDEO_ONLY
+                      } else {
+                        StreamBindingMode.PHOTO_AND_VIDEO
+                      },
                   stillOutputFormat = StillCaptureFormat.JPEG,
                   targetStillSize = null,
                   enableImageAnalysis = currentMonitoringConfig.requiresImageAnalysis,
+                  videoConfig = resolvedVideo,
+                  videoAudioSource = desiredAudioSource,
               )
           desiredConfig = videoConfig
           rebindPreservingControlsLocked(videoConfig)
@@ -1738,14 +2002,14 @@ class CameraSessionManager internal constructor(
 
         val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
         val lensFacing = activeLensFacing ?: "BACK"
-        val audioPermitted = hasAudioPermission()
-        val withAudio = options.enableAudio && audioPermitted
-        val mutedFallback = options.enableAudio && !audioPermitted
         if (mutedFallback) {
           Log.w(
               TAG,
               "RECORD_AUDIO permission denied; falling back to silent video recording on cameraId=$cameraId",
           )
+        }
+        if (withAudio) {
+          audioInputMonitor.prepareRoute(routePlan)
         }
 
         val surfaceRotation =
@@ -1759,6 +2023,7 @@ class CameraSessionManager internal constructor(
         val stagingDir = File(appContext.cacheDir, STAGING_VIDEO_DIR).apply { mkdirs() }
         val recordedAtMs = wallClockMs()
         val stagingFile = File(stagingDir, "shutterly_video_${recordedAtMs}.mp4")
+        val resolvedInput = routePlan.resolvedInput
         val tracker =
             ActiveRecordingTracker(
                 recordingId = latestRecordingId.incrementAndGet(),
@@ -1769,6 +2034,10 @@ class CameraSessionManager internal constructor(
                 hasAudio = withAudio,
                 audioPermissionGranted = audioPermitted,
                 mutedFallback = mutedFallback,
+                activeAudioInputId = resolvedInput?.id,
+                activeAudioInputName = resolvedInput?.name,
+                activeAudioInputType = resolvedInput?.type?.name,
+                audioFallbackToBuiltin = routePlan.fallbackToBuiltin,
             )
 
         videoEventThrottler.reset()
@@ -1786,12 +2055,14 @@ class CameraSessionManager internal constructor(
               session.startVideoRecording(
                   outputFile = stagingFile,
                   withAudioEnabled = withAudio,
+                  audioSource = desiredAudioSource,
               ) { hwEvent ->
                 handleVideoHardwareEvent(tracker, hwEvent)
               }
           tracker.recordingHandle = handle
         } catch (t: Throwable) {
           activeRecording = null
+          audioInputMonitor.releaseRoute()
           stagingFile.delete()
           if (stateMachine.current is CameraSessionState.Recording) {
             if (activeSession === session) {
@@ -2077,6 +2348,10 @@ class CameraSessionManager internal constructor(
               recordedAtMs = saved.recordedAtMs,
               cameraId = tracker.cameraId,
               lensFacing = tracker.lensFacing,
+              activeAudioInputId = tracker.activeAudioInputId,
+              activeAudioInputName = tracker.activeAudioInputName,
+              activeAudioInputType = tracker.activeAudioInputType,
+              audioFallbackToBuiltin = tracker.audioFallbackToBuiltin,
           )
       val finalizedStatus =
           VideoRecordingStatus(
@@ -2091,6 +2366,10 @@ class CameraSessionManager internal constructor(
               elapsedDurationMs = result.durationMs,
               bytesWritten = result.fileSizeBytes,
               outputUri = result.mediaUri,
+              activeAudioInputId = tracker.activeAudioInputId,
+              activeAudioInputName = tracker.activeAudioInputName,
+              activeAudioInputType = tracker.activeAudioInputType,
+              audioFallbackToBuiltin = tracker.audioFallbackToBuiltin,
           )
       clearActiveRecordingAndRestorePreview(tracker, finalizedStatus)
       emitImmediateVideoEvent(
@@ -2108,6 +2387,10 @@ class CameraSessionManager internal constructor(
               outputUri = result.mediaUri,
               thumbnailUri = result.thumbnailUri,
               timestampMs = clockMs(),
+              activeAudioInputId = tracker.activeAudioInputId,
+              activeAudioInputName = tracker.activeAudioInputName,
+              activeAudioInputType = tracker.activeAudioInputType,
+              audioFallbackToBuiltin = tracker.audioFallbackToBuiltin,
           ),
       )
       Log.i(
@@ -2164,6 +2447,7 @@ class CameraSessionManager internal constructor(
     if (activeRecording === tracker) {
       activeRecording = null
     }
+    audioInputMonitor.releaseRoute()
     lastVideoRecordingStatus = nextStatus
     if (stateMachine.current is CameraSessionState.Recording) {
       if (activeSession != null) {
@@ -2203,6 +2487,10 @@ class CameraSessionManager internal constructor(
           mutedFallback = tracker.mutedFallback,
           elapsedDurationMs = tracker.elapsedDurationMs,
           bytesWritten = tracker.bytesWritten,
+          activeAudioInputId = tracker.activeAudioInputId,
+          activeAudioInputName = tracker.activeAudioInputName,
+          activeAudioInputType = tracker.activeAudioInputType,
+          audioFallbackToBuiltin = tracker.audioFallbackToBuiltin,
       )
 
   private fun buildRecordingEvent(tracker: ActiveRecordingTracker): VideoRecordingEvent =
@@ -2221,6 +2509,10 @@ class CameraSessionManager internal constructor(
           elapsedDurationMs = tracker.elapsedDurationMs,
           bytesWritten = tracker.bytesWritten,
           timestampMs = clockMs(),
+          activeAudioInputId = tracker.activeAudioInputId,
+          activeAudioInputName = tracker.activeAudioInputName,
+          activeAudioInputType = tracker.activeAudioInputType,
+          audioFallbackToBuiltin = tracker.audioFallbackToBuiltin,
       )
 
   private fun mapVideoFinalizeErrorCode(errorCode: Int): String =
@@ -2335,6 +2627,8 @@ class CameraSessionManager internal constructor(
                 stillOutputFormat = config.stillOutputFormat,
                 targetStillSize = config.targetStillSize,
                 enableImageAnalysis = config.enableImageAnalysis,
+                videoConfig = config.videoConfig,
+                videoAudioSource = config.videoAudioSource,
             )
           } catch (t: Throwable) {
             if (requestId != latestRequestId.get()) {
@@ -2676,10 +2970,15 @@ class CameraSessionManager internal constructor(
     proTelemetryThrottler.reset()
     burstEventThrottler.reset()
     histogramThrottler.reset()
+    audioInputsThrottler.reset()
+    audioInputMonitor.releaseRoute()
+    stopAudioMonitor()
     monitoringOverlayGeneration.incrementAndGet()
     monitoringHistogramGeneration.incrementAndGet()
     monitoringOverlaySink?.clear()
     currentMonitoringConfig = MonitoringConfig()
+    currentVideoConfig = VideoConfig()
+    audioInputMonitor.setPreferredInputId(VideoConfig.DEFAULT_AUDIO_INPUT_ID)
     activeSession = null
     activeCameraId = null
     activeLensFacing = null
@@ -3183,25 +3482,49 @@ class CameraSessionManager internal constructor(
       val tempFiles: MutableList<File> = mutableListOf(),
   )
 
+  private fun ensureAudioMonitorActive() {
+    if (audioMonitorUnsubscribe != null) return
+    audioMonitorUnsubscribe =
+        audioInputMonitor.addListener { snapshot ->
+          audioInputsThrottler.submit(snapshot)
+        }
+  }
+
+  private fun stopAudioMonitor() {
+    audioMonitorUnsubscribe?.invoke()
+    audioMonitorUnsubscribe = null
+  }
+
   private fun applyStillPolicyToDesiredConfig(
       config: DesiredPreviewConfig,
       cameraIdOverride: String?,
   ): DesiredPreviewConfig {
     val analysisEnabled = currentMonitoringConfig.requiresImageAnalysis
+    val targetCamId = cameraIdOverride ?: config.cameraId
+    val profile = targetCamId?.let(capabilityRegistry::getLensProfile)
+    val resolvedVideo = VideoProfileResolver.resolve(targetCamId, currentVideoConfig, profile)
+    val audioRoute = audioInputMonitor.planRouteForRecording(resolvedVideo.audioInputId)
     if (config.preferVideoOnFallback) {
       return config.copy(
-          streamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
+          streamBindingMode =
+              if (resolvedVideo.hdrMode.isTenBitHdr) {
+                StreamBindingMode.VIDEO_ONLY
+              } else {
+                StreamBindingMode.PHOTO_AND_VIDEO
+              },
           stillOutputFormat = StillCaptureFormat.JPEG,
           targetStillSize = null,
           enableImageAnalysis = analysisEnabled,
+          videoConfig = resolvedVideo,
+          videoAudioSource = audioRoute.mediaRecorderAudioSource,
       )
     }
     val stillCfg = currentStillConfig
     val streamMode =
-        if (stillCfg.requiresFullResStillBinding) {
-          StreamBindingMode.STILL_FULL_RES
-        } else {
-          StreamBindingMode.PHOTO_AND_VIDEO
+        when {
+          stillCfg.requiresFullResStillBinding -> StreamBindingMode.STILL_FULL_RES
+          resolvedVideo.hdrMode.isTenBitHdr -> StreamBindingMode.VIDEO_ONLY
+          else -> StreamBindingMode.PHOTO_AND_VIDEO
         }
     val resolvedSize =
         resolveHardwareTargetSize(
@@ -3214,6 +3537,8 @@ class CameraSessionManager internal constructor(
         stillOutputFormat = stillCfg.format,
         targetStillSize = resolvedSize,
         enableImageAnalysis = analysisEnabled,
+        videoConfig = resolvedVideo,
+        videoAudioSource = audioRoute.mediaRecorderAudioSource,
     )
   }
 
