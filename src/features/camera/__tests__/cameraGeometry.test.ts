@@ -11,9 +11,20 @@ import {
 } from '../cameraGeometry';
 import {
   deriveLensPresets,
+  deriveManualLensOptions,
   resolveActiveCameraCapabilities,
+  selectActiveManualLensId,
   selectActivePresetId,
 } from '../cameraCapabilities';
+import {
+  buildIsoStops,
+  buildShutterStopsNs,
+  findClosestStopIndex,
+  formatWhiteBalanceChipLabel,
+  resolveClampedIso,
+  resolveClampedKelvin,
+  resolveClampedShutterNs,
+} from '../proDials';
 
 function createS25Matrix(): CameraCapabilityMatrix {
   return {
@@ -46,19 +57,28 @@ function createS25Matrix(): CameraCapabilityMatrix {
         supportsBurstCapture: true,
         supportsTenBitDynamicRange: true,
         supportsUltraHighResolution: false,
+        supportsHeif: true,
+        supportedStillFormats: ['JPEG', 'RAW_SENSOR', 'HEIC'],
         streamCapabilities: [],
         maxResolutionStreamCapabilities: [],
         manualSensor: {
+          isoRange: { min: 25, max: 3200 },
+          exposureTimeRangeNs: { min: 50_000, max: 150_000_000 },
           focusDistanceCalibration: 'APPROXIMATE',
           minimumFocusDistanceDiopters: 10.0,
+          hyperfocalDistanceDiopters: 0.35,
           exposureCompensationRange: { min: -20, max: 20 },
           exposureCompensationStep: 0.1,
           zoomRatioRange: { min: 0.6, max: 10.0 },
           aeModes: ['ON', 'ON_AUTO_FLASH', 'ON_ALWAYS_FLASH'],
           afModes: ['CONTINUOUS_PICTURE', 'AUTO'],
-          awbModes: ['AUTO'],
+          awbModes: ['AUTO', 'DAYLIGHT', 'INCANDESCENT', 'OFF'],
           opticalStabilizationModes: ['ON'],
           videoStabilizationModes: ['ON'],
+          colorTemperatureRange: { min: 2000, max: 10000 },
+          aeLockAvailable: true,
+          supportsManualWhiteBalance: true,
+          supportsColorTemperature: true,
         },
         cameraXExtensions: [],
       },
@@ -230,9 +250,64 @@ describe('cameraGeometry & cameraCapabilities', () => {
     const uwCaps = resolveActiveCameraCapabilities(matrix, '0', 'BACK', 0.6);
     expect(uwCaps.isFixedFocus).toBe(true);
     expect(uwCaps.hasFlashUnit).toBe(true);
+    expect(uwCaps.supportsManualFocus).toBe(false);
+    expect(uwCaps.supportsAfLock).toBe(false);
+
+    const wideCaps = resolveActiveCameraCapabilities(matrix, '0', 'BACK', 1.0);
+    expect(wideCaps.supportsManualSensor).toBe(true);
+    expect(wideCaps.supportsManualFocus).toBe(true);
+    expect(wideCaps.supportsAfLock).toBe(true);
+    expect(wideCaps.supportsRaw).toBe(true);
+    expect(wideCaps.supportsHeif).toBe(true);
+    expect(wideCaps.supportedStillFormats).toEqual([
+      'JPEG',
+      'RAW',
+      'JPEG_RAW',
+      'HEIF',
+    ]);
 
     const frontCaps = resolveActiveCameraCapabilities(matrix, '1', 'FRONT', 1.0);
     expect(frontCaps.hasFlashUnit).toBe(false);
     expect(frontCaps.supportsAutoFocus).toBe(true);
+  });
+
+  it('derives manual lens options and builds clamped Pro dial stops', () => {
+    const matrix = createS25Matrix();
+    const manualLenses = deriveManualLensOptions(matrix);
+    expect(manualLenses.map(o => o.label)).toEqual([
+      '0.6×',
+      '1×',
+      '3×',
+      'Front',
+    ]);
+    expect(selectActiveManualLensId(manualLenses, '0', 'BACK', 0.6)).toBe(
+      'ultrawide',
+    );
+    expect(selectActiveManualLensId(manualLenses, '0', 'BACK', 3.0)).toBe(
+      'tele_3x',
+    );
+    expect(selectActiveManualLensId(manualLenses, '1', 'FRONT', 1.0)).toBe(
+      'front',
+    );
+
+    const isoStops = buildIsoStops({ min: 25, max: 3200 });
+    expect(isoStops[0]).toBe(25);
+    expect(isoStops[isoStops.length - 1]).toBe(3200);
+    expect(findClosestStopIndex(isoStops, 410)).toBe(isoStops.indexOf(400));
+
+    const shutterStops = buildShutterStopsNs({
+      min: 50_000,
+      max: 150_000_000,
+    });
+    expect(shutterStops[0]).toBe(50_000);
+    expect(shutterStops[shutterStops.length - 1]).toBe(150_000_000);
+
+    expect(resolveClampedIso(99999, { min: 25, max: 3200 })).toBe(3200);
+    expect(resolveClampedShutterNs(10, { min: 50_000, max: 150_000_000 })).toBe(
+      50_000,
+    );
+    expect(resolveClampedKelvin(15000, { min: 2000, max: 10000 })).toBe(10000);
+    expect(formatWhiteBalanceChipLabel('CLOUDY_DAYLIGHT')).toBe('Cloudy');
+    expect(formatWhiteBalanceChipLabel('MANUAL')).toBe('Kelvin');
   });
 });

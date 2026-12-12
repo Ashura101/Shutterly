@@ -1,9 +1,13 @@
 import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import type {
+  AudioInputsSnapshot,
   CameraAspectRatio,
   CameraFlashMode,
   CameraTimerSeconds,
+  MonitoringStatus,
+  StillCaptureConfig,
+  VideoConfig,
   VideoRecordingStatus,
 } from '../../../native';
 import {
@@ -12,9 +16,12 @@ import {
   FlashIcon,
   formatDurationMs,
   GridIcon,
+  HistogramIcon,
   IconButton,
   LevelIcon,
+  MicIcon,
   PillControl,
+  PresetsIcon,
   radii,
   SettingsSlidersIcon,
   spacing,
@@ -33,16 +40,28 @@ export type TopUtilityBarProps = {
   aspectRatio: CameraAspectRatio;
   gridEnabled: boolean;
   levelEnabled: boolean;
+  isFixedFocus: boolean;
   isRecording: boolean;
   recordingStatus: VideoRecordingStatus;
   displayRecordingDurationMs: number;
   orientationDegrees: number;
+  stillConfig: StillCaptureConfig;
+  monitoringStatus: MonitoringStatus;
+  videoConfig: VideoConfig;
+  audioInputs: AudioInputsSnapshot;
+  audioPermissionGranted: boolean;
   onCycleFlash: () => void;
   onCycleTimer: () => void;
   onCycleAspect: () => void;
   onToggleGrid: () => void;
   onToggleLevel: () => void;
   onOpenDiagnostics: () => void;
+  onOpenFormatSheet: () => void;
+  onToggleHistogram: () => void;
+  onToggleFocusPeaking: () => void;
+  onToggleZebra: () => void;
+  onOpenPresets: () => void;
+  onOpenVideoSettings: () => void;
 };
 
 export function TopUtilityBar({
@@ -54,16 +73,28 @@ export function TopUtilityBar({
   aspectRatio,
   gridEnabled,
   levelEnabled,
+  isFixedFocus,
   isRecording,
   recordingStatus,
   displayRecordingDurationMs,
   orientationDegrees,
+  stillConfig,
+  monitoringStatus,
+  videoConfig,
+  audioInputs,
+  audioPermissionGranted,
   onCycleFlash,
   onCycleTimer,
   onCycleAspect,
   onToggleGrid,
   onToggleLevel,
   onOpenDiagnostics,
+  onOpenFormatSheet,
+  onToggleHistogram,
+  onToggleFocusPeaking,
+  onToggleZebra,
+  onOpenPresets,
+  onOpenVideoSettings,
 }: TopUtilityBarProps): React.JSX.Element {
   const flashBadge = !hasFlashUnit
     ? undefined
@@ -76,6 +107,7 @@ export function TopUtilityBar({
           : 'ON';
 
   const timerBadge = timerSeconds > 0 ? `${timerSeconds}s` : undefined;
+  const formatLabel = formatStillBadgeLabel(stillConfig);
 
   return (
     <View
@@ -140,6 +172,95 @@ export function TopUtilityBar({
         />
       </View>
 
+      {/* Secondary Mode Utility Strip */}
+      {captureMode === 'PRO' && (
+        <ScrollView
+          testID="pro-utility-strip"
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.secondaryStrip}>
+          <PillControl
+            testID="pro-format-button"
+            compact
+            selected={stillConfig.format !== 'JPEG'}
+            tone={stillConfig.format !== 'JPEG' ? 'accent' : 'default'}
+            label={formatLabel}
+            onPress={onOpenFormatSheet}
+            accessibilityLabel="Still capture format and resolution"
+          />
+          <PillControl
+            testID="pro-histogram-toggle"
+            compact
+            selected={monitoringStatus.histogramEnabled}
+            leftSlot={<HistogramIcon active={monitoringStatus.histogramEnabled} />}
+            label="HIST"
+            onPress={onToggleHistogram}
+            accessibilityLabel="Toggle live histogram"
+          />
+          <PillControl
+            testID="pro-peaking-toggle"
+            compact
+            disabled={isFixedFocus}
+            selected={monitoringStatus.focusPeakingActive}
+            label={isFixedFocus ? 'PEAK FF' : 'PEAK'}
+            onPress={onToggleFocusPeaking}
+            accessibilityLabel={
+              isFixedFocus
+                ? 'Focus peaking disabled on fixed-focus lens'
+                : 'Toggle focus peaking'
+            }
+          />
+          <PillControl
+            testID="pro-zebra-toggle"
+            compact
+            selected={monitoringStatus.zebraEnabled}
+            label={`ZEBRA ${Math.round(monitoringStatus.zebraThreshold * 100)}%`}
+            onPress={onToggleZebra}
+            accessibilityLabel="Toggle zebra exposure warnings"
+          />
+          <PillControl
+            testID="pro-presets-button"
+            compact
+            leftSlot={<PresetsIcon />}
+            label="PRESETS"
+            onPress={onOpenPresets}
+            accessibilityLabel="Open custom shooting presets"
+          />
+        </ScrollView>
+      )}
+
+      {captureMode === 'VIDEO' && (
+        <ScrollView
+          testID="video-utility-strip"
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.secondaryStrip}>
+          <PillControl
+            testID="video-settings-button"
+            compact
+            disabled={isRecording}
+            tone={videoConfig.hdrMode !== 'SDR' ? 'accent' : 'default'}
+            label={`${videoConfig.resolution} • ${videoConfig.fps}fps • ${videoConfig.codec}${videoConfig.hdrMode !== 'SDR' ? ` • ${videoConfig.hdrMode}` : ''}`}
+            onPress={onOpenVideoSettings}
+            accessibilityLabel="Open advanced video settings"
+          />
+          <PillControl
+            testID="video-audio-button"
+            compact
+            disabled={isRecording}
+            tone={audioInputs.hasExternalMic ? 'success' : 'default'}
+            leftSlot={<MicIcon muted={!audioPermissionGranted} />}
+            label={
+              !audioPermissionGranted
+                ? 'Silent'
+                : audioInputs.activeInputName
+            }
+            onPress={onOpenVideoSettings}
+            accessibilityLabel="Select video audio input"
+          />
+        </ScrollView>
+      )}
+
       {recordingStatus.isRecording && (
         <View style={styles.recordingStatusRow}>
           <PillControl
@@ -161,10 +282,28 @@ export function TopUtilityBar({
               <Text style={styles.mutedBadgeText}>SILENT (NO MIC)</Text>
             </View>
           )}
+          {!recordingStatus.mutedFallback &&
+            recordingStatus.activeAudioInputName != null && (
+              <View
+                testID="recording-audio-source-badge"
+                style={styles.audioSourceBadge}>
+                <Text style={styles.audioSourceText}>
+                  {recordingStatus.activeAudioInputName}
+                </Text>
+              </View>
+            )}
         </View>
       )}
     </View>
   );
+}
+
+function formatStillBadgeLabel(config: StillCaptureConfig): string {
+  const fmt = config.format === 'JPEG_RAW' ? 'JPG+RAW' : config.format;
+  if (config.targetResolution) {
+    return `${fmt} • ${config.targetResolution.megapixels.toFixed(1)}MP`;
+  }
+  return fmt;
 }
 
 const styles = StyleSheet.create({
@@ -187,6 +326,12 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.xs,
     borderWidth: 1,
     borderColor: colors.glassBorder,
+  },
+  secondaryStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    paddingHorizontal: 2,
   },
   recordingStatusRow: {
     flexDirection: 'row',
@@ -214,6 +359,19 @@ const styles = StyleSheet.create({
   mutedBadgeText: {
     ...typography.caption,
     color: colors.warning,
+    fontWeight: '700',
+  },
+  audioSourceBadge: {
+    backgroundColor: colors.scrimStrong,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.success,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 4,
+  },
+  audioSourceText: {
+    ...typography.caption,
+    color: colors.success,
     fontWeight: '700',
   },
 });

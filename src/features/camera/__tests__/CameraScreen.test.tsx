@@ -41,19 +41,44 @@ function buildMockMatrix(): camera.CameraCapabilityMatrix {
         supportsBurstCapture: true,
         supportsTenBitDynamicRange: true,
         supportsUltraHighResolution: false,
-        streamCapabilities: [],
+        supportsHeif: true,
+        supportedStillFormats: ['JPEG', 'RAW_SENSOR', 'HEIC'],
+        streamCapabilities: [
+          {
+            formatCode: 256,
+            formatName: 'JPEG',
+            outputCount: 1,
+            maxResolution: { width: 4080, height: 3060, megapixels: 12.48 },
+            highResolutionCount: 1,
+            sampleResolutions: [
+              { width: 4080, height: 3060, megapixels: 12.48 },
+              { width: 1920, height: 1440, megapixels: 2.76 },
+            ],
+            resolutions: [
+              { width: 4080, height: 3060, megapixels: 12.48 },
+              { width: 1920, height: 1440, megapixels: 2.76 },
+            ],
+          },
+        ],
         maxResolutionStreamCapabilities: [],
         manualSensor: {
+          isoRange: { min: 25, max: 3200 },
+          exposureTimeRangeNs: { min: 50_000, max: 150_000_000 },
           focusDistanceCalibration: 'APPROXIMATE',
           minimumFocusDistanceDiopters: 10.0,
+          hyperfocalDistanceDiopters: 0.35,
           exposureCompensationRange: { min: -20, max: 20 },
           exposureCompensationStep: 0.1,
           zoomRatioRange: { min: 0.6, max: 10.0 },
           aeModes: ['ON', 'ON_AUTO_FLASH', 'ON_ALWAYS_FLASH'],
           afModes: ['CONTINUOUS_PICTURE', 'AUTO'],
-          awbModes: ['AUTO'],
+          awbModes: ['AUTO', 'DAYLIGHT', 'INCANDESCENT', 'OFF'],
           opticalStabilizationModes: ['ON'],
           videoStabilizationModes: ['ON'],
+          colorTemperatureRange: { min: 2000, max: 10000 },
+          aeLockAvailable: true,
+          supportsManualWhiteBalance: true,
+          supportsColorTemperature: true,
         },
         cameraXExtensions: [],
       },
@@ -87,6 +112,42 @@ function buildMockMatrix(): camera.CameraCapabilityMatrix {
           zoomRatioRange: { min: 1.0, max: 8.0 },
           aeModes: ['ON'],
           afModes: ['CONTINUOUS_PICTURE'],
+          awbModes: ['AUTO'],
+          opticalStabilizationModes: ['OFF'],
+          videoStabilizationModes: ['ON'],
+        },
+        cameraXExtensions: [],
+      },
+      {
+        cameraId: '2',
+        listedInCameraIdList: true,
+        isPhysicalOnly: false,
+        parentLogicalIds: ['0'],
+        lensFacing: 'BACK',
+        hardwareLevel: 'LIMITED',
+        isLogicalMultiCamera: false,
+        physicalCameraIds: [],
+        sensorOrientation: 90,
+        focalLengthsMm: [2.2],
+        aperturesFNumber: [2.2],
+        capabilities: ['BACKWARD_COMPATIBLE'],
+        supportsRaw: true,
+        supportsManualSensor: true,
+        supportsManualPostProcessing: true,
+        supportsReadSensorSettings: true,
+        supportsBurstCapture: true,
+        supportsTenBitDynamicRange: false,
+        supportsUltraHighResolution: false,
+        streamCapabilities: [],
+        maxResolutionStreamCapabilities: [],
+        manualSensor: {
+          focusDistanceCalibration: 'UNCALIBRATED',
+          minimumFocusDistanceDiopters: 0.0,
+          exposureCompensationRange: { min: -20, max: 20 },
+          exposureCompensationStep: 0.1,
+          zoomRatioRange: { min: 1.0, max: 8.0 },
+          aeModes: ['ON', 'ON_AUTO_FLASH'],
+          afModes: ['OFF'],
           awbModes: ['AUTO'],
           opticalStabilizationModes: ['OFF'],
           videoStabilizationModes: ['ON'],
@@ -173,6 +234,10 @@ function setupCameraBridgeMocks() {
     maxZoomRatio: 10.0,
     isFixedFocus: zoom < 1.0,
   }));
+  let histogramListener: ((e: camera.HistogramUpdatedEvent) => void) | null =
+    null;
+  let burstListener: ((e: camera.BurstCaptureEvent) => void) | null = null;
+
   jest
     .spyOn(camera, 'startDeviceOrientationUpdates')
     .mockResolvedValue(true);
@@ -197,6 +262,221 @@ function setupCameraBridgeMocks() {
   jest
     .spyOn(camera, 'addDeviceOrientationListener')
     .mockReturnValue({ remove: jest.fn() });
+  jest
+    .spyOn(camera, 'addProTelemetryListener')
+    .mockReturnValue({ remove: jest.fn() });
+  jest
+    .spyOn(camera, 'addBurstCaptureListener')
+    .mockImplementation(listener => {
+      burstListener = listener;
+      return { remove: jest.fn() };
+    });
+  jest
+    .spyOn(camera, 'addHistogramListener')
+    .mockImplementation(listener => {
+      histogramListener = listener;
+      return { remove: jest.fn() };
+    });
+  jest
+    .spyOn(camera, 'addAudioInputsListener')
+    .mockReturnValue({ remove: jest.fn() });
+
+  jest.spyOn(camera, 'getProControlState').mockResolvedValue({
+    cameraId: '0',
+    isoMode: 'AUTO',
+    shutterMode: 'AUTO',
+    focusMode: 'AUTO',
+    wbMode: 'AUTO',
+    afLocked: false,
+    aeLocked: false,
+    isFixedFocus: false,
+    isManualSensorSupported: true,
+    isManualFocusSupported: true,
+    isManualWhiteBalanceSupported: true,
+    isAfLockSupported: true,
+    isAeLockSupported: true,
+  });
+  jest.spyOn(camera, 'setProControls').mockImplementation(async p => ({
+    cameraId: '0',
+    isoMode: p.isoMode ?? 'AUTO',
+    manualIso: p.manualIso,
+    shutterMode: p.shutterMode ?? 'AUTO',
+    manualShutterSpeedNs: p.manualShutterSpeedNs,
+    focusMode: p.focusMode ?? 'AUTO',
+    manualFocusDistanceDiopters: p.manualFocusDistanceDiopters,
+    wbMode: p.wbMode ?? 'AUTO',
+    colorTemperatureKelvin: p.colorTemperatureKelvin,
+    afLocked: p.afLocked ?? false,
+    aeLocked: p.aeLocked ?? false,
+    isFixedFocus: false,
+    isManualSensorSupported: true,
+    isManualFocusSupported: true,
+    isManualWhiteBalanceSupported: true,
+    isAfLockSupported: true,
+    isAeLockSupported: true,
+  }));
+  jest.spyOn(camera, 'resetProControls').mockResolvedValue({
+    cameraId: '0',
+    isoMode: 'AUTO',
+    shutterMode: 'AUTO',
+    focusMode: 'AUTO',
+    wbMode: 'AUTO',
+    afLocked: false,
+    aeLocked: false,
+    isFixedFocus: false,
+    isManualSensorSupported: true,
+    isManualFocusSupported: true,
+    isManualWhiteBalanceSupported: true,
+    isAfLockSupported: true,
+    isAeLockSupported: true,
+  });
+  jest.spyOn(camera, 'selectManualLens').mockImplementation(async opts => ({
+    isPreviewActive: true,
+    activeCameraId: opts.cameraId,
+    lensFacing: opts.cameraId === '1' ? 'FRONT' : 'BACK',
+    hasAttachedSurface: true,
+    hasBoundImageCapture: true,
+    sessionState: 'PREVIEWING',
+  }));
+  jest.spyOn(camera, 'getStillCaptureConfig').mockResolvedValue({
+    format: 'JPEG',
+    proPhotoMode: false,
+    fullResolution: false,
+    aspectRatio: '4:3',
+    requiresFullResStillBinding: false,
+  });
+  jest.spyOn(camera, 'setStillCaptureConfig').mockImplementation(async p => ({
+    format: p.format ?? 'JPEG',
+    proPhotoMode: p.proPhotoMode ?? false,
+    fullResolution: p.fullResolution ?? false,
+    targetResolution: p.clearTargetResolution ? undefined : p.targetResolution,
+    aspectRatio: p.aspectRatio ?? '4:3',
+    requiresFullResStillBinding: Boolean(
+      p.proPhotoMode || p.fullResolution || (p.format && p.format !== 'JPEG'),
+    ),
+  }));
+  jest.spyOn(camera, 'getMonitoringConfig').mockResolvedValue({
+    histogramEnabled: false,
+    rgbHistogramEnabled: false,
+    focusPeakingEnabled: false,
+    focusPeakingActive: false,
+    focusPeakingColor: 'RED',
+    focusPeakingSensitivity: 0.5,
+    zebraEnabled: false,
+    zebraThreshold: 0.95,
+    isAnalyzerAttached: false,
+    isFixedFocus: false,
+  });
+  jest.spyOn(camera, 'setMonitoringConfig').mockImplementation(async p => ({
+    histogramEnabled: p.histogramEnabled ?? false,
+    rgbHistogramEnabled: p.rgbHistogramEnabled ?? false,
+    focusPeakingEnabled: p.focusPeakingEnabled ?? false,
+    focusPeakingActive: p.focusPeakingEnabled ?? false,
+    focusPeakingColor: p.focusPeakingColor ?? 'RED',
+    focusPeakingSensitivity: p.focusPeakingSensitivity ?? 0.5,
+    zebraEnabled: p.zebraEnabled ?? false,
+    zebraThreshold: p.zebraThreshold ?? 0.95,
+    isAnalyzerAttached: Boolean(
+      p.histogramEnabled || p.focusPeakingEnabled || p.zebraEnabled,
+    ),
+    isFixedFocus: false,
+  }));
+  jest.spyOn(camera, 'getVideoConfig').mockResolvedValue({
+    cameraId: '0',
+    resolution: '4K',
+    fps: 30,
+    stabilizationMode: 'EIS',
+    codec: 'H264',
+    bitrateTier: 'STANDARD',
+    targetBitrateBps: 45_000_000,
+    hdrMode: 'SDR',
+    audioInputId: 'auto',
+    supportedResolutions: ['720P', '1080P', '4K'],
+    supportedFrameRates: [24, 30, 60],
+    supportedStabilizationModes: ['OFF', 'EIS', 'OIS', 'OIS_EIS'],
+    supportedCodecs: ['H264', 'HEVC'],
+    supportedHdrModes: ['SDR', 'HLG10'],
+  });
+  jest.spyOn(camera, 'setVideoConfig').mockImplementation(async p => ({
+    cameraId: '0',
+    resolution: p.resolution ?? '4K',
+    fps: p.fps ?? 30,
+    stabilizationMode: p.stabilizationMode ?? 'EIS',
+    codec: p.hdrMode === 'HLG10' ? 'HEVC' : (p.codec ?? 'H264'),
+    bitrateTier: p.bitrateTier ?? 'STANDARD',
+    targetBitrateBps: 55_000_000,
+    hdrMode: p.hdrMode ?? 'SDR',
+    audioInputId: p.audioInputId ?? 'auto',
+    supportedResolutions: ['720P', '1080P', '4K'],
+    supportedFrameRates: [24, 30, 60],
+    supportedStabilizationModes: ['OFF', 'EIS', 'OIS', 'OIS_EIS'],
+    supportedCodecs: ['H264', 'HEVC'],
+    supportedHdrModes: ['SDR', 'HLG10'],
+  }));
+  jest.spyOn(camera, 'getAudioInputs').mockResolvedValue({
+    devices: [
+      {
+        id: 'builtin',
+        name: 'Built-in Mic',
+        type: 'BUILTIN',
+        isExternal: false,
+        isDefault: true,
+        sampleRates: [48000],
+        channelCounts: [1],
+      },
+      {
+        id: 'usb-1',
+        name: 'USB-C Mic',
+        type: 'USB',
+        isExternal: true,
+        isDefault: false,
+        sampleRates: [48000],
+        channelCounts: [2],
+      },
+    ],
+    selectedInputId: 'auto',
+    activeInputId: 'builtin',
+    activeInputType: 'BUILTIN',
+    activeInputName: 'Built-in Mic',
+    hasExternalMic: false,
+    fallbackToBuiltin: false,
+    timestampMs: 1000,
+  });
+  jest.spyOn(camera, 'setPreferredAudioInput').mockImplementation(async id => ({
+    devices: [
+      {
+        id: 'builtin',
+        name: 'Built-in Mic',
+        type: 'BUILTIN',
+        isExternal: false,
+        isDefault: true,
+        sampleRates: [48000],
+        channelCounts: [1],
+      },
+      {
+        id: 'usb-1',
+        name: 'USB-C Mic',
+        type: 'USB',
+        isExternal: true,
+        isDefault: false,
+        sampleRates: [48000],
+        channelCounts: [2],
+      },
+    ],
+    selectedInputId: id,
+    activeInputId: id,
+    activeInputType: id === 'usb-1' ? 'USB' : 'BUILTIN',
+    activeInputName: id === 'usb-1' ? 'USB-C Mic' : 'Built-in Mic',
+    hasExternalMic: id === 'usb-1',
+    fallbackToBuiltin: false,
+    timestampMs: 1001,
+  }));
+  jest.spyOn(camera, 'getProPresets').mockResolvedValue([]);
+
+  return {
+    emitHistogram: (e: camera.HistogramUpdatedEvent) => histogramListener?.(e),
+    emitBurst: (e: camera.BurstCaptureEvent) => burstListener?.(e),
+  };
 }
 
 describe('CameraScreen', () => {
@@ -676,6 +956,439 @@ describe('CameraScreen', () => {
     });
     const flashBtn = renderer?.root.findByProps({ testID: 'top-flash-button' });
     expect(flashBtn?.props.disabled).toBe(true);
+
+    await ReactTestRenderer.act(async () => {
+      renderer?.unmount();
+    });
+  });
+
+  it('renders Pro HUD, manual ISO/Shutter/WB/AF-L/AE-L dials, fixed-focus gating, and manual lens selection', async () => {
+    setupCameraBridgeMocks();
+    jest.spyOn(PermissionsAndroid, 'check').mockResolvedValue(true);
+
+    let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+    await ReactTestRenderer.act(async () => {
+      renderer = ReactTestRenderer.create(<CameraScreen />);
+    });
+
+    // Switch to PRO mode
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root
+        .findByProps({ testID: 'mode-pro-button' })
+        .props.onPress();
+    });
+    expect(camera.setStillCaptureConfig).toHaveBeenCalledWith({
+      proPhotoMode: true,
+    });
+    expect(
+      renderer?.root.findByProps({ testID: 'pro-controls-bar' }),
+    ).toBeDefined();
+    expect(
+      renderer?.root.findByProps({ testID: 'pro-utility-strip' }),
+    ).toBeDefined();
+
+    // Open ISO dial and select ISO 800
+    await ReactTestRenderer.act(async () => {
+      renderer?.root.findByProps({ testID: 'pro-chip-iso' }).props.onPress();
+    });
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root
+        .findByProps({ testID: 'pro-iso-quick-800' })
+        .props.onPress();
+    });
+    expect(camera.setProControls).toHaveBeenCalledWith({
+      isoMode: 'MANUAL',
+      manualIso: 800,
+    });
+
+    // Toggle AF-L and AE-L locks
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root.findByProps({ testID: 'pro-chip-afl' }).props.onPress();
+      await renderer?.root.findByProps({ testID: 'pro-chip-ael' }).props.onPress();
+    });
+    expect(camera.setProControls).toHaveBeenCalledWith({ afLocked: true });
+    expect(camera.setProControls).toHaveBeenCalledWith({ aeLocked: true });
+
+    // Switch to 0.6x ultrawide -> manual focus, AF-L, and peaking become disabled
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root
+        .findByProps({ testID: 'lens-preset-ultrawide' })
+        .props.onPress();
+    });
+    expect(
+      renderer?.root.findByProps({ testID: 'pro-chip-focus' }).props.disabled,
+    ).toBe(true);
+    expect(
+      renderer?.root.findByProps({ testID: 'pro-chip-afl' }).props.disabled,
+    ).toBe(true);
+    expect(
+      renderer?.root.findByProps({ testID: 'pro-peaking-toggle' }).props
+        .disabled,
+    ).toBe(true);
+
+    // Open Manual Lens drawer and select Front camera
+    await ReactTestRenderer.act(async () => {
+      renderer?.root.findByProps({ testID: 'pro-chip-lens' }).props.onPress();
+    });
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root
+        .findByProps({ testID: 'pro-lens-option-front' })
+        .props.onPress();
+    });
+    expect(camera.selectManualLens).toHaveBeenCalledWith({
+      cameraId: '1',
+      zoomRatio: 1,
+    });
+
+    await ReactTestRenderer.act(async () => {
+      renderer?.unmount();
+    });
+  });
+
+  it('handles Format/Resolution sheet, live histogram overlay, burst shutter, presets, video settings, and metadata inspector', async () => {
+    const { emitBurst, emitHistogram } = setupCameraBridgeMocks();
+    jest.spyOn(PermissionsAndroid, 'check').mockResolvedValue(true);
+
+    jest
+      .spyOn(camera, 'saveCurrentAsProPreset')
+      .mockResolvedValue({
+        id: 'preset-1',
+        name: 'Golden Hour RAW',
+        createdAtMs: 1000,
+        updatedAtMs: 1000,
+        cameraSettings: {
+          cameraId: '0',
+          lensFacing: 'BACK',
+          zoomRatio: 1.0,
+          aspectRatio: '4:3',
+          captureFormat: 'JPEG_RAW',
+          proPhotoMode: true,
+          fullResolution: true,
+          isoMode: 'MANUAL',
+          manualIso: 100,
+          shutterMode: 'AUTO',
+          focusMode: 'AUTO',
+          wbMode: 'DAYLIGHT',
+          exposureCompensationIndex: 0,
+        },
+        videoSettings: {
+          resolution: '4K',
+          fps: 60,
+          stabilizationMode: 'OIS_EIS',
+          codec: 'HEVC',
+          bitrateTier: 'HIGH',
+          hdrMode: 'HLG10',
+          audioInputId: 'auto',
+        },
+      });
+    jest.spyOn(camera, 'applyProPreset').mockResolvedValue({
+      preset: {
+        id: 'preset-1',
+        name: 'Golden Hour RAW',
+        createdAtMs: 1000,
+        updatedAtMs: 1000,
+        cameraSettings: {
+          cameraId: '0',
+          lensFacing: 'BACK',
+          zoomRatio: 1.0,
+          aspectRatio: '4:3',
+          captureFormat: 'JPEG_RAW',
+          proPhotoMode: true,
+          fullResolution: true,
+          isoMode: 'MANUAL',
+          manualIso: 100,
+          shutterMode: 'AUTO',
+          focusMode: 'AUTO',
+          wbMode: 'DAYLIGHT',
+          exposureCompensationIndex: 0,
+        },
+        videoSettings: {
+          resolution: '4K',
+          fps: 60,
+          stabilizationMode: 'OIS_EIS',
+          codec: 'HEVC',
+          bitrateTier: 'HIGH',
+          hdrMode: 'HLG10',
+          audioInputId: 'auto',
+        },
+      },
+      proControls: {
+        cameraId: '0',
+        isoMode: 'MANUAL',
+        manualIso: 100,
+        shutterMode: 'AUTO',
+        focusMode: 'AUTO',
+        wbMode: 'DAYLIGHT',
+        afLocked: false,
+        aeLocked: false,
+        isFixedFocus: false,
+        isManualSensorSupported: true,
+        isManualFocusSupported: true,
+        isManualWhiteBalanceSupported: true,
+        isAfLockSupported: true,
+        isAeLockSupported: true,
+      },
+      stillConfig: {
+        format: 'JPEG_RAW',
+        proPhotoMode: true,
+        fullResolution: true,
+        aspectRatio: '4:3',
+        requiresFullResStillBinding: true,
+      },
+      videoConfig: {
+        cameraId: '0',
+        resolution: '4K',
+        fps: 60,
+        stabilizationMode: 'OIS_EIS',
+        codec: 'HEVC',
+        bitrateTier: 'HIGH',
+        targetBitrateBps: 55_000_000,
+        hdrMode: 'HLG10',
+        audioInputId: 'auto',
+        supportedResolutions: ['720P', '1080P', '4K'],
+        supportedFrameRates: [24, 30, 60],
+        supportedStabilizationModes: ['OFF', 'EIS', 'OIS', 'OIS_EIS'],
+        supportedCodecs: ['H264', 'HEVC'],
+        supportedHdrModes: ['SDR', 'HLG10'],
+      },
+    });
+    jest.spyOn(camera, 'startBurstCapture').mockResolvedValue({
+      burstId: 'burst-9',
+      state: 'CAPTURING',
+      cameraId: '0',
+      lensFacing: 'BACK',
+      captureFormat: 'JPEG_RAW',
+      isActive: true,
+      framesCaptured: 1,
+      framesSaved: 0,
+      failedFrames: 0,
+      inFlightCaptures: 1,
+      inFlightSaves: 0,
+      maxFrames: 10,
+    });
+    jest.spyOn(camera, 'stopBurstCapture').mockResolvedValue({
+      burstId: 'burst-9',
+      state: 'COMPLETED',
+      cameraId: '0',
+      lensFacing: 'BACK',
+      captureFormat: 'JPEG_RAW',
+      framesRequested: 10,
+      framesCaptured: 5,
+      framesSaved: 5,
+      failedFrames: 0,
+      durationMs: 1100,
+      items: [
+        {
+          mediaUri: 'content://media/external/images/media/500',
+          thumbnailUri: 'file:///cache/thumbnails/SHT_500.jpg',
+          thumbnailWidth: 360,
+          thumbnailHeight: 270,
+          displayName: 'SHT_500.jpg',
+          relativePath: 'Pictures/Shutterly',
+          fileSizeBytes: 3_600_000,
+          width: 4080,
+          height: 3060,
+          captureDurationMs: 240,
+          capturedAtMs: 1765539699000,
+          cameraId: '0',
+          lensFacing: 'BACK',
+          aspectRatio: '4:3',
+          flashMode: 'OFF',
+          captureFormat: 'JPEG_RAW',
+          mimeType: 'image/jpeg',
+          captureGroupId: 'grp-500',
+          rawMediaUri: 'content://media/external/images/media/501',
+          rawDisplayName: 'SHT_500.dng',
+          rawFileSizeBytes: 24_500_000,
+          rawWidth: 4080,
+          rawHeight: 3060,
+          exif: {
+            orientation: 1,
+            rotationDegrees: 0,
+            focalLengthMm: 5.4,
+            apertureFNumber: 1.8,
+            iso: 100,
+            exposureTimeSec: 0.004,
+            lensModel: 'Galaxy S25 Wide',
+          },
+        },
+      ],
+    });
+
+    let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+    await ReactTestRenderer.act(async () => {
+      renderer = ReactTestRenderer.create(<CameraScreen />);
+    });
+
+    // Enter PRO mode
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root
+        .findByProps({ testID: 'mode-pro-button' })
+        .props.onPress();
+    });
+
+    // Open Format & Resolution modal and pick JPEG+RAW + 4080x3060
+    await ReactTestRenderer.act(async () => {
+      renderer?.root
+        .findByProps({ testID: 'pro-format-button' })
+        .props.onPress();
+    });
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root
+        .findByProps({ testID: 'format-option-jpeg_raw' })
+        .props.onPress();
+      await renderer?.root
+        .findByProps({ testID: 'still-resolution-4080x3060' })
+        .props.onPress();
+    });
+    expect(camera.setStillCaptureConfig).toHaveBeenCalledWith({
+      format: 'JPEG_RAW',
+    });
+    expect(camera.setStillCaptureConfig).toHaveBeenCalledWith({
+      targetResolution: { width: 4080, height: 3060, megapixels: 12.48 },
+    });
+    await ReactTestRenderer.act(async () => {
+      renderer?.root
+        .findByProps({ testID: 'close-format-resolution-button' })
+        .props.onPress();
+    });
+
+    // Toggle Live Histogram & emit sample bins
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root
+        .findByProps({ testID: 'pro-histogram-toggle' })
+        .props.onPress();
+    });
+    await ReactTestRenderer.act(async () => {
+      emitHistogram({
+        cameraId: '0',
+        bins: Array.from({ length: 64 }, () => 0.4),
+        meanLuminance: 0.52,
+        shadowClippingRatio: 0.0,
+        highlightClippingRatio: 0.05,
+        sampleCount: 4096,
+        timestampMs: 5000,
+      });
+    });
+    expect(
+      renderer?.root.findByProps({ testID: 'histogram-mean-readout' }).props
+        .children,
+    ).toBe('52%');
+
+    // Burst capture via shutter long-press -> burst progress -> release
+    const shutter = renderer?.root.findByProps({ testID: 'shutter-button' });
+    await ReactTestRenderer.act(async () => {
+      await shutter?.props.onLongPress();
+    });
+    expect(camera.startBurstCapture).toHaveBeenCalledTimes(1);
+    await ReactTestRenderer.act(async () => {
+      emitBurst({
+        burstId: 'burst-9',
+        state: 'CAPTURING',
+        cameraId: '0',
+        lensFacing: 'BACK',
+        captureFormat: 'JPEG_RAW',
+        isActive: true,
+        framesCaptured: 5,
+        framesSaved: 4,
+        failedFrames: 0,
+        inFlightCaptures: 1,
+        inFlightSaves: 1,
+        maxFrames: 10,
+        timestampMs: 5100,
+      });
+    });
+    expect(
+      renderer?.root.findByProps({ testID: 'burst-frame-count-badge' }).props
+        .children,
+    ).toContain('BURST 5/10');
+    await ReactTestRenderer.act(async () => {
+      await shutter?.props.onPressOut();
+    });
+    expect(camera.stopBurstCapture).toHaveBeenCalledTimes(1);
+
+    // Open Latest Capture Metadata Inspector modal and verify EXIF + paired RAW DNG details
+    await ReactTestRenderer.act(async () => {
+      renderer?.root
+        .findByProps({ testID: 'latest-capture-thumbnail' })
+        .props.onPress();
+    });
+    expect(
+      renderer?.root.findByProps({ testID: 'capture-metadata-inspector' }),
+    ).toBeDefined();
+    expect(
+      renderer?.root.findByProps({ testID: 'metadata-raw-pair-card' }),
+    ).toBeDefined();
+    const exifTextNodes = renderer?.root
+      .findByProps({ testID: 'metadata-exif-card' })
+      .findAllByType('Text' as never);
+    const exifText = exifTextNodes?.map(n => n.props.children).join(' ') ?? '';
+    expect(exifText).toContain('Galaxy S25 Wide');
+    expect(exifText).toContain('5.40 mm');
+    expect(exifText).toContain('f/1.8');
+    expect(exifText).toContain('1/250s');
+
+    await ReactTestRenderer.act(async () => {
+      renderer?.root
+        .findByProps({ testID: 'close-latest-capture-button' })
+        .props.onPress();
+    });
+
+    // Save & Apply Custom Preset
+    await ReactTestRenderer.act(async () => {
+      renderer?.root
+        .findByProps({ testID: 'pro-presets-button' })
+        .props.onPress();
+    });
+    await ReactTestRenderer.act(async () => {
+      renderer?.root
+        .findByProps({ testID: 'preset-name-input' })
+        .props.onChangeText('Golden Hour RAW');
+    });
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root
+        .findByProps({ testID: 'save-preset-button' })
+        .props.onPress();
+    });
+    expect(camera.saveCurrentAsProPreset).toHaveBeenCalledWith(
+      'Golden Hour RAW',
+    );
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root
+        .findByProps({ testID: 'preset-apply-preset-1' })
+        .props.onPress();
+    });
+    expect(camera.applyProPreset).toHaveBeenCalledWith('preset-1');
+
+    // Switch to VIDEO mode and configure Advanced Video Settings
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root
+        .findByProps({ testID: 'mode-video-button' })
+        .props.onPress();
+    });
+    await ReactTestRenderer.act(async () => {
+      renderer?.root
+        .findByProps({ testID: 'video-settings-button' })
+        .props.onPress();
+    });
+    expect(
+      renderer?.root.findByProps({ testID: 'video-resolution-8k' }).props
+        .disabled,
+    ).toBe(true);
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root
+        .findByProps({ testID: 'video-fps-60' })
+        .props.onPress();
+      await renderer?.root
+        .findByProps({ testID: 'video-hdr-hlg10' })
+        .props.onPress();
+      await renderer?.root
+        .findByProps({ testID: 'audio-input-usb-1' })
+        .props.onPress();
+    });
+    expect(camera.setVideoConfig).toHaveBeenCalledWith({ fps: 60 });
+    expect(camera.setVideoConfig).toHaveBeenCalledWith({ hdrMode: 'HLG10' });
+    expect(camera.setPreferredAudioInput).toHaveBeenCalledWith('usb-1');
 
     await ReactTestRenderer.act(async () => {
       renderer?.unmount();
