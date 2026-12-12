@@ -1,113 +1,114 @@
-This is a new [**React Native**](https://reactnative.dev) project, bootstrapped using [`@react-native-community/cli`](https://github.com/react-native-community/cli).
+# Shutterly
 
-# Getting Started
+Native Android camera, Clicked-inspired guided photography, non-destructive editing, and AI photography app built with **React Native 0.89 (New Architecture, TypeScript)** and **Kotlin** (`CameraX` + `Camera2` interop).
 
-> **Note**: Make sure you have completed the [Set Up Your Environment](https://reactnative.dev/docs/set-up-your-environment) guide before proceeding.
+**Reference Device:** Samsung Galaxy S25 (`SM-S931B`, Android SDK `36`)
 
-## Step 1: Start Metro
+---
 
-First, you will need to run **Metro**, the JavaScript build tool for React Native.
+## Project Status
 
-To start the Metro dev server, run the following command from the root of your React Native project:
+| Milestone | Scope | Status | Spec |
+| :--- | :--- | :--- | :--- |
+| **M0** | Foundation, New Architecture Bridge & S25 Diagnostics | Done | [docs/roadmap/00-foundation.md](docs/roadmap/00-foundation.md) |
+| **M1** | Camera Engine, MediaStore/EXIF Storage & Core Camera UI | Phases A–F Complete | [docs/roadmap/01-camera-mvp.md](docs/roadmap/01-camera-mvp.md) |
+| **M2–M6** | Pro/RAW, Guided Photography, Non-Destructive Editor, AI & Beta | Planned | [docs/roadmap/README.md](docs/roadmap/README.md) |
 
+### What's Implemented (M0 + M1)
+- **Native Camera Engine (`com.shutterly.camera`):** Thread-safe `CameraSessionManager` state machine (`Idle` → `Opening` → `Previewing` → `Capturing` / `Recording` / `Recovering` / `Error`), runtime `CameraCapabilityRegistry`, CameraX + Camera2 interop (`Preview`, `ImageCapture`, `VideoCapture` with stream-combination fallback), and foreground/background/error lifecycle recovery.
+- **Camera Controls & Telemetry:**
+  - Logical/lens presets (`0.6×`, `1×`, `3×` rear; `1×` front) and pinch-to-zoom clamped to hardware `zoomRatioRange`
+  - Tap-to-focus & AE/AWB metering via `PreviewView.meteringPointFactory`, with graceful fixed-focus (`AE • FIXED`) fallback on the S25 ultrawide lens
+  - Inline exposure compensation (EV) slider, flash/torch modes (`OFF`, `AUTO`, `ON`, `TORCH`), and throttled native-to-JS bridge events
+- **Photo & Video Persistence (`com.shutterly.media`):**
+  - JPEG capture (`4:3`, `16:9`, `1:1` aspect crop) saved to `MediaStore.Images` (`Pictures/Shutterly`) with EXIF preservation (`ExifMetadataPreserver`) and thumbnail generation
+  - MP4 video recording (`start`, `pause`, `resume`, `stop`) saved to `MediaStore.Video` (`Movies/Shutterly`), with `RECORD_AUDIO` runtime permission and silent-video fallback when microphone access is denied
+  - Persisted camera preferences via AndroidX `DataStore`
+- **Primary Camera HUD (`src/features/camera`, `src/shared`):**
+  - Full-screen `CameraPreviewContainer` (Fabric `PreviewView`), rotation-aware HUD icons driven by `DeviceOrientationMonitor`, `3×3` composition grid, horizon level overlay, `3s`/`10s` shutter timer, latest-capture preview modal, runtime permission fallback UI, and M0 hardware diagnostics modal
+
+---
+
+## Architecture
+
+Shutterly keeps **all** camera hardware ownership, frame analysis, CV inference, GPU rendering, and storage in Kotlin, while React Native handles HUD state and controls over typed TurboModules and Fabric components:
+
+```text
+React Native UI (src/features/*, src/shared/)
+        │  typed calls + throttled JSI events
+        ▼
+Native Bridge (src/native/  <-->  com.shutterly.bridge)
+        │
+        ├── com.shutterly.camera   (CameraSessionManager, CameraX/Camera2, capabilities)
+        ├── com.shutterly.media    (MediaStore, EXIF, thumbnails, DataStore)
+        ├── com.shutterly.guided   (M3: Pose/segmentation & auto-capture — scaffolded)
+        ├── com.shutterly.editor   (M4: OpenGL ES & edit recipes — scaffolded)
+        └── com.shutterly.ai       (M5: Local LiteRT & cloud AI — scaffolded)
+```
+
+### Key Guardrails
+- **Single Camera Session Owner:** Only `com.shutterly.camera` (`CameraSessionManager`) opens, configures, or closes camera devices.
+- **Native-Only Frame Path:** Raw camera frames never cross the JS bridge; preview and capture remain functional independently of JS UI stalls.
+- **Non-Destructive Media:** Captured/imported media files are never overwritten; edits will be stored as non-destructive recipes.
+- **Strict Feature Isolation:** Features in `src/features/*` import only from `src/shared/` and `src/native/`. See [docs/MODULE_BOUNDARIES.md](docs/MODULE_BOUNDARIES.md).
+
+---
+
+## Tech Stack
+
+- **UI / JS:** React `19.3.0`, React Native `0.89.0` (`newArchEnabled=true`), TypeScript (strict), Jest, ESLint
+- **Android / Native:** Kotlin `2.3.21`, CameraX `1.5.2` (`core`, `camera2`, `lifecycle`, `video`, `view`, `extensions`), AndroidX `exifinterface` `1.4.1`, `datastore-preferences` `1.1.4`, `core-splashscreen` `1.0.1`
+- **Android SDK:** `minSdk 24`, `compileSdk 37`, `targetSdk 37`, Java `17`
+- **Node:** `>= 22.11.0`
+
+---
+
+## Getting Started
+
+### 1. Install Dependencies
 ```sh
-# Using npm
+npm install
+```
+
+### 2. Start Metro
+```sh
 npm start
-
-# OR using Yarn
-yarn start
 ```
 
-## Step 2: Build and run your app
-
-With Metro running, open a new terminal window/pane from the root of your React Native project, and use one of the following commands to build and run your Android or iOS app:
-
-### Android
+### 3. Build & Run on Android
+Connect an Android device (or emulator) with USB/wireless debugging enabled, ensure Metro port forwarding is active, and launch the debug build:
 
 ```sh
-# Using npm
+adb reverse tcp:8081 tcp:8081
 npm run android
-
-# OR using Yarn
-yarn android
 ```
 
-### iOS
-
-New apps use Swift Package Manager (SPM) for iOS dependencies. `init` sets this up for you, so you do not need CocoaPods or `pod install`.
+Or build the APK directly with Gradle:
 
 ```sh
-# Using npm
-npm run ios
-
-# OR using Yarn
-yarn ios
+cd android && ./gradlew assembleDebug
 ```
 
-When you add or remove a native library, the next iOS build picks up the change. To refresh the Swift Package Manager setup by hand, run:
+---
+
+## Verification Gates
+
+Run these checks before pushing changes or opening a PR:
 
 ```sh
-npx react-native spm update
+# TypeScript, ESLint, and Jest unit tests
+npm run verify
+
+# Android JVM unit tests and debug APK assembly
+cd android && ./gradlew testDebugUnitTest assembleDebug
 ```
 
-If `init` printed a warning that the Swift Package Manager setup failed, run this command in the project folder, then try again:
+---
 
-```sh
-npx react-native spm add --deintegrate
-```
+## Documentation
 
-#### Using CocoaPods instead
-
-To create a new app with CocoaPods, add `--skip-spm` to the `init` command:
-
-```sh
-npx @react-native-community/cli@latest init MyApp --skip-spm
-```
-
-To switch an existing app from Swift Package Manager to CocoaPods, run:
-
-```sh
-npx react-native spm deinit
-bundle install
-cd ios && bundle exec pod install
-```
-
-With CocoaPods, run `bundle exec pod install` again each time you update your native dependencies. For more information, see the [CocoaPods Getting Started guide](https://guides.cocoapods.org/using/getting-started.html).
-
-If everything is set up correctly, you should see your new app running in the Android Emulator, iOS Simulator, or your connected device.
-
-This is one way to run your app — you can also build it directly from Android Studio or Xcode.
-
-## Step 3: Modify your app
-
-Now that you have successfully run the app, let's make changes!
-
-Open `App.tsx` in your text editor of choice and make some changes. When you save, your app will automatically update and reflect these changes — this is powered by [Fast Refresh](https://reactnative.dev/docs/fast-refresh).
-
-When you want to forcefully reload, for example to reset the state of your app, you can perform a full reload:
-
-- **Android**: Press the <kbd>R</kbd> key twice or select **"Reload"** from the **Dev Menu**, accessed via <kbd>Ctrl</kbd> + <kbd>M</kbd> (Windows/Linux) or <kbd>Cmd ⌘</kbd> + <kbd>M</kbd> (macOS).
-- **iOS**: Press <kbd>R</kbd> in iOS Simulator.
-
-## Congratulations! :tada:
-
-You've successfully run and modified your React Native App. :partying_face:
-
-### Now what?
-
-- If you want to add this new React Native code to an existing application, check out the [Integration guide](https://reactnative.dev/docs/integration-with-existing-apps).
-- If you're curious to learn more about React Native, check out the [docs](https://reactnative.dev/docs/getting-started).
-
-# Troubleshooting
-
-If you're having issues getting the above steps to work, see the [Troubleshooting](https://reactnative.dev/docs/troubleshooting) page.
-
-# Learn More
-
-To learn more about React Native, take a look at the following resources:
-
-- [React Native Website](https://reactnative.dev) - learn more about React Native.
-- [Getting Started](https://reactnative.dev/docs/environment-setup) - an **overview** of React Native and how setup your environment.
-- [Learn the Basics](https://reactnative.dev/docs/getting-started) - a **guided tour** of the React Native **basics**.
-- [Blog](https://reactnative.dev/blog) - read the latest official React Native **Blog** posts.
-- [`@facebook/react-native`](https://github.com/facebook/react-native) - the Open Source; GitHub **repository** for React Native.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System layers, subsystem ownership, and native frame data flows
+- [docs/MODULE_BOUNDARIES.md](docs/MODULE_BOUNDARIES.md) — Allowed imports and package dependencies across `src/` and `android/`
+- [docs/DECISIONS.md](docs/DECISIONS.md) — Architectural Decision Records (ADRs)
+- [docs/CAMERA_CAPABILITY_MATRIX.md](docs/CAMERA_CAPABILITY_MATRIX.md) — Live Samsung Galaxy S25 (`SM-S931B`) hardware capabilities & M1 endurance notes
+- [docs/roadmap/README.md](docs/roadmap/README.md) — Milestone index and checklist workflow

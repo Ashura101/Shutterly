@@ -95,3 +95,16 @@ Queried via `ExtensionsManager.getInstanceAsync(...)` across `ProcessCameraProvi
    - `LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION` returns `[0]` on logical `0` but `[0, 1]` on physical `5` and `6` (and Samsung vendor `availableOpticalStabilizationOperationMode` `[0, 1, 2, 3]`). Capability checks for OIS should inspect physical sub-cameras `5`/`6` rather than assuming `0` lacks OIS.
 6. **CameraX Extensions Support:**
    - `BOKEH`, `NIGHT`, and `FACE_RETOUCH` are supported on all 4 listed cameras; `AUTO` and `HDR` return `false` on S25. UI extension selectors must gate on `isExtensionAvailable`.
+7. **Simultaneous `Preview + ImageCapture + VideoCapture(UHD)` Stream Combination (`cameraId=0`):**
+   - CameraX `1.5.2` binds all 3 use cases simultaneously on logical `0` (`LEVEL_3`) without falling back, selecting `1440×1080` (`Preview`), `1920×1440` (`ImageCapture` `4:3`), and `3840×2160` (`VideoCapture` `UHD`).
+   - Because `VideoCapture(Quality.UHD)` is simultaneously active, `4:3` `ImageCapture` resolves to `1920×1440` (`2.76 MP`, `1:1` crop `1440×1440`) and `16:9` `ImageCapture` resolves to `3840×2160` (`8.29 MP`), whereas standalone `Preview + ImageCapture` (without `VideoCapture`) resolves `4:3` to `4080×3060` (`12.48 MP`). M2 full-res/RAW still capture should unbind `VideoCapture` when `12.48 MP` / `RAW12` stills are selected.
+
+---
+
+## 8. Milestone 1 Hardware Endurance & Acceptance Results (`2026-12-12`)
+
+- **Rapid Lens & Camera Flip Endurance:** `20×` cycles of `0.6×` / `1×` / `3×` presets (`60` switches) + `20×` cycles of front/rear camera flips (`40` switches between `cameraId=0` and `cameraId=1`) completed with `0` crashes, `0` logcat errors, `surfaceAttached=true` across all transitions, and `TOTAL PSS` `277,052 KB` → `282,694 KB` (`+5.6 MB`).
+- **Controls & Ultrawide Fixed-Focus Fallback:** Tap-to-focus, inline EV slider (`-1.4 EV` to `+1.4 EV`), flash/torch cycling (`OFF` → `AUTO` → `ON` → `TORCH`), `3×3` grid, horizon level sensor readout, `3s` timer countdown, and `0.6×` ultrawide fixed-focus degradation (`FF` indicator + `AE • FIXED` badge) verified on device.
+- **Photo & EXIF Verification (`Pictures/Shutterly`):** `4:3` (`1920×1440`), `16:9` (`3840×2160`), and `1:1` (`1440×1440`) JPEGs saved with intact EXIF (`Make=samsung`, `Model=SM-S931B`, `LensModel=Shutterly Camera 0 (5.4mm)`, `FNumber=1.8`, `FocalLength=5.4`, `ISOSpeedRatings`, `ExposureTime`, `ExposureBiasValue`, `DateTimeOriginal`, `Orientation=6`) and thumbnail modal preview.
+- **Video Recording Verification (`Movies/Shutterly`):** `start` → `pause` → `resume` → `stop` MP4 (`2160×3840` 4K portrait, `43.07s`, `272,896,523` bytes with audio) verified playable and frame-decodable (`isPlayable=true`, `29.93 fps` video + audio track).
+- **Lifecycle Recovery:** Clean preview recovery (`surfaceAttached=true`, zero error banners) across Home/Settings app switches and device screen sleep (`mWakefulness=Dozing`) / wake-unlock.

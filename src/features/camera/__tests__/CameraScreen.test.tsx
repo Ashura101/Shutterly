@@ -617,15 +617,32 @@ describe('CameraScreen', () => {
       renderer?.root.findByProps({ testID: 'inline-ev-slider' }),
     ).toBeDefined();
 
-    // Drag inline EV slider
+    // Drag inline EV slider (track children must ignore pointer events so locationX stays track-relative)
     const evTrack = renderer?.root.findByProps({
       testID: 'inline-ev-track-area',
     });
+    const nonInteractiveTrack = evTrack?.findAll(
+      node =>
+        node.props.pointerEvents === 'none' ||
+        (Array.isArray(node.props.style)
+          ? node.props.style.some(
+              (s: unknown) =>
+                typeof s === 'object' &&
+                s !== null &&
+                (s as { pointerEvents?: string }).pointerEvents === 'none',
+            )
+          : (node.props.style as { pointerEvents?: string } | undefined)
+              ?.pointerEvents === 'none'),
+    );
+    expect(nonInteractiveTrack?.length).toBeGreaterThan(0);
     await ReactTestRenderer.act(async () => {
-      evTrack?.props.onResponderGrant(createTouchEvent(100, 10));
-      evTrack?.props.onResponderRelease(createTouchEvent(100, 10));
+      evTrack?.props.onResponderGrant(createTouchEvent(66, 10));
+      evTrack?.props.onResponderMove(createTouchEvent(90, 10));
+      evTrack?.props.onResponderRelease(createTouchEvent(116, 10));
     });
-    expect(camera.setCameraExposureCompensation).toHaveBeenCalled();
+    expect(camera.setCameraExposureCompensation).toHaveBeenCalledWith(15, {
+      range: { min: -20, max: 20 },
+    });
 
     // Two-finger pinch-to-zoom gesture on viewfinder
     await ReactTestRenderer.act(async () => {

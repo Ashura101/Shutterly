@@ -5,7 +5,7 @@ Sequential 24-week milestone index (details sourced from `docs/Shutterly plan.do
 | Spec | Milestone | Target Weeks | Status |
 | :--- | :--- | :--- | :--- |
 | [00-foundation.md](./00-foundation.md) | M0: Foundation & Technical Validation (S25 Diagnostics) | Week 1 | `done` |
-| [01-camera-mvp.md](./01-camera-mvp.md) | M1: Camera Engine & Core Camera Experience | Weeks 2–5 | `planned` |
+| [01-camera-mvp.md](./01-camera-mvp.md) | M1: Camera Engine & Core Camera Experience | Weeks 2–5 | `done` |
 | `02-pro-camera.md` | M2: Pro Controls, RAW/DNG & Advanced Video | Weeks 6–8 | `planned` |
 | `03-guided-photography.md` | M3: Clicked-Inspired Guided Photography & Auto-Capture | Weeks 9–12 | `planned` |
 | `04-gallery-editor.md` | M4: Gallery & Non-Destructive Editing Studio | Weeks 13–17 | `planned` |

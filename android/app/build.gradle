@@ -79,7 +79,7 @@ android {
 
     namespace "com.shutterly"
     defaultConfig {
-        applicationId "com.shutterly"
+        applicationId "com.shutterly.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
