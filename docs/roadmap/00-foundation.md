@@ -22,10 +22,10 @@ Establish the structured repository skeleton, deterministic verification gates, 
 - [x] Verify green baseline (`typecheck`, `lint`, `jest`, and Gradle `testDebugUnitTest`)
 
 ### Phase B — Native Bridge & Android Tooling Validation
-- [ ] Configure Gradle dependencies & conventions (Kotlin stdlib/coroutines, CameraX, Camera2 interop, JUnit + MockK)
-- [ ] Implement minimal New Architecture TurboModule ping (`NativeDiagnostics`) returning device/runtime metadata to TypeScript
-- [ ] Implement minimal Fabric native preview container test (smoke-rendered from React Native)
-- [ ] Add unit tests for native diagnostic mapper & TS bridge wrapper
+- [x] Configure Gradle dependencies & conventions (Kotlin stdlib/coroutines, CameraX, Camera2 interop, JUnit + MockK)
+- [x] Implement minimal New Architecture TurboModule ping (`NativeDiagnostics`) returning device/runtime metadata to TypeScript
+- [x] Implement minimal Fabric native preview container test (smoke-rendered from React Native)
+- [x] Add unit tests for native diagnostic mapper & TS bridge wrapper
 
 ### Phase C — Samsung Galaxy S25 Camera & CV Diagnostics
 - [ ] Enumerate all logical & physical camera IDs via `CameraManager` / Camera2

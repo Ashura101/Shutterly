@@ -6,6 +6,10 @@ buildscript {
         targetSdkVersion = 37
         ndkVersion = "28.2.13676358"
         kotlinVersion = "2.3.21"
+        coroutinesVersion = "1.10.2"
+        cameraXVersion = "1.5.2"
+        junitVersion = "4.13.2"
+        mockkVersion = "1.14.2"
     }
     repositories {
         google()

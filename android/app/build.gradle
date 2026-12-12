@@ -105,6 +105,16 @@ android {
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
         }
     }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -116,4 +126,21 @@ dependencies {
     } else {
         implementation jscFlavor
     }
+
+    // Kotlin stdlib & coroutines
+    implementation("org.jetbrains.kotlin:kotlin-stdlib:${rootProject.ext.kotlinVersion}")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:${rootProject.ext.coroutinesVersion}")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:${rootProject.ext.coroutinesVersion}")
+
+    // CameraX + Camera2 interop (Phase B tooling validation, used in Phase C+ by com.shutterly.camera)
+    implementation("androidx.camera:camera-core:${rootProject.ext.cameraXVersion}")
+    implementation("androidx.camera:camera-camera2:${rootProject.ext.cameraXVersion}")
+    implementation("androidx.camera:camera-lifecycle:${rootProject.ext.cameraXVersion}")
+    implementation("androidx.camera:camera-view:${rootProject.ext.cameraXVersion}")
+    implementation("androidx.camera:camera-extensions:${rootProject.ext.cameraXVersion}")
+
+    // JVM unit testing
+    testImplementation("junit:junit:${rootProject.ext.junitVersion}")
+    testImplementation("io.mockk:mockk:${rootProject.ext.mockkVersion}")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:${rootProject.ext.coroutinesVersion}")
 }
