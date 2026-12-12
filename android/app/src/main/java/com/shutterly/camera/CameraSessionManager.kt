@@ -3,7 +3,11 @@ package com.shutterly.camera
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
+import android.os.Build
 import android.util.Log
+import android.view.Display
+import android.view.Surface
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.Preview
@@ -14,6 +18,11 @@ import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.CameraCapabilityRegistry
 import com.shutterly.camera.capabilities.FloatRangeInfo
 import com.shutterly.camera.capabilities.IntRangeInfo
+import com.shutterly.media.CapturedPhotoExifMetadata
+import com.shutterly.media.ExifMetadataPreserver
+import com.shutterly.media.MediaRepository
+import com.shutterly.media.MediaStoreMediaRepository
+import com.shutterly.media.PhotoSaveRequest
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArraySet
@@ -80,6 +89,10 @@ class CameraSessionManager internal constructor(
         PreviewMeteringPointSource { x, y ->
           SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(x, y)
         },
+    private val mediaRepository: MediaRepository = MediaStoreMediaRepository(appContext),
+    private val jpegCropper: JpegAspectCropper = AndroidJpegAspectCropper(),
+    private val displayRotationProvider: () -> Int = { resolveDefaultDisplayRotation(appContext) },
+    private val wallClockMs: () -> Long = { System.currentTimeMillis() },
 ) {
 
   private data class DesiredPreviewConfig(
@@ -168,6 +181,7 @@ class CameraSessionManager internal constructor(
   @Volatile private var currentZoomRatio: Float = 1.0f
   @Volatile private var currentExposureIndex: Int = 0
   @Volatile private var currentFlashMode: CameraFlashMode = CameraFlashMode.OFF
+  @Volatile private var currentAspectRatio: String = ASPECT_RATIO_4_3
   @Volatile private var desiredConfig: DesiredPreviewConfig? = null
   @Volatile private var isForegroundActive: Boolean = true
   @Volatile private var wasStoppedInBackground: Boolean = false
@@ -258,7 +272,7 @@ class CameraSessionManager internal constructor(
       lifecycleOwner: LifecycleOwner,
       cameraId: String? = null,
       lensFacing: String = "BACK",
-      aspectRatio: String = ASPECT_RATIO_4_3,
+      aspectRatio: String = currentAspectRatio,
   ): CameraPreviewStatus {
     if (!hasCameraPermission()) {
       stateMachine.tryTransitionTo(
@@ -321,6 +335,7 @@ class CameraSessionManager internal constructor(
         currentZoomRatio = 1.0f
         currentExposureIndex = 0
         currentFlashMode = CameraFlashMode.OFF
+        currentAspectRatio = ASPECT_RATIO_4_3
         stateMachine.resetToIdle()
         Log.i(TAG, "Stopped CameraX preview")
         getStatus()
@@ -628,54 +643,224 @@ class CameraSessionManager internal constructor(
                 "Camera preview must be active before updating flash mode.",
             )
     val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
-    val hasFlash =
-        session.hasFlashUnit() ||
-            (capabilityRegistry.getLensProfile(cameraId)?.hasFlashUnit == true)
+    return applyFlashMode(session, cameraId, mode)
+  }
 
-    if (!hasFlash) {
-      session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_OFF)
-      currentFlashMode = CameraFlashMode.OFF
-      return CameraFlashState(
-          cameraId = cameraId,
-          requestedMode = mode,
-          activeMode = CameraFlashMode.OFF,
-          hasFlashUnit = false,
-          isTorchEnabled = false,
-      )
-    }
+  /**
+   * Updates the active photo capture aspect ratio (`4:3`, `16:9`, `1:1`, `full`). Rebinds
+   * CameraX use cases only when the underlying hardware stream ratio (`4:3` vs `16:9`) changes.
+   */
+  suspend fun setAspectRatio(aspectRatio: String): CameraPreviewStatus {
+    val normalizedRatio = normalizeAspectRatio(aspectRatio)
+    return sessionMutex.withLock {
+      val previousRatio = currentAspectRatio
+      currentAspectRatio = normalizedRatio
+      val existingConfig = desiredConfig
+      if (existingConfig == null) {
+        return@withLock getStatus()
+      }
 
-    try {
-      when (mode) {
-        CameraFlashMode.OFF -> {
-          session.setTorchEnabled(false)
-          session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_OFF)
+      val updatedConfig = existingConfig.copy(aspectRatio = normalizedRatio)
+      desiredConfig = updatedConfig
+
+      val needsHardwareRebind =
+          activeSession == null ||
+              useCaseAspectRatioBucket(previousRatio) != useCaseAspectRatioBucket(normalizedRatio)
+      if (!needsHardwareRebind) {
+        return@withLock getStatus()
+      }
+
+      val preservedFlash = currentFlashMode
+      val preservedExposure = currentExposureIndex
+      val preservedZoom = currentZoomRatio
+      val requestId = latestRequestId.incrementAndGet()
+      val status =
+          bindDesiredConfigLocked(
+              config = updatedConfig,
+              requestId = requestId,
+              isRecovery = false,
+          )
+      val reboundSession = activeSession
+      if (reboundSession != null) {
+        val resolvedId = activeCameraId ?: reboundSession.resolvedCameraId ?: "unknown"
+        val range = resolveZoomRange(resolvedId, reboundSession)
+        val clampedZoom = preservedZoom.coerceIn(range.min, range.max)
+        if (kotlin.math.abs(clampedZoom - currentZoomRatio) > 0.01f) {
+          runCatching {
+            reboundSession.setZoomRatio(clampedZoom)
+            currentZoomRatio = clampedZoom
+          }
         }
-        CameraFlashMode.AUTO -> {
-          session.setTorchEnabled(false)
-          session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_AUTO)
+        if (preservedFlash != CameraFlashMode.OFF) {
+          runCatching { applyFlashMode(reboundSession, resolvedId, preservedFlash) }
         }
-        CameraFlashMode.ON -> {
-          session.setTorchEnabled(false)
-          session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_ON)
-        }
-        CameraFlashMode.TORCH -> {
-          session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_OFF)
-          session.setTorchEnabled(true)
+        if (preservedExposure != 0) {
+          runCatching {
+            val appliedEv = reboundSession.setExposureCompensationIndex(preservedExposure)
+            currentExposureIndex = appliedEv
+          }
         }
       }
-    } catch (e: CameraOperationCancelledException) {
-      throw CameraSessionException("Flash/torch update cancelled", e)
+      status
     }
-
-    currentFlashMode = mode
-    return CameraFlashState(
-        cameraId = cameraId,
-        requestedMode = mode,
-        activeMode = mode,
-        hasFlashUnit = true,
-        isTorchEnabled = mode == CameraFlashMode.TORCH,
-    )
   }
+
+  /**
+   * Captures a full-resolution JPEG photo with rotation, aspect ratio (`4:3`, `16:9`, `1:1`),
+   * flash mode, shutter feedback callback, EXIF metadata preservation, and MediaStore persistence
+   * under `Pictures/Shutterly`.
+   */
+  suspend fun capturePhoto(
+      options: CapturePhotoOptions = CapturePhotoOptions(),
+      onShutter: (() -> Unit)? = null,
+  ): PhotoCaptureResult =
+      sessionMutex.withLock {
+        if (!hasCameraPermission()) {
+          throw CameraPermissionException(
+              "CAMERA permission must be granted before capturing a photo.",
+          )
+        }
+        val session =
+            activeSession
+                ?: throw CameraSessionException(
+                    "Camera preview must be active before capturing a photo.",
+                )
+        val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
+        val lensFacing = activeLensFacing ?: "BACK"
+        val effectiveAspectRatio = normalizeAspectRatio(options.aspectRatio ?: currentAspectRatio)
+
+        val surfaceRotation =
+            if (options.rotationDegrees != null) {
+              degreesToSurfaceRotation(options.rotationDegrees)
+            } else {
+              displayRotationProvider()
+            }
+        val rotationDegrees =
+            if (options.rotationDegrees != null) {
+              normalizeQuarterTurnDegrees(options.rotationDegrees)
+            } else {
+              surfaceRotationToDegrees(surfaceRotation)
+            }
+        session.setTargetRotation(surfaceRotation)
+
+        val effectiveFlash =
+            if (options.flashMode != null && options.flashMode != currentFlashMode) {
+              applyFlashMode(session, cameraId, options.flashMode).activeMode
+            } else if (options.flashMode != null) {
+              if (hasFlashUnit(session, cameraId)) options.flashMode else CameraFlashMode.OFF
+            } else {
+              currentFlashMode
+            }
+
+        val stagingDir = File(appContext.cacheDir, STAGING_CAPTURE_DIR).apply { mkdirs() }
+        val capturedAtMs = wallClockMs()
+        val rawTempFile = File(stagingDir, "shutterly_capture_${capturedAtMs}.jpg")
+        var croppedTempFile: File? = null
+
+        if (stateMachine.current is CameraSessionState.Previewing) {
+          stateMachine.tryTransitionTo(CameraSessionState.Capturing(cameraId, lensFacing))
+        }
+
+        try {
+          val rawCapture =
+              session.captureJpegToFile(rawTempFile) {
+                onShutter?.invoke()
+                val shutterEvent =
+                    ShutterEvent(
+                        cameraId = cameraId,
+                        lensFacing = lensFacing,
+                        aspectRatio = effectiveAspectRatio,
+                        flashMode = effectiveFlash.name,
+                        timestampMs = clockMs(),
+                    )
+                eventListeners.forEach { listener -> listener.onShutter(shutterEvent) }
+              }
+
+          val cropped =
+              jpegCropper.cropToAspectRatioIfNeeded(
+                  sourceFile = rawTempFile,
+                  targetAspectRatio = effectiveAspectRatio,
+                  fallbackWidth = rawCapture.width,
+                  fallbackHeight = rawCapture.height,
+              )
+          if (cropped.file != rawTempFile) {
+            croppedTempFile = cropped.file
+          }
+
+          val lensProfile = capabilityRegistry.getLensProfile(cameraId)
+          val fallbackExif =
+              CapturedPhotoExifMetadata(
+                  orientation =
+                      ExifMetadataPreserver.exifOrientationFromRotationDegrees(rotationDegrees),
+                  timestampMs = capturedAtMs,
+                  focalLengthMm = lensProfile?.focalLengthsMm?.firstOrNull(),
+                  apertureFNumber = lensProfile?.aperturesFNumber?.firstOrNull(),
+                  make = Build.MANUFACTURER?.takeIf(String::isNotBlank),
+                  model = Build.MODEL?.takeIf(String::isNotBlank),
+                  lensModel = lensProfile?.let { buildLensModelLabel(it.cameraId, it.focalLengthsMm) },
+                  software = ExifMetadataPreserver.DEFAULT_SOFTWARE,
+              )
+
+          val saved =
+              mediaRepository.saveCapturedPhoto(
+                  PhotoSaveRequest(
+                      sourceFile = cropped.file,
+                      capturedAtMs = capturedAtMs,
+                      width = cropped.width,
+                      height = cropped.height,
+                      fallbackExif = fallbackExif,
+                  ),
+              )
+
+          if (stateMachine.current is CameraSessionState.Capturing && activeSession === session) {
+            stateMachine.tryTransitionTo(CameraSessionState.Previewing(cameraId, lensFacing))
+          }
+
+          Log.i(
+              TAG,
+              "Photo saved to MediaStore: uri=${saved.mediaUri} ${saved.width}x${saved.height} " +
+                  "ratio=$effectiveAspectRatio flash=$effectiveFlash durationMs=${rawCapture.captureDurationMs}",
+          )
+
+          PhotoCaptureResult(
+              mediaUri = saved.mediaUri,
+              thumbnailUri = saved.thumbnailUri,
+              thumbnailWidth = saved.thumbnailWidth,
+              thumbnailHeight = saved.thumbnailHeight,
+              displayName = saved.displayName,
+              relativePath = saved.relativePath,
+              fileSizeBytes = saved.fileSizeBytes,
+              width = saved.width,
+              height = saved.height,
+              captureDurationMs = rawCapture.captureDurationMs,
+              capturedAtMs = saved.capturedAtMs,
+              cameraId = cameraId,
+              lensFacing = lensFacing,
+              aspectRatio = effectiveAspectRatio,
+              flashMode = effectiveFlash,
+              exif = saved.exif,
+          )
+        } catch (t: Throwable) {
+          if (stateMachine.current is CameraSessionState.Capturing) {
+            if (activeSession === session) {
+              stateMachine.tryTransitionTo(CameraSessionState.Previewing(cameraId, lensFacing))
+            } else {
+              stateMachine.tryTransitionTo(
+                  CameraSessionState.Error(
+                      code = CameraErrorCode.RECOVERABLE_ERROR,
+                      message = t.message ?: "Capture aborted by session change",
+                      recoverable = true,
+                      cameraId = cameraId,
+                  ),
+              )
+            }
+          }
+          throw t
+        } finally {
+          rawTempFile.delete()
+          croppedTempFile?.delete()
+        }
+      }
 
   /** Captures a single JPEG photo using the currently bound session. */
   suspend fun captureSmokeJpeg(): SmokeCaptureResult =
@@ -810,6 +995,7 @@ class CameraSessionManager internal constructor(
           session.getCurrentZoomState()?.zoomRatio ?: 1.0f.coerceIn(zoomRange.min, zoomRange.max)
       currentExposureIndex = 0
       currentFlashMode = CameraFlashMode.OFF
+      currentAspectRatio = config.aspectRatio
 
       cameraStateUnsubscribe =
           session.observeCameraState { event ->
@@ -1086,6 +1272,7 @@ class CameraSessionManager internal constructor(
     currentZoomRatio = 1.0f
     currentExposureIndex = 0
     currentFlashMode = CameraFlashMode.OFF
+    currentAspectRatio = ASPECT_RATIO_4_3
     stateMachine.resetToIdle()
   }
 
@@ -1244,6 +1431,68 @@ class CameraSessionManager internal constructor(
     recoveryJob = null
   }
 
+  private fun hasFlashUnit(session: BoundCameraSession, cameraId: String): Boolean =
+      session.hasFlashUnit() || (capabilityRegistry.getLensProfile(cameraId)?.hasFlashUnit == true)
+
+  private suspend fun applyFlashMode(
+      session: BoundCameraSession,
+      cameraId: String,
+      mode: CameraFlashMode,
+  ): CameraFlashState {
+    val hasFlash = hasFlashUnit(session, cameraId)
+    if (!hasFlash) {
+      session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_OFF)
+      currentFlashMode = CameraFlashMode.OFF
+      return CameraFlashState(
+          cameraId = cameraId,
+          requestedMode = mode,
+          activeMode = CameraFlashMode.OFF,
+          hasFlashUnit = false,
+          isTorchEnabled = false,
+      )
+    }
+
+    try {
+      when (mode) {
+        CameraFlashMode.OFF -> {
+          session.setTorchEnabled(false)
+          session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_OFF)
+        }
+        CameraFlashMode.AUTO -> {
+          session.setTorchEnabled(false)
+          session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_AUTO)
+        }
+        CameraFlashMode.ON -> {
+          session.setTorchEnabled(false)
+          session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_ON)
+        }
+        CameraFlashMode.TORCH -> {
+          session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_OFF)
+          session.setTorchEnabled(true)
+        }
+      }
+    } catch (e: CameraOperationCancelledException) {
+      throw CameraSessionException("Flash/torch update cancelled", e)
+    }
+
+    currentFlashMode = mode
+    return CameraFlashState(
+        cameraId = cameraId,
+        requestedMode = mode,
+        activeMode = mode,
+        hasFlashUnit = true,
+        isTorchEnabled = mode == CameraFlashMode.TORCH,
+    )
+  }
+
+  private fun useCaseAspectRatioBucket(aspectRatio: String): String =
+      if (aspectRatio == ASPECT_RATIO_16_9) ASPECT_RATIO_16_9 else ASPECT_RATIO_4_3
+
+  private fun buildLensModelLabel(cameraId: String, focalLengthsMm: List<Float>): String {
+    val focalLabel = focalLengthsMm.firstOrNull()?.let { "${it}mm" } ?: "lens"
+    return "Shutterly Camera $cameraId ($focalLabel)"
+  }
+
   private fun normalizeAspectRatio(aspectRatio: String?): String =
       when (aspectRatio) {
         ASPECT_RATIO_16_9 -> ASPECT_RATIO_16_9
@@ -1255,6 +1504,7 @@ class CameraSessionManager internal constructor(
   companion object {
     private const val TAG = "ShutterlyCameraSession"
     private const val SMOKE_CAPTURE_DIR = "smoke_captures"
+    private const val STAGING_CAPTURE_DIR = "staging_captures"
     private const val DEFAULT_EVENT_THROTTLE_MS = 50L
     private const val DEFAULT_FOCUS_AUTO_CANCEL_SECONDS = 5L
 
@@ -1265,6 +1515,37 @@ class CameraSessionManager internal constructor(
 
     private val DEFAULT_RECOVERY_DELAYS_MS = listOf(250L, 500L, 1000L)
 
+    fun normalizeQuarterTurnDegrees(degrees: Int): Int {
+      val normalized = ((degrees % 360) + 360) % 360
+      return when {
+        normalized in 45 until 135 -> 90
+        normalized in 135 until 225 -> 180
+        normalized in 225 until 315 -> 270
+        else -> 0
+      }
+    }
+
+    fun degreesToSurfaceRotation(degrees: Int): Int =
+        when (normalizeQuarterTurnDegrees(degrees)) {
+          90 -> Surface.ROTATION_90
+          180 -> Surface.ROTATION_180
+          270 -> Surface.ROTATION_270
+          else -> Surface.ROTATION_0
+        }
+
+    fun surfaceRotationToDegrees(surfaceRotation: Int): Int =
+        when (surfaceRotation) {
+          Surface.ROTATION_90 -> 90
+          Surface.ROTATION_180 -> 180
+          Surface.ROTATION_270 -> 270
+          else -> 0
+        }
+
+    private fun resolveDefaultDisplayRotation(context: Context): Int {
+      val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+      return displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+    }
+
     @Volatile private var instance: CameraSessionManager? = null
 
     fun getInstance(context: Context): CameraSessionManager =
@@ -1272,7 +1553,7 @@ class CameraSessionManager internal constructor(
             ?: synchronized(this) {
               instance
                   ?: run {
-                    val appCtx = context.applicationContext
+                    val appCtx = context.applicationContext ?: context
                     val ioExecutor: Executor = Executors.newSingleThreadExecutor()
                     CameraSessionManager(
                             appContext = appCtx,

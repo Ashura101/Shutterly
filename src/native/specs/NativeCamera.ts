@@ -189,6 +189,74 @@ export type ZoomChangedEventPayload = {
   timestampMs: number;
 };
 
+export type CapturePhotoOptionsPayload = {
+  aspectRatio?: string;
+  flashMode?: string;
+  rotationDegrees?: number;
+};
+
+export type PreservedExifMetadataPayload = {
+  orientation: number;
+  rotationDegrees: number;
+  dateTimeOriginal?: string;
+  focalLengthMm?: number;
+  apertureFNumber?: number;
+  iso?: number;
+  exposureTimeSec?: number;
+  make?: string;
+  model?: string;
+  lensModel?: string;
+  software?: string;
+};
+
+export type PhotoCaptureResultPayload = {
+  mediaUri: string;
+  thumbnailUri?: string;
+  thumbnailWidth: number;
+  thumbnailHeight: number;
+  displayName: string;
+  relativePath: string;
+  fileSizeBytes: number;
+  width: number;
+  height: number;
+  captureDurationMs: number;
+  capturedAtMs: number;
+  cameraId: string;
+  lensFacing: string;
+  aspectRatio: string;
+  flashMode: string;
+  exif: PreservedExifMetadataPayload;
+};
+
+export type CameraPreferencesPayload = {
+  activeCameraId?: string;
+  lensFacing: string;
+  aspectRatio: string;
+  timerSeconds: number;
+  flashMode: string;
+  gridEnabled: boolean;
+  levelEnabled: boolean;
+};
+
+export type CameraPreferencesPatchPayload = {
+  activeCameraId?: string;
+  clearActiveCameraId?: boolean;
+  lensFacing?: string;
+  aspectRatio?: string;
+  timerSeconds?: number;
+  flashMode?: string;
+  gridEnabled?: boolean;
+  levelEnabled?: boolean;
+};
+
+export type ShutterEventPayload = {
+  cameraId: string;
+  lensFacing: string;
+  aspectRatio: string;
+  flashMode: string;
+  timestampMs: number;
+};
+
 export interface Spec extends TurboModule {
   getCameraCapabilities(): Promise<CameraCapabilityMatrixPayload>;
   startPreview(
@@ -208,10 +276,19 @@ export interface Spec extends TurboModule {
     index: number,
   ): Promise<CameraExposureStatePayload>;
   setFlashMode(mode: string): Promise<CameraFlashStatePayload>;
+  setAspectRatio(aspectRatio: string): Promise<CameraPreviewStatusPayload>;
+  capturePhoto(
+    options: CapturePhotoOptionsPayload,
+  ): Promise<PhotoCaptureResultPayload>;
+  getCameraPreferences(): Promise<CameraPreferencesPayload>;
+  updateCameraPreferences(
+    patch: CameraPreferencesPatchPayload,
+  ): Promise<CameraPreferencesPayload>;
 
   readonly onCameraStateChanged: CodegenTypes.EventEmitter<CameraStateChangedEventPayload>;
   readonly onFocusStateChanged: CodegenTypes.EventEmitter<FocusStateChangedEventPayload>;
   readonly onZoomChanged: CodegenTypes.EventEmitter<ZoomChangedEventPayload>;
+  readonly onShutter: CodegenTypes.EventEmitter<ShutterEventPayload>;
 }
 
 export default TurboModuleRegistry.get<Spec>('NativeCamera');

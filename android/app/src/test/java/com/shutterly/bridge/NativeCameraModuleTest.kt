@@ -4,6 +4,8 @@ import android.app.Activity
 import androidx.activity.ComponentActivity
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReadableMap
+import com.facebook.react.bridge.ReadableType
 import com.facebook.react.bridge.WritableMap
 import com.shutterly.bridge.camera.CameraCapabilityMapper
 import com.shutterly.camera.CameraExposureState
@@ -17,10 +19,17 @@ import com.shutterly.camera.CameraSessionEventListener
 import com.shutterly.camera.CameraSessionManager
 import com.shutterly.camera.CameraStateChangedEvent
 import com.shutterly.camera.CameraZoomState
+import com.shutterly.camera.CapturePhotoOptions
 import com.shutterly.camera.FocusStateChangedEvent
+import com.shutterly.camera.PhotoCaptureResult
+import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.SmokeCaptureResult
 import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
+import com.shutterly.media.CameraPreferences
+import com.shutterly.media.CameraPreferencesPatch
+import com.shutterly.media.CameraPreferencesRepository
+import com.shutterly.media.PreservedExifMetadata
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -62,7 +71,14 @@ class NativeCameraModuleTest {
     coEvery { sessionManager.inspectCapabilities() } returns snapshot
     every { mapper.toWritableMap(snapshot) } returns writableMap
 
-    val module = NativeCameraModule(reactContext, sessionManager, mapper, dispatcher)
+    val module =
+        NativeCameraModule(
+            reactContext,
+            sessionManager,
+            mapper,
+            dispatcher,
+            preferencesRepository = createPreferencesRepoMock(),
+        )
     module.getCameraCapabilities(promise)
     advanceUntilIdle()
 
@@ -80,7 +96,14 @@ class NativeCameraModuleTest {
 
     every { reactContext.currentActivity } returns mockk<Activity>()
 
-    val module = NativeCameraModule(reactContext, sessionManager, mapper, dispatcher)
+    val module =
+        NativeCameraModule(
+            reactContext,
+            sessionManager,
+            mapper,
+            dispatcher,
+            preferencesRepository = createPreferencesRepoMock(),
+        )
     module.startPreview(null, "BACK", promise)
     advanceUntilIdle()
 
@@ -104,7 +127,14 @@ class NativeCameraModuleTest {
         every { reactContext.currentActivity } returns activity
         coEvery { sessionManager.startPreview(any(), any(), any()) } throws permissionEx
 
-        val module = NativeCameraModule(reactContext, sessionManager, mapper, dispatcher)
+        val module =
+        NativeCameraModule(
+            reactContext,
+            sessionManager,
+            mapper,
+            dispatcher,
+            preferencesRepository = createPreferencesRepoMock(),
+        )
         module.startPreview("0", "BACK", promise)
         advanceUntilIdle()
 
@@ -150,7 +180,14 @@ class NativeCameraModuleTest {
     every { mapper.toWritableMap(any<CameraPreviewStatus>()) } returns previewMap
     every { mapper.toWritableMap(captureResult) } returns captureMap
 
-    val module = NativeCameraModule(reactContext, sessionManager, mapper, dispatcher)
+    val module =
+        NativeCameraModule(
+            reactContext,
+            sessionManager,
+            mapper,
+            dispatcher,
+            preferencesRepository = createPreferencesRepoMock(),
+        )
     module.startPreview("0", "BACK", promise)
     module.captureSmokePhoto(promise)
     module.stopPreview(promise)
@@ -222,7 +259,14 @@ class NativeCameraModuleTest {
     every { mapper.toWritableMap(evState) } returns evMap
     every { mapper.toWritableMap(flashState) } returns flashMap
 
-    val module = NativeCameraModule(reactContext, sessionManager, mapper, dispatcher)
+    val module =
+        NativeCameraModule(
+            reactContext,
+            sessionManager,
+            mapper,
+            dispatcher,
+            preferencesRepository = createPreferencesRepoMock(),
+        )
     module.setZoomRatio(3.0, promise)
     module.setLinearZoom(0.5, promise)
     module.focusAtPoint(0.5, 0.5, promise)
@@ -303,18 +347,170 @@ class NativeCameraModuleTest {
         listenerSlot.captured.onCameraStateChanged(stateEvent)
         listenerSlot.captured.onFocusStateChanged(focusEvent)
         listenerSlot.captured.onZoomChanged(zoomEvent)
+        val shutterEvent =
+            ShutterEvent(
+                cameraId = "0",
+                lensFacing = "BACK",
+                aspectRatio = "4:3",
+                flashMode = "OFF",
+                timestampMs = 4L,
+            )
+        val shutterMap = mockk<WritableMap>()
+        every { mapper.toWritableMap(shutterEvent) } returns shutterMap
+        listenerSlot.captured.onShutter(shutterEvent)
 
         verify(exactly = 1) { eventSink.emitCameraStateChanged(stateMap) }
         verify(exactly = 1) { eventSink.emitFocusStateChanged(focusMap) }
         verify(exactly = 1) { eventSink.emitZoomChanged(zoomMap) }
+        verify(exactly = 1) { eventSink.emitShutter(shutterMap) }
 
         module.invalidate()
         assertTrue(unsubscribed)
+      }
+
+  @Test
+  fun `capturePhoto, setAspectRatio, and preferences methods delegate and validate arguments`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val reactContext = mockk<ReactApplicationContext>(relaxed = true)
+        val sessionManager = createSessionManagerMock()
+        val mapper = mockk<CameraCapabilityMapper>()
+        val prefsRepo = mockk<CameraPreferencesRepository>()
+        val promise = mockk<Promise>(relaxed = true)
+
+        val status =
+            CameraPreviewStatus(
+                isPreviewActive = true,
+                activeCameraId = "0",
+                lensFacing = "BACK",
+                hasAttachedSurface = true,
+                hasBoundImageCapture = true,
+            )
+        val photoResult =
+            PhotoCaptureResult(
+                mediaUri = "content://media/external/images/media/55",
+                thumbnailUri = "file:///cache/thumbnails/SHT_55_thumb.jpg",
+                thumbnailWidth = 360,
+                thumbnailHeight = 360,
+                displayName = "SHT_55.jpg",
+                relativePath = "Pictures/Shutterly",
+                fileSizeBytes = 2048L,
+                width = 3060,
+                height = 3060,
+                captureDurationMs = 120L,
+                capturedAtMs = 1765539679000L,
+                cameraId = "0",
+                lensFacing = "BACK",
+                aspectRatio = "1:1",
+                flashMode = CameraFlashMode.AUTO,
+                exif = PreservedExifMetadata(orientation = 6, rotationDegrees = 90),
+            )
+        val prefs =
+            CameraPreferences(
+                activeCameraId = "0",
+                lensFacing = "BACK",
+                aspectRatio = "1:1",
+                timerSeconds = 3,
+                flashMode = "AUTO",
+                gridEnabled = true,
+                levelEnabled = false,
+            )
+        val statusMap = mockk<WritableMap>()
+        val photoMap = mockk<WritableMap>()
+        val prefsMap = mockk<WritableMap>()
+
+        coEvery { sessionManager.setAspectRatio("1:1") } returns status
+        coEvery {
+          sessionManager.capturePhoto(
+              CapturePhotoOptions(
+                  aspectRatio = "1:1",
+                  flashMode = CameraFlashMode.AUTO,
+                  rotationDegrees = 90,
+              ),
+              any(),
+          )
+        } returns photoResult
+        coEvery { prefsRepo.getPreferences() } returns prefs
+        coEvery {
+          prefsRepo.updatePreferences(
+              CameraPreferencesPatch(aspectRatio = "1:1", timerSeconds = 3, gridEnabled = true),
+          )
+        } returns prefs
+
+        every { mapper.toWritableMap(status) } returns statusMap
+        every { mapper.toWritableMap(photoResult) } returns photoMap
+        every { mapper.toWritableMap(prefs) } returns prefsMap
+
+        val captureOptionsMap =
+            mockReadableMap(
+                strings = mapOf("aspectRatio" to "1:1", "flashMode" to "auto"),
+                numbers = mapOf("rotationDegrees" to 90.0),
+            )
+        val patchMap =
+            mockReadableMap(
+                strings = mapOf("aspectRatio" to "1:1"),
+                numbers = mapOf("timerSeconds" to 3.0),
+                booleans = mapOf("gridEnabled" to true),
+            )
+        val invalidPatchMap = mockReadableMap(numbers = mapOf("timerSeconds" to 7.0))
+
+        val module =
+            NativeCameraModule(
+                reactContext = reactContext,
+                sessionManager = sessionManager,
+                mapper = mapper,
+                dispatcher = dispatcher,
+                preferencesRepository = prefsRepo,
+            )
+        module.setAspectRatio("1:1", promise)
+        module.capturePhoto(captureOptionsMap, promise)
+        module.getCameraPreferences(promise)
+        module.updateCameraPreferences(patchMap, promise)
+        module.setAspectRatio("21:9", promise)
+        module.updateCameraPreferences(invalidPatchMap, promise)
+        advanceUntilIdle()
+
+        verify(exactly = 1) { promise.resolve(statusMap) }
+        verify(exactly = 1) { promise.resolve(photoMap) }
+        verify(exactly = 2) { promise.resolve(prefsMap) }
+        verify(exactly = 1) {
+          promise.reject(NativeCameraModule.ERROR_INVALID_ARGUMENT, any<String>())
+          promise.reject(NativeCameraModule.ERROR_INVALID_ARGUMENT, any<String>(), any<Throwable>())
+        }
+        module.invalidate()
       }
 
   private fun createSessionManagerMock(): CameraSessionManager {
     val sessionManager = mockk<CameraSessionManager>()
     every { sessionManager.addEventListener(any()) } returns {}
     return sessionManager
+  }
+
+  private fun createPreferencesRepoMock(): CameraPreferencesRepository =
+      mockk<CameraPreferencesRepository>(relaxed = true)
+
+  private fun mockReadableMap(
+      strings: Map<String, String> = emptyMap(),
+      numbers: Map<String, Double> = emptyMap(),
+      booleans: Map<String, Boolean> = emptyMap(),
+  ): ReadableMap {
+    val map = mockk<ReadableMap>()
+    every { map.hasKey(any()) } answers {
+      val key = firstArg<String>()
+      strings.containsKey(key) || numbers.containsKey(key) || booleans.containsKey(key)
+    }
+    every { map.isNull(any()) } returns false
+    every { map.getType(any()) } answers {
+      when (firstArg<String>()) {
+        in strings -> ReadableType.String
+        in numbers -> ReadableType.Number
+        in booleans -> ReadableType.Boolean
+        else -> ReadableType.Null
+      }
+    }
+    every { map.getString(any()) } answers { strings[firstArg()] }
+    every { map.getDouble(any()) } answers { numbers.getValue(firstArg()) }
+    every { map.getBoolean(any()) } answers { booleans.getValue(firstArg()) }
+    return map
   }
 }

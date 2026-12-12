@@ -35,6 +35,7 @@ import java.io.File
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -115,7 +116,14 @@ internal interface BoundCameraSession {
 
   suspend fun setTorchEnabled(enabled: Boolean)
 
+  fun setTargetRotation(surfaceRotation: Int) {}
+
   suspend fun captureJpegToFile(outputFile: File): SmokeCaptureResult
+
+  suspend fun captureJpegToFile(
+      outputFile: File,
+      onShutter: (() -> Unit)?,
+  ): SmokeCaptureResult = captureJpegToFile(outputFile)
 }
 
 /** Abstraction over CameraX/Camera2 platform APIs so [CameraSessionManager] is JVM-testable. */
@@ -387,17 +395,37 @@ internal class AndroidCameraXSessionBackend(
       camera.cameraControl.enableTorch(enabled).awaitControl(ioExecutor)
     }
 
-    override suspend fun captureJpegToFile(outputFile: File): SmokeCaptureResult {
+    override fun setTargetRotation(surfaceRotation: Int) {
+      imageCapture.targetRotation = surfaceRotation
+    }
+
+    override suspend fun captureJpegToFile(outputFile: File): SmokeCaptureResult =
+        captureJpegToFile(outputFile, onShutter = null)
+
+    override suspend fun captureJpegToFile(
+        outputFile: File,
+        onShutter: (() -> Unit)?,
+    ): SmokeCaptureResult {
       val outputOptions = ImageCapture.OutputFileOptions.Builder(outputFile).build()
       val startedAtMs = System.currentTimeMillis()
       val cameraId = resolvedCameraId ?: "unknown"
+      val shutterDispatched = AtomicBoolean(false)
 
       return suspendCancellableCoroutine { continuation ->
         imageCapture.takePicture(
             outputOptions,
             ioExecutor,
             object : ImageCapture.OnImageSavedCallback {
+              override fun onCaptureStarted() {
+                if (shutterDispatched.compareAndSet(false, true)) {
+                  onShutter?.invoke()
+                }
+              }
+
               override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                if (shutterDispatched.compareAndSet(false, true)) {
+                  onShutter?.invoke()
+                }
                 val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(outputFile.absolutePath, bounds)
@@ -416,7 +444,7 @@ internal class AndroidCameraXSessionBackend(
               override fun onError(exception: ImageCaptureException) {
                 continuation.resumeWithException(
                     CameraSessionException(
-                        "Smoke JPEG capture failed (${exception.imageCaptureError}): ${exception.message}",
+                        "JPEG capture failed (${exception.imageCaptureError}): ${exception.message}",
                         exception,
                     ),
                 )

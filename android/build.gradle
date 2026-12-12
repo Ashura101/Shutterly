@@ -8,6 +8,9 @@ buildscript {
         kotlinVersion = "2.3.21"
         coroutinesVersion = "1.10.2"
         cameraXVersion = "1.5.2"
+        exifInterfaceVersion = "1.4.1"
+        dataStoreVersion = "1.1.4"
+        splashScreenVersion = "1.0.1"
         junitVersion = "4.13.2"
         mockkVersion = "1.14.2"
     }

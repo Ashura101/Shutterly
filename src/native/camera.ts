@@ -10,12 +10,17 @@ import NativeCamera, {
   type CameraIntRangePayload,
   type CameraLongRangePayload,
   type CameraManualSensorPayload,
+  type CameraPreferencesPatchPayload,
+  type CameraPreferencesPayload,
   type CameraPreviewStatusPayload,
   type CameraSizePayload,
   type CameraStateChangedEventPayload,
   type CameraStreamCapabilityPayload,
   type CameraZoomStatePayload,
   type FocusStateChangedEventPayload,
+  type PhotoCaptureResultPayload,
+  type PreservedExifMetadataPayload,
+  type ShutterEventPayload,
   type SmokeCaptureResultPayload,
   type Spec as NativeCameraSpec,
   type ZoomChangedEventPayload,
@@ -36,9 +41,12 @@ export type SmokeCaptureResult = SmokeCaptureResultPayload;
 export type CameraZoomState = CameraZoomStatePayload;
 export type CameraExposureState = CameraExposureStatePayload;
 export type ZoomChangedEvent = ZoomChangedEventPayload;
+export type PreservedExifMetadata = PreservedExifMetadataPayload;
 
 export type CameraLensFacing = 'BACK' | 'FRONT';
 export type CameraFlashMode = 'OFF' | 'AUTO' | 'ON' | 'TORCH';
+export type CameraAspectRatio = 'full' | '4:3' | '16:9' | '1:1';
+export type CameraTimerSeconds = 0 | 3 | 10;
 export type CameraFocusState =
   | 'IDLE'
   | 'FOCUSING'
@@ -79,6 +87,51 @@ export type FocusStateChangedEvent = Omit<
   'state'
 > & {
   state: CameraFocusState;
+};
+
+export type CapturePhotoOptions = {
+  aspectRatio?: CameraAspectRatio;
+  flashMode?: CameraFlashMode;
+  rotationDegrees?: number;
+};
+
+export type PhotoCaptureResult = Omit<
+  PhotoCaptureResultPayload,
+  'lensFacing' | 'aspectRatio' | 'flashMode'
+> & {
+  lensFacing: CameraLensFacing;
+  aspectRatio: CameraAspectRatio;
+  flashMode: CameraFlashMode;
+};
+
+export type CameraPreferences = Omit<
+  CameraPreferencesPayload,
+  'lensFacing' | 'aspectRatio' | 'timerSeconds' | 'flashMode'
+> & {
+  lensFacing: CameraLensFacing;
+  aspectRatio: CameraAspectRatio;
+  timerSeconds: CameraTimerSeconds;
+  flashMode: CameraFlashMode;
+};
+
+export type CameraPreferencesPatch = {
+  activeCameraId?: string;
+  clearActiveCameraId?: boolean;
+  lensFacing?: CameraLensFacing;
+  aspectRatio?: CameraAspectRatio;
+  timerSeconds?: CameraTimerSeconds;
+  flashMode?: CameraFlashMode;
+  gridEnabled?: boolean;
+  levelEnabled?: boolean;
+};
+
+export type ShutterEvent = Omit<
+  ShutterEventPayload,
+  'lensFacing' | 'aspectRatio' | 'flashMode'
+> & {
+  lensFacing: CameraLensFacing;
+  aspectRatio: CameraAspectRatio;
+  flashMode: CameraFlashMode;
 };
 
 export function isNativeCameraAvailable(
@@ -284,6 +337,77 @@ export async function setCameraFlashMode(
   return normalizeCameraFlashState(payload);
 }
 
+export async function setCameraAspectRatio(
+  aspectRatio: CameraAspectRatio,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<CameraPreviewStatus> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  return nativeModule.setAspectRatio(aspectRatio);
+}
+
+export async function capturePhoto(
+  options: CapturePhotoOptions = {},
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<PhotoCaptureResult> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.capturePhoto({
+    ...(options.aspectRatio != null ? { aspectRatio: options.aspectRatio } : {}),
+    ...(options.flashMode != null ? { flashMode: options.flashMode } : {}),
+    ...(options.rotationDegrees != null &&
+    Number.isFinite(options.rotationDegrees)
+      ? { rotationDegrees: Math.round(options.rotationDegrees) }
+      : {}),
+  });
+  return normalizePhotoCaptureResult(payload);
+}
+
+export async function getCameraPreferences(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<CameraPreferences> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.getCameraPreferences();
+  return normalizeCameraPreferences(payload);
+}
+
+export async function updateCameraPreferences(
+  patch: CameraPreferencesPatch,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<CameraPreferences> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const normalizedPatch: CameraPreferencesPatchPayload = {
+    ...(patch.activeCameraId !== undefined
+      ? { activeCameraId: patch.activeCameraId.trim() }
+      : {}),
+    ...(patch.clearActiveCameraId !== undefined
+      ? { clearActiveCameraId: Boolean(patch.clearActiveCameraId) }
+      : {}),
+    ...(patch.lensFacing !== undefined ? { lensFacing: patch.lensFacing } : {}),
+    ...(patch.aspectRatio !== undefined
+      ? { aspectRatio: patch.aspectRatio }
+      : {}),
+    ...(patch.timerSeconds !== undefined
+      ? { timerSeconds: patch.timerSeconds }
+      : {}),
+    ...(patch.flashMode !== undefined ? { flashMode: patch.flashMode } : {}),
+    ...(patch.gridEnabled !== undefined
+      ? { gridEnabled: Boolean(patch.gridEnabled) }
+      : {}),
+    ...(patch.levelEnabled !== undefined
+      ? { levelEnabled: Boolean(patch.levelEnabled) }
+      : {}),
+  };
+  const payload = await nativeModule.updateCameraPreferences(normalizedPatch);
+  return normalizeCameraPreferences(payload);
+}
+
 export function addCameraStateListener(
   listener: (event: CameraStateChangedEvent) => void,
   nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
@@ -317,6 +441,18 @@ export function addZoomChangedListener(
   }
   return nativeModule.onZoomChanged(payload => {
     listener(normalizeZoomChangedEvent(payload));
+  });
+}
+
+export function addShutterListener(
+  listener: (event: ShutterEvent) => void,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): EventSubscription {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  return nativeModule.onShutter(payload => {
+    listener(normalizeShutterEvent(payload));
   });
 }
 
@@ -472,6 +608,124 @@ export function normalizeZoomChangedEvent(
     isFixedFocus: Boolean(payload.isFixedFocus),
     timestampMs: Number.isFinite(payload.timestampMs) ? payload.timestampMs : 0,
   };
+}
+
+export function normalizePhotoCaptureResult(
+  payload: PhotoCaptureResultPayload,
+): PhotoCaptureResult {
+  const exif = payload.exif ?? { orientation: 1, rotationDegrees: 0 };
+  return {
+    mediaUri: payload.mediaUri,
+    ...(payload.thumbnailUri ? { thumbnailUri: payload.thumbnailUri } : {}),
+    thumbnailWidth: Number.isFinite(payload.thumbnailWidth)
+      ? Math.max(0, Math.trunc(payload.thumbnailWidth))
+      : 0,
+    thumbnailHeight: Number.isFinite(payload.thumbnailHeight)
+      ? Math.max(0, Math.trunc(payload.thumbnailHeight))
+      : 0,
+    displayName: normalizeLabel(payload.displayName),
+    relativePath: payload.relativePath?.trim() || 'Pictures/Shutterly',
+    fileSizeBytes: Number.isFinite(payload.fileSizeBytes)
+      ? Math.max(0, payload.fileSizeBytes)
+      : 0,
+    width: Number.isFinite(payload.width)
+      ? Math.max(0, Math.trunc(payload.width))
+      : 0,
+    height: Number.isFinite(payload.height)
+      ? Math.max(0, Math.trunc(payload.height))
+      : 0,
+    captureDurationMs: Number.isFinite(payload.captureDurationMs)
+      ? Math.max(0, payload.captureDurationMs)
+      : 0,
+    capturedAtMs: Number.isFinite(payload.capturedAtMs)
+      ? payload.capturedAtMs
+      : 0,
+    cameraId: normalizeLabel(payload.cameraId),
+    lensFacing: normalizeLensFacing(payload.lensFacing),
+    aspectRatio: normalizeAspectRatio(payload.aspectRatio),
+    flashMode: normalizeFlashMode(payload.flashMode),
+    exif: {
+      orientation: Number.isFinite(exif.orientation)
+        ? Math.trunc(exif.orientation)
+        : 1,
+      rotationDegrees: Number.isFinite(exif.rotationDegrees)
+        ? Math.trunc(exif.rotationDegrees)
+        : 0,
+      ...(exif.dateTimeOriginal
+        ? { dateTimeOriginal: exif.dateTimeOriginal }
+        : {}),
+      ...(exif.focalLengthMm != null && Number.isFinite(exif.focalLengthMm)
+        ? { focalLengthMm: exif.focalLengthMm }
+        : {}),
+      ...(exif.apertureFNumber != null &&
+      Number.isFinite(exif.apertureFNumber)
+        ? { apertureFNumber: exif.apertureFNumber }
+        : {}),
+      ...(exif.iso != null && Number.isFinite(exif.iso)
+        ? { iso: Math.trunc(exif.iso) }
+        : {}),
+      ...(exif.exposureTimeSec != null &&
+      Number.isFinite(exif.exposureTimeSec)
+        ? { exposureTimeSec: exif.exposureTimeSec }
+        : {}),
+      ...(exif.make ? { make: exif.make } : {}),
+      ...(exif.model ? { model: exif.model } : {}),
+      ...(exif.lensModel ? { lensModel: exif.lensModel } : {}),
+      ...(exif.software ? { software: exif.software } : {}),
+    },
+  };
+}
+
+export function normalizeCameraPreferences(
+  payload: CameraPreferencesPayload,
+): CameraPreferences {
+  const trimmedId = payload.activeCameraId?.trim();
+  return {
+    ...(trimmedId && trimmedId.length > 0 ? { activeCameraId: trimmedId } : {}),
+    lensFacing: normalizeLensFacing(payload.lensFacing),
+    aspectRatio: normalizeAspectRatio(payload.aspectRatio),
+    timerSeconds: normalizeTimerSeconds(payload.timerSeconds),
+    flashMode: normalizeFlashMode(payload.flashMode),
+    gridEnabled: Boolean(payload.gridEnabled),
+    levelEnabled: Boolean(payload.levelEnabled),
+  };
+}
+
+export function normalizeShutterEvent(
+  payload: ShutterEventPayload,
+): ShutterEvent {
+  return {
+    cameraId: normalizeLabel(payload.cameraId),
+    lensFacing: normalizeLensFacing(payload.lensFacing),
+    aspectRatio: normalizeAspectRatio(payload.aspectRatio),
+    flashMode: normalizeFlashMode(payload.flashMode),
+    timestampMs: Number.isFinite(payload.timestampMs) ? payload.timestampMs : 0,
+  };
+}
+
+function normalizeLensFacing(value: string | undefined): CameraLensFacing {
+  return value?.trim().toUpperCase() === 'FRONT' ? 'FRONT' : 'BACK';
+}
+
+function normalizeAspectRatio(value: string | undefined): CameraAspectRatio {
+  switch (value?.trim().toLowerCase()) {
+    case '16:9':
+      return '16:9';
+    case '1:1':
+      return '1:1';
+    case 'full':
+      return 'full';
+    default:
+      return '4:3';
+  }
+}
+
+function normalizeTimerSeconds(
+  value: number | undefined,
+): CameraTimerSeconds {
+  const rounded =
+    value != null && Number.isFinite(value) ? Math.trunc(value) : 0;
+  return rounded === 3 || rounded === 10 ? rounded : 0;
 }
 
 function normalizeFlashMode(value: string | undefined): CameraFlashMode {
