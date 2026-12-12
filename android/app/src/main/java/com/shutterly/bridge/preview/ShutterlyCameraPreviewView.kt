@@ -9,6 +9,7 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.camera.view.PreviewView
 import com.shutterly.camera.CameraSessionManager
+import com.shutterly.camera.PreviewMeteringPointSource
 
 /**
  * Fabric preview container hosting a CameraX [PreviewView] wired to [CameraSessionManager] while
@@ -67,6 +68,18 @@ class ShutterlyCameraPreviewView(
   var currentOverlayLabel: String? = null
     private set
 
+  private val meteringPointSource = PreviewMeteringPointSource { normalizedX, normalizedY ->
+    val w = previewView.width
+    val h = previewView.height
+    if (w <= 0 || h <= 0 || !normalizedX.isFinite() || !normalizedY.isFinite()) {
+      null
+    } else {
+      val px = normalizedX.coerceIn(0f, 1f) * w.toFloat()
+      val py = normalizedY.coerceIn(0f, 1f) * h.toFloat()
+      previewView.meteringPointFactory.createPoint(px, py)
+    }
+  }
+
   init {
     setBackgroundColor(Color.parseColor("#0B0D10"))
     addView(
@@ -83,9 +96,11 @@ class ShutterlyCameraPreviewView(
   override fun onAttachedToWindow() {
     super.onAttachedToWindow()
     sessionManager?.attachPreviewSurface(previewView.surfaceProvider)
+    sessionManager?.attachMeteringPointSource(meteringPointSource)
   }
 
   override fun onDetachedFromWindow() {
+    sessionManager?.detachMeteringPointSource(meteringPointSource)
     sessionManager?.detachPreviewSurface(previewView.surfaceProvider)
     super.onDetachedFromWindow()
   }
@@ -118,6 +133,7 @@ class ShutterlyCameraPreviewView(
     previewView.visibility = if (active) View.VISIBLE else View.GONE
     if (active) {
       sessionManager?.attachPreviewSurface(previewView.surfaceProvider)
+      sessionManager?.attachMeteringPointSource(meteringPointSource)
     }
     updateAccessibilityDescription()
   }

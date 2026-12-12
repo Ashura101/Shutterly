@@ -1,4 +1,4 @@
-import type { TurboModule } from 'react-native';
+import type { CodegenTypes, TurboModule } from 'react-native';
 import { TurboModuleRegistry } from 'react-native';
 
 export type CameraSizePayload = {
@@ -105,6 +105,7 @@ export type CameraPreviewStatusPayload = {
   lensFacing?: string;
   hasAttachedSurface: boolean;
   hasBoundImageCapture: boolean;
+  sessionState?: string;
 };
 
 export type SmokeCaptureResultPayload = {
@@ -116,6 +117,78 @@ export type SmokeCaptureResultPayload = {
   cameraId: string;
 };
 
+export type CameraZoomStatePayload = {
+  cameraId: string;
+  zoomRatio: number;
+  linearZoom: number;
+  minZoomRatio: number;
+  maxZoomRatio: number;
+  isFixedFocus: boolean;
+};
+
+export type CameraFocusStatePayload = {
+  cameraId: string;
+  state: string;
+  normalizedX?: number;
+  normalizedY?: number;
+  isFixedFocus: boolean;
+  isFocusSuccessful?: boolean;
+  aeMetered: boolean;
+};
+
+export type CameraExposureStatePayload = {
+  cameraId: string;
+  exposureCompensationIndex: number;
+  minIndex: number;
+  maxIndex: number;
+  stepEv: number;
+  exposureCompensationEv: number;
+  isSupported: boolean;
+};
+
+export type CameraFlashStatePayload = {
+  cameraId: string;
+  requestedMode: string;
+  activeMode: string;
+  hasFlashUnit: boolean;
+  isTorchEnabled: boolean;
+};
+
+export type CameraStateChangedEventPayload = {
+  sessionState: string;
+  isPreviewActive: boolean;
+  activeCameraId?: string;
+  lensFacing?: string;
+  hasAttachedSurface: boolean;
+  hasBoundImageCapture: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+  recoverable?: boolean;
+  recoveryAttempt?: number;
+  timestampMs: number;
+};
+
+export type FocusStateChangedEventPayload = {
+  cameraId?: string;
+  state: string;
+  normalizedX?: number;
+  normalizedY?: number;
+  isFixedFocus: boolean;
+  isFocusSuccessful?: boolean;
+  aeMetered: boolean;
+  timestampMs: number;
+};
+
+export type ZoomChangedEventPayload = {
+  cameraId: string;
+  zoomRatio: number;
+  linearZoom: number;
+  minZoomRatio: number;
+  maxZoomRatio: number;
+  isFixedFocus: boolean;
+  timestampMs: number;
+};
+
 export interface Spec extends TurboModule {
   getCameraCapabilities(): Promise<CameraCapabilityMatrixPayload>;
   startPreview(
@@ -124,6 +197,21 @@ export interface Spec extends TurboModule {
   ): Promise<CameraPreviewStatusPayload>;
   stopPreview(): Promise<CameraPreviewStatusPayload>;
   captureSmokePhoto(): Promise<SmokeCaptureResultPayload>;
+  setZoomRatio(zoomRatio: number): Promise<CameraZoomStatePayload>;
+  setLinearZoom(linearZoom: number): Promise<CameraZoomStatePayload>;
+  focusAtPoint(
+    normalizedX: number,
+    normalizedY: number,
+  ): Promise<CameraFocusStatePayload>;
+  cancelFocusAndMetering(): Promise<CameraFocusStatePayload>;
+  setExposureCompensationIndex(
+    index: number,
+  ): Promise<CameraExposureStatePayload>;
+  setFlashMode(mode: string): Promise<CameraFlashStatePayload>;
+
+  readonly onCameraStateChanged: CodegenTypes.EventEmitter<CameraStateChangedEventPayload>;
+  readonly onFocusStateChanged: CodegenTypes.EventEmitter<FocusStateChangedEventPayload>;
+  readonly onZoomChanged: CodegenTypes.EventEmitter<ZoomChangedEventPayload>;
 }
 
 export default TurboModuleRegistry.get<Spec>('NativeCamera');

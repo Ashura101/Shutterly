@@ -1,18 +1,32 @@
 package com.shutterly.camera
 
 import android.content.Context
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.MeteringPoint
 import androidx.camera.core.Preview
 import androidx.lifecycle.LifecycleOwner
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
+import com.shutterly.camera.capabilities.CameraDeviceCapability
+import com.shutterly.camera.capabilities.CameraExtensionStatus
+import com.shutterly.camera.capabilities.FloatRangeInfo
+import com.shutterly.camera.capabilities.IntRangeInfo
+import com.shutterly.camera.capabilities.LongRangeInfo
+import com.shutterly.camera.capabilities.ManualSensorCapabilities
+import com.shutterly.camera.capabilities.SizeInfo
 import io.mockk.mockk
 import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -210,10 +224,206 @@ class CameraSessionManagerTest {
     assertTrue(manager.sessionState.value is CameraSessionState.Previewing)
   }
 
+  @Test
+  fun `setZoomRatio and setLinearZoom clamp to hardware range and update fixed-focus status`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val manager = createManager(backend, dispatcher)
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+        manager.inspectCapabilities(forceRefresh = true)
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+
+        val clampedLow = manager.setZoomRatio(0.1f)
+        assertEquals(0.6f, clampedLow.zoomRatio, 0.001f)
+        assertEquals(0.0f, clampedLow.linearZoom, 0.001f)
+        assertTrue(clampedLow.isFixedFocus)
+
+        val clampedHigh = manager.setZoomRatio(50.0f)
+        assertEquals(10.0f, clampedHigh.zoomRatio, 0.001f)
+        assertEquals(1.0f, clampedHigh.linearZoom, 0.001f)
+        assertFalse(clampedHigh.isFixedFocus)
+
+        val linearMid = manager.setLinearZoom(1.5f)
+        assertEquals(10.0f, linearMid.zoomRatio, 0.001f)
+        assertEquals(1.0f, linearMid.linearZoom, 0.001f)
+
+        val linearZero = manager.setLinearZoom(-0.5f)
+        assertEquals(0.6f, linearZero.zoomRatio, 0.001f)
+        assertEquals(0.0f, linearZero.linearZoom, 0.001f)
+        assertTrue(linearZero.isFixedFocus)
+      }
+
+  @Test
+  fun `focusAtPoint uses PreviewMeteringPointSource and emits focus states on AF vs fixed-focus`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val manager = createManager(backend, dispatcher, eventThrottleMs = 0L)
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+        val focusEvents = mutableListOf<FocusStateChangedEvent>()
+        var requestedCoords: Pair<Float, Float>? = null
+
+        manager.addEventListener(
+            object : CameraSessionEventListener {
+              override fun onFocusStateChanged(event: FocusStateChangedEvent) {
+                focusEvents.add(event)
+              }
+            },
+        )
+        manager.attachMeteringPointSource { x, y ->
+          requestedCoords = x to y
+          mockk<MeteringPoint>(relaxed = true)
+        }
+
+        manager.inspectCapabilities(forceRefresh = true)
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+
+        // AF on back wide (1.0x)
+        val afResult = manager.focusAtPoint(1.4f, -0.2f)
+        assertEquals(1.0f, requestedCoords?.first ?: -1f, 0.001f)
+        assertEquals(0.0f, requestedCoords?.second ?: -1f, 0.001f)
+        assertEquals(CameraFocusState.LOCKED, afResult.state)
+        assertEquals(true, afResult.isFocusSuccessful)
+        assertFalse(afResult.isFixedFocus)
+        assertEquals(listOf("FOCUSING", "LOCKED"), focusEvents.map { it.state })
+
+        val cancelResult = manager.cancelFocusAndMetering()
+        assertEquals(CameraFocusState.IDLE, cancelResult.state)
+        assertEquals(1, backend.activeSessions.last().cancelFocusCount)
+
+        // Fixed-focus on ultrawide cameraId=2: skips FLAG_AF and falls back gracefully
+        focusEvents.clear()
+        manager.startPreview(lifecycleOwner, cameraId = "2", lensFacing = "BACK")
+        advanceUntilIdle()
+        val session2 = backend.activeSessions.last()
+        val fixedResult = manager.focusAtPoint(0.5f, 0.5f)
+        assertEquals(CameraFocusState.FIXED_FOCUS, fixedResult.state)
+        assertTrue(fixedResult.isFixedFocus)
+        assertEquals(false, fixedResult.isFocusSuccessful)
+        assertTrue(fixedResult.aeMetered)
+        assertEquals(listOf(FocusMeteringAction.FLAG_AE), session2.focusFlagsHistory)
+        assertEquals(listOf("FIXED_FOCUS"), focusEvents.map { it.state })
+
+        // Fixed-focus when AE metering is also unsupported -> graceful no-op
+        session2.focusMeteringSupported = false
+        val unsupportedAe = manager.focusAtPoint(0.25f, 0.75f)
+        assertEquals(CameraFocusState.FIXED_FOCUS, unsupportedAe.state)
+        assertFalse(unsupportedAe.aeMetered)
+      }
+
+  @Test
+  fun `setExposureCompensationIndex and setFlashMode clamp and degrade gracefully`() = runTest {
+    val dispatcher = StandardTestDispatcher(testScheduler)
+    val backend = FakeCameraSessionBackend()
+    val manager = createManager(backend, dispatcher)
+    val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+    manager.inspectCapabilities(forceRefresh = true)
+    manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+    advanceUntilIdle()
+
+    val evMin = manager.setExposureCompensationIndex(-99)
+    assertTrue(evMin.isSupported)
+    assertEquals(-20, evMin.exposureCompensationIndex)
+    assertEquals(-2.0, evMin.exposureCompensationEv, 0.001)
+
+    val evMax = manager.setExposureCompensationIndex(99)
+    assertEquals(20, evMax.exposureCompensationIndex)
+    assertEquals(2.0, evMax.exposureCompensationEv, 0.001)
+
+    val sessionBack = backend.activeSessions.last()
+    val flashAuto = manager.setFlashMode(CameraFlashMode.AUTO)
+    assertEquals(CameraFlashMode.AUTO, flashAuto.activeMode)
+    assertFalse(flashAuto.isTorchEnabled)
+    assertEquals(ImageCapture.FLASH_MODE_AUTO, sessionBack.lastImageCaptureFlashMode)
+
+    val flashOn = manager.setFlashMode(CameraFlashMode.ON)
+    assertEquals(CameraFlashMode.ON, flashOn.activeMode)
+    assertEquals(ImageCapture.FLASH_MODE_ON, sessionBack.lastImageCaptureFlashMode)
+
+    val torch = manager.setFlashMode(CameraFlashMode.TORCH)
+    assertEquals(CameraFlashMode.TORCH, torch.activeMode)
+    assertTrue(torch.isTorchEnabled)
+    assertTrue(sessionBack.torchEnabled)
+    assertEquals(ImageCapture.FLASH_MODE_OFF, sessionBack.lastImageCaptureFlashMode)
+
+    val flashOff = manager.setFlashMode(CameraFlashMode.OFF)
+    assertEquals(CameraFlashMode.OFF, flashOff.activeMode)
+    assertFalse(flashOff.isTorchEnabled)
+    assertFalse(sessionBack.torchEnabled)
+
+    // Switch to front camera (no flash unit) -> torch request gracefully degrades to OFF
+    manager.startPreview(lifecycleOwner, cameraId = "1", lensFacing = "FRONT")
+    advanceUntilIdle()
+    val sessionFront = backend.activeSessions.last()
+    sessionFront.hasFlash = false
+    val frontTorch = manager.setFlashMode(CameraFlashMode.TORCH)
+    assertFalse(frontTorch.hasFlashUnit)
+    assertEquals(CameraFlashMode.OFF, frontTorch.activeMode)
+    assertFalse(frontTorch.isTorchEnabled)
+    assertEquals(ImageCapture.FLASH_MODE_OFF, sessionFront.lastImageCaptureFlashMode)
+  }
+
+  @Test
+  fun `rapid zoom and state updates emit throttled native events without losing final state`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val manager = createManager(backend, dispatcher, eventThrottleMs = 50L)
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+        val stateEvents = mutableListOf<CameraStateChangedEvent>()
+        val zoomEvents = mutableListOf<ZoomChangedEvent>()
+
+        val unsubscribe =
+            manager.addEventListener(
+                object : CameraSessionEventListener {
+                  override fun onCameraStateChanged(event: CameraStateChangedEvent) {
+                    stateEvents.add(event)
+                  }
+
+                  override fun onZoomChanged(event: ZoomChangedEvent) {
+                    zoomEvents.add(event)
+                  }
+                },
+            )
+
+        manager.inspectCapabilities(forceRefresh = true)
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+
+        assertTrue(stateEvents.isNotEmpty())
+        assertEquals("PREVIEWING", stateEvents.last().sessionState)
+        assertTrue(stateEvents.last().isPreviewActive)
+
+        // Rapid zoom burst within 50ms window -> leading + trailing coalesced
+        manager.setZoomRatio(1.2f)
+        advanceTimeBy(10L)
+        manager.setZoomRatio(1.5f)
+        advanceTimeBy(10L)
+        manager.setZoomRatio(2.8f)
+
+        assertEquals(1, zoomEvents.size)
+        assertEquals(1.2, zoomEvents.first().zoomRatio, 0.001)
+
+        advanceUntilIdle()
+        assertEquals(2, zoomEvents.size)
+        assertEquals(2.8, zoomEvents.last().zoomRatio, 0.001)
+
+        unsubscribe()
+        manager.setZoomRatio(3.0f)
+        advanceUntilIdle()
+        assertEquals(2, zoomEvents.size)
+      }
+
   private fun createManager(
       backend: FakeCameraSessionBackend,
-      dispatcher: kotlinx.coroutines.test.TestDispatcher,
+      dispatcher: TestDispatcher,
       recoveryDelaysMs: List<Long> = listOf(10L, 20L, 30L),
+      eventThrottleMs: Long = 0L,
   ): CameraSessionManager {
     val appContext = mockk<Context>(relaxed = true)
     val cacheDir = File(System.getProperty("java.io.tmpdir"), "shutterly_test_cache")
@@ -225,6 +435,11 @@ class CameraSessionManagerTest {
         mainDispatcher = dispatcher,
         defaultDispatcher = dispatcher,
         recoveryDelaysMs = recoveryDelaysMs,
+        eventThrottleMs = eventThrottleMs,
+        clockMs = { dispatcher.scheduler.currentTime },
+        defaultMeteringPointSource = PreviewMeteringPointSource { _, _ ->
+          mockk<MeteringPoint>(relaxed = true)
+        },
     )
   }
 
@@ -244,12 +459,41 @@ class CameraSessionManagerTest {
             deviceManufacturer = "samsung",
             deviceModel = "SM-S931B",
             sdkInt = 36,
-            logicalCameraIdCount = 1,
-            totalEnumeratedCameraCount = 1,
+            logicalCameraIdCount = 3,
+            totalEnumeratedCameraCount = 3,
             cameraXAvailable = true,
             cameraXExtensionsAvailable = true,
             cameraXError = null,
-            cameras = emptyList(),
+            cameras =
+                listOf(
+                    fakeCameraDevice(
+                        cameraId = "0",
+                        facing = "BACK",
+                        isLogical = true,
+                        physicalIds = listOf("2"),
+                        zoomRange = FloatRangeInfo(0.6f, 10.0f),
+                        minFocusDiopters = 10.0f,
+                        hasFlash = true,
+                    ),
+                    fakeCameraDevice(
+                        cameraId = "1",
+                        facing = "FRONT",
+                        isLogical = false,
+                        physicalIds = emptyList(),
+                        zoomRange = FloatRangeInfo(1.0f, 8.0f),
+                        minFocusDiopters = 5.0f,
+                        hasFlash = false,
+                    ),
+                    fakeCameraDevice(
+                        cameraId = "2",
+                        facing = "BACK",
+                        isLogical = false,
+                        physicalIds = emptyList(),
+                        zoomRange = FloatRangeInfo(1.0f, 8.0f),
+                        minFocusDiopters = 0.0f,
+                        hasFlash = true,
+                    ),
+                ),
         )
 
     override suspend fun bindSession(
@@ -264,7 +508,18 @@ class CameraSessionManagerTest {
         throw IllegalStateException("Simulated bind failure")
       }
       bindCalls.add(BindCall(cameraId, lensFacing, aspectRatio))
-      val session = FakeBoundSession(resolvedCameraId = cameraId ?: if (lensFacing == "FRONT") "1" else "0")
+      val resolvedId = cameraId ?: if (lensFacing == "FRONT") "1" else "0"
+      val zoomRange =
+          when (resolvedId) {
+            "0" -> FloatRangeInfo(0.6f, 10.0f)
+            else -> FloatRangeInfo(1.0f, 8.0f)
+          }
+      val session =
+          FakeBoundSession(
+              resolvedCameraId = resolvedId,
+              zoomRange = zoomRange,
+              hasFlash = resolvedId != "1",
+          )
       activeSessions.add(session)
       return session
     }
@@ -282,14 +537,84 @@ class CameraSessionManagerTest {
     }
 
     override fun isLifecycleAtLeastStarted(lifecycleOwner: LifecycleOwner): Boolean = isStarted
+
+    private fun fakeCameraDevice(
+        cameraId: String,
+        facing: String,
+        isLogical: Boolean,
+        physicalIds: List<String>,
+        zoomRange: FloatRangeInfo,
+        minFocusDiopters: Float,
+        hasFlash: Boolean,
+    ): CameraDeviceCapability =
+        CameraDeviceCapability(
+            cameraId = cameraId,
+            listedInCameraIdList = true,
+            isPhysicalOnly = false,
+            parentLogicalIds = emptyList(),
+            lensFacing = facing,
+            hardwareLevel = "LEVEL_3",
+            isLogicalMultiCamera = isLogical,
+            physicalCameraIds = physicalIds,
+            sensorOrientation = 90,
+            focalLengthsMm = listOf(if (cameraId == "2") 2.2f else 5.4f),
+            aperturesFNumber = listOf(1.8f),
+            sensorPhysicalSizeMm = null,
+            pixelArraySize = SizeInfo(4080, 3060, 12.48),
+            activeArraySize = SizeInfo(4080, 3060, 12.48),
+            capabilities = listOf("BACKWARD_COMPATIBLE"),
+            supportsRaw = true,
+            supportsManualSensor = true,
+            supportsManualPostProcessing = true,
+            supportsReadSensorSettings = true,
+            supportsBurstCapture = true,
+            supportsTenBitDynamicRange = true,
+            supportsUltraHighResolution = false,
+            streamCapabilities = emptyList(),
+            maxResolutionStreamCapabilities = emptyList(),
+            manualSensor =
+                ManualSensorCapabilities(
+                    isoRange = IntRangeInfo(25, 3200),
+                    exposureTimeRangeNs = LongRangeInfo(49_854L, 149_993_768L),
+                    maxAnalogSensitivity = 403,
+                    focusDistanceCalibration = "APPROXIMATE",
+                    minimumFocusDistanceDiopters = minFocusDiopters,
+                    hyperfocalDistanceDiopters = 0.25f,
+                    exposureCompensationRange = IntRangeInfo(-20, 20),
+                    exposureCompensationStep = 0.1,
+                    zoomRatioRange = zoomRange,
+                    aeModes = listOf("ON"),
+                    afModes =
+                        if (minFocusDiopters > 0f) listOf("CONTINUOUS_PICTURE") else listOf("OFF"),
+                    awbModes = listOf("AUTO"),
+                    opticalStabilizationModes = listOf("OFF"),
+                    videoStabilizationModes = listOf("OFF"),
+                ),
+            cameraXExtensions = listOf(CameraExtensionStatus("NIGHT", 4, true)),
+            hasFlashUnit = hasFlash,
+        )
   }
 
   private class FakeBoundSession(
       override val resolvedCameraId: String?,
+      private val zoomRange: FloatRangeInfo = FloatRangeInfo(0.6f, 10.0f),
+      var hasFlash: Boolean = true,
   ) : BoundCameraSession {
     var observerAttachCount = 0
     var observerDetachCount = 0
+    var focusMeteringSupported = true
+    var focusSuccessfulResult = true
+    var cancelFocusCount = 0
+    var torchEnabled = false
+    var lastImageCaptureFlashMode = ImageCapture.FLASH_MODE_OFF
+    val focusFlagsHistory = mutableListOf<Int>()
+
+    private var currentZoom = 1.0f
+    private var currentLinearZoom =
+        ((1.0f - zoomRange.min) / (zoomRange.max - zoomRange.min)).coerceIn(0f, 1f)
+    private var currentExposureIndex = 0
     private var listener: ((CameraHardwareStateEvent) -> Unit)? = null
+    private var zoomListener: ((RawZoomState) -> Unit)? = null
 
     override fun setSurfaceProvider(provider: Preview.SurfaceProvider?) = Unit
 
@@ -300,6 +625,73 @@ class CameraSessionManagerTest {
         observerDetachCount += 1
         listener = null
       }
+    }
+
+    override fun observeZoomState(onZoomChanged: (RawZoomState) -> Unit): () -> Unit {
+      zoomListener = onZoomChanged
+      return { zoomListener = null }
+    }
+
+    override fun getZoomRange(): FloatRangeInfo = zoomRange
+
+    override fun getCurrentZoomState(): RawZoomState =
+        RawZoomState(
+            zoomRatio = currentZoom,
+            linearZoom = currentLinearZoom,
+            minZoomRatio = zoomRange.min,
+            maxZoomRatio = zoomRange.max,
+        )
+
+    override suspend fun setZoomRatio(zoomRatio: Float) {
+      currentZoom = zoomRatio.coerceIn(zoomRange.min, zoomRange.max)
+      currentLinearZoom =
+          ((currentZoom - zoomRange.min) / (zoomRange.max - zoomRange.min)).coerceIn(0f, 1f)
+      zoomListener?.invoke(getCurrentZoomState())
+    }
+
+    override suspend fun setLinearZoom(linearZoom: Float) {
+      currentLinearZoom = linearZoom.coerceIn(0f, 1f)
+      currentZoom = zoomRange.min + (zoomRange.max - zoomRange.min) * currentLinearZoom
+      zoomListener?.invoke(getCurrentZoomState())
+    }
+
+    override fun isFocusMeteringSupported(point: MeteringPoint, flags: Int): Boolean =
+        focusMeteringSupported
+
+    override suspend fun startFocusAndMetering(
+        point: MeteringPoint,
+        flags: Int,
+        autoCancelSeconds: Long,
+    ): Boolean {
+      focusFlagsHistory.add(flags)
+      return focusSuccessfulResult
+    }
+
+    override suspend fun cancelFocusAndMetering() {
+      cancelFocusCount += 1
+    }
+
+    override fun getExposureCapability(): RawExposureCapability =
+        RawExposureCapability(
+            isSupported = true,
+            range = IntRangeInfo(-20, 20),
+            stepEv = 0.1,
+            currentIndex = currentExposureIndex,
+        )
+
+    override suspend fun setExposureCompensationIndex(index: Int): Int {
+      currentExposureIndex = index.coerceIn(-20, 20)
+      return currentExposureIndex
+    }
+
+    override fun hasFlashUnit(): Boolean = hasFlash
+
+    override fun setImageCaptureFlashMode(flashMode: Int) {
+      lastImageCaptureFlashMode = flashMode
+    }
+
+    override suspend fun setTorchEnabled(enabled: Boolean) {
+      torchEnabled = enabled
     }
 
     fun emitState(event: CameraHardwareStateEvent) {

@@ -4,13 +4,19 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.util.Log
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageCapture
 import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.CameraCapabilityRegistry
+import com.shutterly.camera.capabilities.FloatRangeInfo
+import com.shutterly.camera.capabilities.IntRangeInfo
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -68,6 +74,12 @@ class CameraSessionManager internal constructor(
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val recoveryDelaysMs: List<Long> = DEFAULT_RECOVERY_DELAYS_MS,
+    private val eventThrottleMs: Long = DEFAULT_EVENT_THROTTLE_MS,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val defaultMeteringPointSource: PreviewMeteringPointSource =
+        PreviewMeteringPointSource { x, y ->
+          SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(x, y)
+        },
 ) {
 
   private data class DesiredPreviewConfig(
@@ -78,16 +90,84 @@ class CameraSessionManager internal constructor(
   )
 
   private val sessionMutex = Mutex()
-  private val stateMachine = CameraSessionStateMachine()
   private val scope = CoroutineScope(SupervisorJob() + defaultDispatcher)
   private val latestRequestId = AtomicLong(0L)
+  private val latestZoomRequestId = AtomicLong(0L)
+  private val latestFocusRequestId = AtomicLong(0L)
+  private val eventListeners = CopyOnWriteArraySet<CameraSessionEventListener>()
+
+  private val cameraStateThrottler =
+      EventThrottler<CameraStateChangedEvent>(
+          scope = scope,
+          minIntervalMs = eventThrottleMs,
+          clockMs = clockMs,
+          areEquivalent = { a, b ->
+            a.sessionState == b.sessionState &&
+                a.isPreviewActive == b.isPreviewActive &&
+                a.activeCameraId == b.activeCameraId &&
+                a.lensFacing == b.lensFacing &&
+                a.hasAttachedSurface == b.hasAttachedSurface &&
+                a.hasBoundImageCapture == b.hasBoundImageCapture &&
+                a.errorCode == b.errorCode &&
+                a.errorMessage == b.errorMessage &&
+                a.recoverable == b.recoverable &&
+                a.recoveryAttempt == b.recoveryAttempt
+          },
+      ) { event ->
+        eventListeners.forEach { it.onCameraStateChanged(event) }
+      }
+
+  private val focusStateThrottler =
+      EventThrottler<FocusStateChangedEvent>(
+          scope = scope,
+          minIntervalMs = eventThrottleMs,
+          clockMs = clockMs,
+          areEquivalent = { a, b ->
+            a.state != CameraFocusState.FOCUSING.name &&
+                a.cameraId == b.cameraId &&
+                a.state == b.state &&
+                a.normalizedX == b.normalizedX &&
+                a.normalizedY == b.normalizedY &&
+                a.isFixedFocus == b.isFixedFocus &&
+                a.isFocusSuccessful == b.isFocusSuccessful &&
+                a.aeMetered == b.aeMetered
+          },
+      ) { event ->
+        eventListeners.forEach { it.onFocusStateChanged(event) }
+      }
+
+  private val zoomThrottler =
+      EventThrottler<ZoomChangedEvent>(
+          scope = scope,
+          minIntervalMs = eventThrottleMs,
+          clockMs = clockMs,
+          areEquivalent = { a, b ->
+            a.cameraId == b.cameraId &&
+                a.zoomRatio == b.zoomRatio &&
+                a.linearZoom == b.linearZoom &&
+                a.minZoomRatio == b.minZoomRatio &&
+                a.maxZoomRatio == b.maxZoomRatio &&
+                a.isFixedFocus == b.isFixedFocus
+          },
+      ) { event ->
+        eventListeners.forEach { it.onZoomChanged(event) }
+      }
+
+  private val stateMachine =
+      CameraSessionStateMachine(
+          onStateChanged = { state -> submitCameraStateEvent(state) },
+      )
 
   val sessionState: StateFlow<CameraSessionState> = stateMachine.state
 
   @Volatile private var activeSession: BoundCameraSession? = null
   @Volatile private var surfaceProvider: Preview.SurfaceProvider? = null
+  @Volatile private var meteringPointSource: PreviewMeteringPointSource? = null
   @Volatile private var activeCameraId: String? = null
   @Volatile private var activeLensFacing: String? = null
+  @Volatile private var currentZoomRatio: Float = 1.0f
+  @Volatile private var currentExposureIndex: Int = 0
+  @Volatile private var currentFlashMode: CameraFlashMode = CameraFlashMode.OFF
   @Volatile private var desiredConfig: DesiredPreviewConfig? = null
   @Volatile private var isForegroundActive: Boolean = true
   @Volatile private var wasStoppedInBackground: Boolean = false
@@ -97,6 +177,7 @@ class CameraSessionManager internal constructor(
   private var observedLifecycleOwnerRef: WeakReference<LifecycleOwner>? = null
   private var lifecycleUnsubscribe: (() -> Unit)? = null
   private var cameraStateUnsubscribe: (() -> Unit)? = null
+  private var zoomStateUnsubscribe: (() -> Unit)? = null
   private var recoveryJob: Job? = null
 
   /** Inspects all logical and physical cameras and populates [capabilityRegistry]. */
@@ -115,6 +196,9 @@ class CameraSessionManager internal constructor(
   fun attachPreviewSurface(provider: Preview.SurfaceProvider) {
     surfaceProvider = provider
     activeSession?.setSurfaceProvider(provider)
+    if (activeSession != null) {
+      submitCameraStateEvent(stateMachine.current)
+    }
   }
 
   /** Detaches a PreviewView surface provider when its native view unmounts. */
@@ -122,7 +206,28 @@ class CameraSessionManager internal constructor(
     if (surfaceProvider === provider) {
       surfaceProvider = null
       activeSession?.setSurfaceProvider(null)
+      if (activeSession != null) {
+        submitCameraStateEvent(stateMachine.current)
+      }
     }
+  }
+
+  /** Attaches a PreviewView-backed metering point factory for tap-to-focus coordinate mapping. */
+  fun attachMeteringPointSource(source: PreviewMeteringPointSource) {
+    meteringPointSource = source
+  }
+
+  /** Detaches the PreviewView metering point source when its view unmounts. */
+  fun detachMeteringPointSource(source: PreviewMeteringPointSource) {
+    if (meteringPointSource === source) {
+      meteringPointSource = null
+    }
+  }
+
+  /** Registers a listener for throttled state, focus, and zoom events; returns an unsubscribe fn. */
+  fun addEventListener(listener: CameraSessionEventListener): () -> Unit {
+    eventListeners.add(listener)
+    return { eventListeners.remove(listener) }
   }
 
   fun hasCameraPermission(): Boolean = permissionChecker()
@@ -206,17 +311,370 @@ class CameraSessionManager internal constructor(
     return sessionMutex.withLock {
       withContext(mainDispatcher) {
         detachCameraStateObserver()
+        detachZoomStateObserver()
         detachLifecycleObserver()
         activeSession?.setSurfaceProvider(null)
         backend.unbindAll()
         activeSession = null
         activeCameraId = null
         activeLensFacing = null
+        currentZoomRatio = 1.0f
+        currentExposureIndex = 0
+        currentFlashMode = CameraFlashMode.OFF
         stateMachine.resetToIdle()
         Log.i(TAG, "Stopped CameraX preview")
         getStatus()
       }
     }
+  }
+
+  /** Sets zoom ratio clamped to the active camera's hardware zoom range. */
+  suspend fun setZoomRatio(requestedZoom: Float): CameraZoomState {
+    require(requestedZoom.isFinite()) { "Zoom ratio must be a finite number." }
+    val session =
+        activeSession
+            ?: throw CameraSessionException(
+                "Camera preview must be active before adjusting zoom.",
+            )
+    val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
+    val range = resolveZoomRange(cameraId, session)
+    val clampedZoom = requestedZoom.coerceIn(range.min, range.max)
+    val requestId = latestZoomRequestId.incrementAndGet()
+
+    try {
+      session.setZoomRatio(clampedZoom)
+    } catch (e: CameraOperationCancelledException) {
+      if (requestId != latestZoomRequestId.get() || activeSession !== session) {
+        return buildCurrentZoomState(cameraId, session, range)
+      }
+      throw CameraSessionException("Zoom ratio update cancelled", e)
+    }
+
+    val zoomState =
+        buildZoomState(
+            cameraId = cameraId,
+            session = session,
+            range = range,
+            fallbackZoom = clampedZoom,
+            fallbackLinear = null,
+        )
+    currentZoomRatio = zoomState.zoomRatio
+    submitZoomChangedEvent(zoomState)
+    return zoomState
+  }
+
+  /** Sets normalized linear zoom (`0.0..1.0`) mapped across the hardware zoom range. */
+  suspend fun setLinearZoom(requestedLinearZoom: Float): CameraZoomState {
+    require(requestedLinearZoom.isFinite()) { "Linear zoom must be a finite number." }
+    val session =
+        activeSession
+            ?: throw CameraSessionException(
+                "Camera preview must be active before adjusting linear zoom.",
+            )
+    val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
+    val range = resolveZoomRange(cameraId, session)
+    val clampedLinear = requestedLinearZoom.coerceIn(0.0f, 1.0f)
+    val requestId = latestZoomRequestId.incrementAndGet()
+
+    try {
+      session.setLinearZoom(clampedLinear)
+    } catch (e: CameraOperationCancelledException) {
+      if (requestId != latestZoomRequestId.get() || activeSession !== session) {
+        return buildCurrentZoomState(cameraId, session, range)
+      }
+      throw CameraSessionException("Linear zoom update cancelled", e)
+    }
+
+    val fallbackZoom = computeZoomRatioFromLinear(clampedLinear, range)
+    val zoomState =
+        buildZoomState(
+            cameraId = cameraId,
+            session = session,
+            range = range,
+            fallbackZoom = fallbackZoom,
+            fallbackLinear = clampedLinear,
+        )
+    currentZoomRatio = zoomState.zoomRatio
+    submitZoomChangedEvent(zoomState)
+    return zoomState
+  }
+
+  /**
+   * Triggers tap-to-focus and metering at normalized preview coordinates `(0..1, 0..1)`.
+   * Fixed-focus lenses (such as S25 ultrawide `cameraId=2` or logical `0` below `1.0x`) skip AF
+   * gracefully, perform AE metering when supported, and report [CameraFocusState.FIXED_FOCUS].
+   */
+  suspend fun focusAtPoint(normalizedX: Float, normalizedY: Float): CameraFocusStateResult {
+    require(normalizedX.isFinite() && normalizedY.isFinite()) {
+      "Focus coordinates must be finite numbers."
+    }
+    val session =
+        activeSession
+            ?: throw CameraSessionException(
+                "Camera preview must be active before focusing.",
+            )
+    val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
+    val x = normalizedX.coerceIn(0.0f, 1.0f)
+    val y = normalizedY.coerceIn(0.0f, 1.0f)
+    val requestId = latestFocusRequestId.incrementAndGet()
+
+    val meteringPoint =
+        withContext(mainDispatcher) {
+          meteringPointSource?.createMeteringPoint(x, y)
+              ?: defaultMeteringPointSource.createMeteringPoint(x, y)
+        } ?: throw CameraSessionException("Preview metering surface is not ready.")
+
+    val isFixedFocus = capabilityRegistry.isFixedFocusAtZoom(cameraId, currentZoomRatio)
+    if (isFixedFocus) {
+      val aeSupported = session.isFocusMeteringSupported(meteringPoint, FocusMeteringAction.FLAG_AE)
+      var aeMetered = false
+      if (aeSupported) {
+        try {
+          session.startFocusAndMetering(
+              point = meteringPoint,
+              flags = FocusMeteringAction.FLAG_AE,
+              autoCancelSeconds = DEFAULT_FOCUS_AUTO_CANCEL_SECONDS,
+          )
+          aeMetered = true
+        } catch (_: CameraOperationCancelledException) {
+          // Superseded by a newer tap or session change
+        }
+      }
+      val result =
+          CameraFocusStateResult(
+              cameraId = cameraId,
+              state = CameraFocusState.FIXED_FOCUS,
+              normalizedX = x,
+              normalizedY = y,
+              isFixedFocus = true,
+              isFocusSuccessful = false,
+              aeMetered = aeMetered,
+          )
+      if (requestId == latestFocusRequestId.get() && activeSession === session) {
+        submitFocusStateEvent(result)
+      }
+      return result
+    }
+
+    val afFlags =
+        FocusMeteringAction.FLAG_AF or
+            FocusMeteringAction.FLAG_AE or
+            FocusMeteringAction.FLAG_AWB
+    if (!session.isFocusMeteringSupported(meteringPoint, afFlags)) {
+      val unsupported =
+          CameraFocusStateResult(
+              cameraId = cameraId,
+              state = CameraFocusState.UNSUPPORTED,
+              normalizedX = x,
+              normalizedY = y,
+              isFixedFocus = false,
+              isFocusSuccessful = false,
+              aeMetered = false,
+          )
+      submitFocusStateEvent(unsupported)
+      return unsupported
+    }
+
+    submitFocusStateEvent(
+        CameraFocusStateResult(
+            cameraId = cameraId,
+            state = CameraFocusState.FOCUSING,
+            normalizedX = x,
+            normalizedY = y,
+            isFixedFocus = false,
+            isFocusSuccessful = null,
+            aeMetered = false,
+        ),
+    )
+
+    val isFocusSuccessful =
+        try {
+          session.startFocusAndMetering(
+              point = meteringPoint,
+              flags = afFlags,
+              autoCancelSeconds = DEFAULT_FOCUS_AUTO_CANCEL_SECONDS,
+          )
+        } catch (e: CameraOperationCancelledException) {
+          if (requestId != latestFocusRequestId.get() || activeSession !== session) {
+            return CameraFocusStateResult(
+                cameraId = cameraId,
+                state = CameraFocusState.IDLE,
+                normalizedX = x,
+                normalizedY = y,
+                isFixedFocus = false,
+                isFocusSuccessful = null,
+                aeMetered = false,
+            )
+          }
+          throw CameraSessionException("Focus and metering cancelled", e)
+        }
+
+    val finalState =
+        if (isFocusSuccessful) CameraFocusState.LOCKED else CameraFocusState.FAILED
+    val result =
+        CameraFocusStateResult(
+            cameraId = cameraId,
+            state = finalState,
+            normalizedX = x,
+            normalizedY = y,
+            isFixedFocus = false,
+            isFocusSuccessful = isFocusSuccessful,
+            aeMetered = true,
+        )
+    if (requestId == latestFocusRequestId.get() && activeSession === session) {
+      submitFocusStateEvent(result)
+    }
+    return result
+  }
+
+  /** Cancels active tap-to-focus/metering lock and returns to continuous AF/AE. */
+  suspend fun cancelFocusAndMetering(): CameraFocusStateResult {
+    val session =
+        activeSession
+            ?: throw CameraSessionException(
+                "Camera preview must be active before cancelling focus.",
+            )
+    val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
+    latestFocusRequestId.incrementAndGet()
+    try {
+      session.cancelFocusAndMetering()
+    } catch (_: CameraOperationCancelledException) {
+      // Safe no-op if already superseded
+    }
+
+    val isFixedFocus = capabilityRegistry.isFixedFocusAtZoom(cameraId, currentZoomRatio)
+    val state = if (isFixedFocus) CameraFocusState.FIXED_FOCUS else CameraFocusState.IDLE
+    val result =
+        CameraFocusStateResult(
+            cameraId = cameraId,
+            state = state,
+            normalizedX = null,
+            normalizedY = null,
+            isFixedFocus = isFixedFocus,
+            isFocusSuccessful = null,
+            aeMetered = false,
+        )
+    submitFocusStateEvent(result)
+    return result
+  }
+
+  /** Sets exposure compensation index clamped to hardware `CONTROL_AE_COMPENSATION_RANGE`. */
+  suspend fun setExposureCompensationIndex(requestedIndex: Int): CameraExposureState {
+    val session =
+        activeSession
+            ?: throw CameraSessionException(
+                "Camera preview must be active before adjusting exposure compensation.",
+            )
+    val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
+    val liveCapability = session.getExposureCapability()
+    val profile = capabilityRegistry.getLensProfile(cameraId)
+
+    val isSupported: Boolean
+    val range: IntRangeInfo
+    val stepEv: Double
+    if (liveCapability != null) {
+      isSupported =
+          liveCapability.isSupported &&
+              liveCapability.range.min < liveCapability.range.max &&
+              liveCapability.stepEv > 0.0
+      range = liveCapability.range
+      stepEv = liveCapability.stepEv
+    } else if (profile != null) {
+      isSupported = profile.supportsExposureCompensation
+      range = profile.exposureCompensationRange
+      stepEv = profile.exposureCompensationStep
+    } else {
+      isSupported = false
+      range = IntRangeInfo(0, 0)
+      stepEv = 0.0
+    }
+
+    if (!isSupported) {
+      return CameraExposureState(
+          cameraId = cameraId,
+          exposureCompensationIndex = 0,
+          minIndex = 0,
+          maxIndex = 0,
+          stepEv = 0.0,
+          exposureCompensationEv = 0.0,
+          isSupported = false,
+      )
+    }
+
+    val clampedIndex = requestedIndex.coerceIn(range.min, range.max)
+    val appliedIndex =
+        try {
+          session.setExposureCompensationIndex(clampedIndex)
+        } catch (_: CameraOperationCancelledException) {
+          clampedIndex
+        }
+    currentExposureIndex = appliedIndex
+    return CameraExposureState(
+        cameraId = cameraId,
+        exposureCompensationIndex = appliedIndex,
+        minIndex = range.min,
+        maxIndex = range.max,
+        stepEv = stepEv,
+        exposureCompensationEv = appliedIndex * stepEv,
+        isSupported = true,
+    )
+  }
+
+  /** Sets capture flash or continuous torch mode (`OFF`, `AUTO`, `ON`, `TORCH`). */
+  suspend fun setFlashMode(mode: CameraFlashMode): CameraFlashState {
+    val session =
+        activeSession
+            ?: throw CameraSessionException(
+                "Camera preview must be active before updating flash mode.",
+            )
+    val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
+    val hasFlash =
+        session.hasFlashUnit() ||
+            (capabilityRegistry.getLensProfile(cameraId)?.hasFlashUnit == true)
+
+    if (!hasFlash) {
+      session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_OFF)
+      currentFlashMode = CameraFlashMode.OFF
+      return CameraFlashState(
+          cameraId = cameraId,
+          requestedMode = mode,
+          activeMode = CameraFlashMode.OFF,
+          hasFlashUnit = false,
+          isTorchEnabled = false,
+      )
+    }
+
+    try {
+      when (mode) {
+        CameraFlashMode.OFF -> {
+          session.setTorchEnabled(false)
+          session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_OFF)
+        }
+        CameraFlashMode.AUTO -> {
+          session.setTorchEnabled(false)
+          session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_AUTO)
+        }
+        CameraFlashMode.ON -> {
+          session.setTorchEnabled(false)
+          session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_ON)
+        }
+        CameraFlashMode.TORCH -> {
+          session.setImageCaptureFlashMode(ImageCapture.FLASH_MODE_OFF)
+          session.setTorchEnabled(true)
+        }
+      }
+    } catch (e: CameraOperationCancelledException) {
+      throw CameraSessionException("Flash/torch update cancelled", e)
+    }
+
+    currentFlashMode = mode
+    return CameraFlashState(
+        cameraId = cameraId,
+        requestedMode = mode,
+        activeMode = mode,
+        hasFlashUnit = true,
+        isTorchEnabled = mode == CameraFlashMode.TORCH,
+    )
   }
 
   /** Captures a single JPEG photo using the currently bound session. */
@@ -309,6 +767,7 @@ class CameraSessionManager internal constructor(
       }
 
       detachCameraStateObserver()
+      detachZoomStateObserver()
       activeSession = null
       ensureLifecycleObserver(lifecycleOwner)
       isForegroundActive = backend.isLifecycleAtLeastStarted(lifecycleOwner)
@@ -346,10 +805,32 @@ class CameraSessionManager internal constructor(
       activeSession = session
       activeCameraId = resolvedId
       activeLensFacing = config.lensFacing
+      val zoomRange = resolveZoomRange(resolvedId, session)
+      currentZoomRatio =
+          session.getCurrentZoomState()?.zoomRatio ?: 1.0f.coerceIn(zoomRange.min, zoomRange.max)
+      currentExposureIndex = 0
+      currentFlashMode = CameraFlashMode.OFF
 
       cameraStateUnsubscribe =
           session.observeCameraState { event ->
             handleCameraHardwareState(session, config, event)
+          }
+      zoomStateUnsubscribe =
+          session.observeZoomState { rawZoom ->
+            if (activeSession === session) {
+              currentZoomRatio = rawZoom.zoomRatio
+              submitZoomChangedEvent(
+                  CameraZoomState(
+                      cameraId = resolvedId,
+                      zoomRatio = rawZoom.zoomRatio,
+                      linearZoom = rawZoom.linearZoom,
+                      minZoomRatio = rawZoom.minZoomRatio,
+                      maxZoomRatio = rawZoom.maxZoomRatio,
+                      isFixedFocus =
+                          capabilityRegistry.isFixedFocusAtZoom(resolvedId, rawZoom.zoomRatio),
+                  ),
+              )
+            }
           }
 
       if (stateMachine.current is CameraSessionState.Opening ||
@@ -597,16 +1078,159 @@ class CameraSessionManager internal constructor(
     wasStoppedInBackground = false
     lastClosedInBackground = false
     detachCameraStateObserver()
+    detachZoomStateObserver()
     detachLifecycleObserver()
     activeSession = null
     activeCameraId = null
     activeLensFacing = null
+    currentZoomRatio = 1.0f
+    currentExposureIndex = 0
+    currentFlashMode = CameraFlashMode.OFF
     stateMachine.resetToIdle()
   }
 
   private fun detachCameraStateObserver() {
     cameraStateUnsubscribe?.invoke()
     cameraStateUnsubscribe = null
+  }
+
+  private fun detachZoomStateObserver() {
+    zoomStateUnsubscribe?.invoke()
+    zoomStateUnsubscribe = null
+  }
+
+  private fun resolveZoomRange(cameraId: String, session: BoundCameraSession): FloatRangeInfo {
+    val rawRange =
+        session.getZoomRange() ?: capabilityRegistry.getLensProfile(cameraId)?.zoomRatioRange
+            ?: FloatRangeInfo(1.0f, 1.0f)
+    val min = rawRange.min
+    val max = maxOf(min, rawRange.max)
+    return FloatRangeInfo(min, max)
+  }
+
+  private fun buildCurrentZoomState(
+      cameraId: String,
+      session: BoundCameraSession,
+      range: FloatRangeInfo,
+  ): CameraZoomState =
+      buildZoomState(
+          cameraId = cameraId,
+          session = session,
+          range = range,
+          fallbackZoom = currentZoomRatio.coerceIn(range.min, range.max),
+          fallbackLinear = null,
+      )
+
+  private fun buildZoomState(
+      cameraId: String,
+      session: BoundCameraSession,
+      range: FloatRangeInfo,
+      fallbackZoom: Float,
+      fallbackLinear: Float?,
+  ): CameraZoomState {
+    val live = session.getCurrentZoomState()
+    val min = live?.minZoomRatio ?: range.min
+    val max = maxOf(min, live?.maxZoomRatio ?: range.max)
+    val zoom = (live?.zoomRatio ?: fallbackZoom).coerceIn(min, max)
+    val linear =
+        (live?.linearZoom ?: fallbackLinear ?: computeLinearZoom(zoom, FloatRangeInfo(min, max)))
+            .coerceIn(0.0f, 1.0f)
+    return CameraZoomState(
+        cameraId = cameraId,
+        zoomRatio = zoom,
+        linearZoom = linear,
+        minZoomRatio = min,
+        maxZoomRatio = max,
+        isFixedFocus = capabilityRegistry.isFixedFocusAtZoom(cameraId, zoom),
+    )
+  }
+
+  private fun computeLinearZoom(zoomRatio: Float, range: FloatRangeInfo): Float {
+    if (range.max <= range.min) return 0.0f
+    return ((zoomRatio - range.min) / (range.max - range.min)).coerceIn(0.0f, 1.0f)
+  }
+
+  private fun computeZoomRatioFromLinear(linearZoom: Float, range: FloatRangeInfo): Float =
+      (range.min + (range.max - range.min) * linearZoom.coerceIn(0.0f, 1.0f)).coerceIn(
+          range.min,
+          range.max,
+      )
+
+  private fun submitCameraStateEvent(state: CameraSessionState) {
+    val previewActive =
+        activeSession != null &&
+            (state is CameraSessionState.Previewing ||
+                state is CameraSessionState.Capturing ||
+                state is CameraSessionState.Recording)
+    val cameraId =
+        when (state) {
+          is CameraSessionState.Opening -> state.cameraId ?: activeCameraId
+          is CameraSessionState.Previewing -> state.cameraId
+          is CameraSessionState.Capturing -> state.cameraId
+          is CameraSessionState.Recording -> state.cameraId
+          is CameraSessionState.Recovering -> state.cameraId ?: activeCameraId
+          is CameraSessionState.Error -> state.cameraId ?: activeCameraId
+          CameraSessionState.Idle -> null
+        }
+    val facing =
+        when (state) {
+          is CameraSessionState.Opening -> state.lensFacing
+          is CameraSessionState.Previewing -> state.lensFacing
+          is CameraSessionState.Capturing -> state.lensFacing
+          is CameraSessionState.Recording -> state.lensFacing
+          is CameraSessionState.Recovering -> state.lensFacing ?: activeLensFacing
+          is CameraSessionState.Error -> activeLensFacing
+          CameraSessionState.Idle -> null
+        }
+    val event =
+        CameraStateChangedEvent(
+            sessionState = state.stateName,
+            isPreviewActive = previewActive,
+            activeCameraId = cameraId,
+            lensFacing = facing,
+            hasAttachedSurface = surfaceProvider != null,
+            hasBoundImageCapture = activeSession != null,
+            errorCode = (state as? CameraSessionState.Error)?.code?.name,
+            errorMessage =
+                when (state) {
+                  is CameraSessionState.Error -> state.message
+                  is CameraSessionState.Recovering -> state.reason
+                  else -> null
+                },
+            recoverable = (state as? CameraSessionState.Error)?.recoverable,
+            recoveryAttempt = (state as? CameraSessionState.Recovering)?.attempt,
+            timestampMs = clockMs(),
+        )
+    cameraStateThrottler.submit(event)
+  }
+
+  private fun submitFocusStateEvent(result: CameraFocusStateResult) {
+    focusStateThrottler.submit(
+        FocusStateChangedEvent(
+            cameraId = result.cameraId,
+            state = result.state.name,
+            normalizedX = result.normalizedX?.toDouble(),
+            normalizedY = result.normalizedY?.toDouble(),
+            isFixedFocus = result.isFixedFocus,
+            isFocusSuccessful = result.isFocusSuccessful,
+            aeMetered = result.aeMetered,
+            timestampMs = clockMs(),
+        ),
+    )
+  }
+
+  private fun submitZoomChangedEvent(zoomState: CameraZoomState) {
+    zoomThrottler.submit(
+        ZoomChangedEvent(
+            cameraId = zoomState.cameraId,
+            zoomRatio = zoomState.zoomRatio.toDouble(),
+            linearZoom = zoomState.linearZoom.toDouble(),
+            minZoomRatio = zoomState.minZoomRatio.toDouble(),
+            maxZoomRatio = zoomState.maxZoomRatio.toDouble(),
+            isFixedFocus = zoomState.isFixedFocus,
+            timestampMs = clockMs(),
+        ),
+    )
   }
 
   private fun detachLifecycleObserver() {
@@ -631,6 +1255,8 @@ class CameraSessionManager internal constructor(
   companion object {
     private const val TAG = "ShutterlyCameraSession"
     private const val SMOKE_CAPTURE_DIR = "smoke_captures"
+    private const val DEFAULT_EVENT_THROTTLE_MS = 50L
+    private const val DEFAULT_FOCUS_AUTO_CANCEL_SECONDS = 5L
 
     const val ASPECT_RATIO_4_3 = "4:3"
     const val ASPECT_RATIO_16_9 = "16:9"

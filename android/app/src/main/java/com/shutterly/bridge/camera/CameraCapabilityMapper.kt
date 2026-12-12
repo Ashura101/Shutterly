@@ -3,8 +3,15 @@ package com.shutterly.bridge.camera
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
+import com.shutterly.camera.CameraExposureState
+import com.shutterly.camera.CameraFlashState
+import com.shutterly.camera.CameraFocusStateResult
 import com.shutterly.camera.CameraPreviewStatus
+import com.shutterly.camera.CameraStateChangedEvent
+import com.shutterly.camera.CameraZoomState
+import com.shutterly.camera.FocusStateChangedEvent
 import com.shutterly.camera.SmokeCaptureResult
+import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.CameraDeviceCapability
 import com.shutterly.camera.capabilities.CameraExtensionStatus
@@ -52,6 +59,7 @@ class CameraCapabilityMapper(
     }
     map.putBoolean("hasAttachedSurface", status.hasAttachedSurface)
     map.putBoolean("hasBoundImageCapture", status.hasBoundImageCapture)
+    map.putString("sessionState", status.sessionState)
     return map
   }
 
@@ -63,6 +71,92 @@ class CameraCapabilityMapper(
     map.putInt("height", result.height)
     map.putDouble("captureDurationMs", result.captureDurationMs.toDouble())
     map.putString("cameraId", result.cameraId)
+    return map
+  }
+
+  fun toWritableMap(zoomState: CameraZoomState): WritableMap {
+    val map = mapFactory()
+    map.putString("cameraId", zoomState.cameraId)
+    map.putDouble("zoomRatio", zoomState.zoomRatio.toDouble())
+    map.putDouble("linearZoom", zoomState.linearZoom.toDouble())
+    map.putDouble("minZoomRatio", zoomState.minZoomRatio.toDouble())
+    map.putDouble("maxZoomRatio", zoomState.maxZoomRatio.toDouble())
+    map.putBoolean("isFixedFocus", zoomState.isFixedFocus)
+    return map
+  }
+
+  fun toWritableMap(focusResult: CameraFocusStateResult): WritableMap {
+    val map = mapFactory()
+    map.putString("cameraId", focusResult.cameraId)
+    map.putString("state", focusResult.state.name)
+    focusResult.normalizedX?.let { map.putDouble("normalizedX", it.toDouble()) }
+    focusResult.normalizedY?.let { map.putDouble("normalizedY", it.toDouble()) }
+    map.putBoolean("isFixedFocus", focusResult.isFixedFocus)
+    focusResult.isFocusSuccessful?.let { map.putBoolean("isFocusSuccessful", it) }
+    map.putBoolean("aeMetered", focusResult.aeMetered)
+    return map
+  }
+
+  fun toWritableMap(exposureState: CameraExposureState): WritableMap {
+    val map = mapFactory()
+    map.putString("cameraId", exposureState.cameraId)
+    map.putInt("exposureCompensationIndex", exposureState.exposureCompensationIndex)
+    map.putInt("minIndex", exposureState.minIndex)
+    map.putInt("maxIndex", exposureState.maxIndex)
+    map.putDouble("stepEv", exposureState.stepEv)
+    map.putDouble("exposureCompensationEv", exposureState.exposureCompensationEv)
+    map.putBoolean("isSupported", exposureState.isSupported)
+    return map
+  }
+
+  fun toWritableMap(flashState: CameraFlashState): WritableMap {
+    val map = mapFactory()
+    map.putString("cameraId", flashState.cameraId)
+    map.putString("requestedMode", flashState.requestedMode.name)
+    map.putString("activeMode", flashState.activeMode.name)
+    map.putBoolean("hasFlashUnit", flashState.hasFlashUnit)
+    map.putBoolean("isTorchEnabled", flashState.isTorchEnabled)
+    return map
+  }
+
+  fun toWritableMap(event: CameraStateChangedEvent): WritableMap {
+    val map = mapFactory()
+    map.putString("sessionState", event.sessionState)
+    map.putBoolean("isPreviewActive", event.isPreviewActive)
+    event.activeCameraId?.let { map.putString("activeCameraId", it) }
+    event.lensFacing?.let { map.putString("lensFacing", it) }
+    map.putBoolean("hasAttachedSurface", event.hasAttachedSurface)
+    map.putBoolean("hasBoundImageCapture", event.hasBoundImageCapture)
+    event.errorCode?.let { map.putString("errorCode", it) }
+    event.errorMessage?.let { map.putString("errorMessage", it) }
+    event.recoverable?.let { map.putBoolean("recoverable", it) }
+    event.recoveryAttempt?.let { map.putInt("recoveryAttempt", it) }
+    map.putDouble("timestampMs", event.timestampMs.toDouble())
+    return map
+  }
+
+  fun toWritableMap(event: FocusStateChangedEvent): WritableMap {
+    val map = mapFactory()
+    event.cameraId?.let { map.putString("cameraId", it) }
+    map.putString("state", event.state)
+    event.normalizedX?.let { map.putDouble("normalizedX", it) }
+    event.normalizedY?.let { map.putDouble("normalizedY", it) }
+    map.putBoolean("isFixedFocus", event.isFixedFocus)
+    event.isFocusSuccessful?.let { map.putBoolean("isFocusSuccessful", it) }
+    map.putBoolean("aeMetered", event.aeMetered)
+    map.putDouble("timestampMs", event.timestampMs.toDouble())
+    return map
+  }
+
+  fun toWritableMap(event: ZoomChangedEvent): WritableMap {
+    val map = mapFactory()
+    map.putString("cameraId", event.cameraId)
+    map.putDouble("zoomRatio", event.zoomRatio)
+    map.putDouble("linearZoom", event.linearZoom)
+    map.putDouble("minZoomRatio", event.minZoomRatio)
+    map.putDouble("maxZoomRatio", event.maxZoomRatio)
+    map.putBoolean("isFixedFocus", event.isFixedFocus)
+    map.putDouble("timestampMs", event.timestampMs.toDouble())
     return map
   }
 

@@ -33,11 +33,11 @@ Promote the Milestone 0 diagnostic prototype into a reliable, production-grade n
 - [x] Add JVM unit tests for `CameraCapabilityRegistry`, `CameraSessionState` transitions, and error recovery
 
 ### Phase B — Camera Controls: Zoom, Tap-to-Focus, EV & Flash/Torch
-- [ ] Implement `setZoomRatio` / linear zoom control clamped to hardware `zoomRatioRange`
-- [ ] Implement tap-to-focus & metering (`FocusMeteringAction` via `PreviewView.meteringPointFactory`) with focus-state feedback and graceful no-op/fallback on fixed-focus lenses (`cameraId=2`)
-- [ ] Implement exposure compensation (`setExposureCompensationIndex` clamped to `CONTROL_AE_COMPENSATION_RANGE`) and flash/torch modes (`OFF`, `AUTO`, `ON`, `TORCH`)
-- [ ] Emit throttled native camera status/control events (`onCameraStateChanged`, `onFocusStateChanged`, `onZoomChanged`) across `NativeCamera` to `src/native/`
-- [ ] Add Kotlin and TypeScript unit tests for control clamping, bridge event/payload mapping, and `src/native/` wrappers
+- [x] Implement `setZoomRatio` / linear zoom control clamped to hardware `zoomRatioRange`
+- [x] Implement tap-to-focus & metering (`FocusMeteringAction` via `PreviewView.meteringPointFactory`) with focus-state feedback and graceful no-op/fallback on fixed-focus lenses (`cameraId=2`)
+- [x] Implement exposure compensation (`setExposureCompensationIndex` clamped to `CONTROL_AE_COMPENSATION_RANGE`) and flash/torch modes (`OFF`, `AUTO`, `ON`, `TORCH`)
+- [x] Emit throttled native camera status/control events (`onCameraStateChanged`, `onFocusStateChanged`, `onZoomChanged`) across `NativeCamera` to `src/native/`
+- [x] Add Kotlin and TypeScript unit tests for control clamping, bridge event/payload mapping, and `src/native/` wrappers
 
 ### Phase C — Photo Capture & MediaStore / EXIF Storage (`com.shutterly.media`)
 - [ ] Create `com.shutterly.media` repository interfaces & implementations (`MediaStoreMediaRepository`, `ExifMetadataPreserver`, thumbnail generator) so `camera/` saves captured media without leaking storage details
@@ -82,3 +82,4 @@ Promote the Milestone 0 diagnostic prototype into a reliable, production-grade n
 
 ## Deviations & Notes
 - **Phase A (`CameraPreviewContainerNativeComponent.ts`):** `aspectRatio` is typed as `string` in the Fabric Codegen native spec (`CameraPreviewContainerNativeComponent.ts`) while keeping the strict union `'full' | '4:3' | '16:9' | '1:1'` on `CameraPreviewContainer.tsx` and `PreviewLayoutMapper.kt`, because React Native C++ Codegen emits enum identifiers directly from string union literals (making `4:3` / `16:9` / `1:1` invalid C++ identifiers). The M0 diagnostic card in `App.tsx` retains `implementationMode="compatible"` for `borderRadius` clipping, while `CameraPreviewContainer` defaults to `performance`.
+- **Phase B (`NativeCamera.ts`, `ShutterlyCameraPreviewView.kt`):** Tap-to-focus accepts normalized `[0..1]` preview coordinates across `NativeCamera.focusAtPoint` and converts them to `PreviewView.meteringPointFactory` coordinates inside `ShutterlyCameraPreviewView` (falling back to `SurfaceOrientedMeteringPointFactory(1f, 1f)` when no preview view is attached). Bridge events (`onCameraStateChanged`, `onFocusStateChanged`, `onZoomChanged`) use React Native 0.89 `CodegenTypes.EventEmitter<T>` and a 50ms leading+trailing `EventThrottler`. String fields such as flash mode and focus/session states use `string` in `NativeCamera.ts` for Codegen safety and strict union types in `src/native/camera.ts`.
