@@ -7,6 +7,7 @@ import com.facebook.react.uimanager.ViewManagerDelegate
 import com.facebook.react.uimanager.annotations.ReactProp
 import com.facebook.react.viewmanagers.ShutterlyCameraPreviewManagerDelegate
 import com.facebook.react.viewmanagers.ShutterlyCameraPreviewManagerInterface
+import com.shutterly.camera.CameraSessionManager
 
 /** Fabric ViewManager exposing [ShutterlyCameraPreviewView] to React Native. */
 @ReactModule(name = ShutterlyCameraPreviewManager.REACT_CLASS)
@@ -22,7 +23,7 @@ class ShutterlyCameraPreviewManager :
   override fun getDelegate(): ViewManagerDelegate<ShutterlyCameraPreviewView> = delegate
 
   override fun createViewInstance(reactContext: ThemedReactContext): ShutterlyCameraPreviewView =
-      ShutterlyCameraPreviewView(reactContext)
+      ShutterlyCameraPreviewView(reactContext, CameraSessionManager.getInstance(reactContext))
 
   @ReactProp(name = "overlayLabel")
   override fun setOverlayLabel(view: ShutterlyCameraPreviewView, value: String?) {

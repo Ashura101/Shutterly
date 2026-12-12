@@ -7,12 +7,24 @@ import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.TextView
+import androidx.camera.view.PreviewView
+import com.shutterly.camera.CameraSessionManager
 
 /**
- * Minimal Fabric preview container used in Phase B to validate native view mounting and prop
- * updates before camera hardware binding in Phase C.
+ * Fabric preview container hosting a CameraX [PreviewView] wired to [CameraSessionManager] while
+ * retaining an optional status overlay label.
  */
-class ShutterlyCameraPreviewView(context: Context) : FrameLayout(context) {
+class ShutterlyCameraPreviewView(
+    context: Context,
+    private val sessionManager: CameraSessionManager? = null,
+) : FrameLayout(context) {
+
+  private val previewView =
+      PreviewView(context).apply {
+        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        scaleType = PreviewView.ScaleType.FILL_CENTER
+        visibility = View.GONE
+      }
 
   private val statusLabel =
       TextView(context).apply {
@@ -30,6 +42,14 @@ class ShutterlyCameraPreviewView(context: Context) : FrameLayout(context) {
         visibility = View.GONE
       }
 
+  private val measureAndLayout = Runnable {
+    measure(
+        MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+        MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY),
+    )
+    layout(left, top, right, bottom)
+  }
+
   var isPreviewActive: Boolean = false
     private set
 
@@ -42,10 +62,29 @@ class ShutterlyCameraPreviewView(context: Context) : FrameLayout(context) {
   init {
     setBackgroundColor(Color.parseColor("#0B0D10"))
     addView(
+        previewView,
+        LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
+    )
+    addView(
         statusLabel,
         LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
     )
     updateAccessibilityDescription()
+  }
+
+  override fun onAttachedToWindow() {
+    super.onAttachedToWindow()
+    sessionManager?.attachPreviewSurface(previewView.surfaceProvider)
+  }
+
+  override fun onDetachedFromWindow() {
+    sessionManager?.detachPreviewSurface(previewView.surfaceProvider)
+    super.onDetachedFromWindow()
+  }
+
+  override fun requestLayout() {
+    super.requestLayout()
+    post(measureAndLayout)
   }
 
   fun setOverlayLabel(label: String?) {
@@ -63,6 +102,10 @@ class ShutterlyCameraPreviewView(context: Context) : FrameLayout(context) {
 
   fun setPreviewActive(active: Boolean) {
     isPreviewActive = active
+    previewView.visibility = if (active) View.VISIBLE else View.GONE
+    if (active) {
+      sessionManager?.attachPreviewSurface(previewView.surfaceProvider)
+    }
     updateAccessibilityDescription()
   }
 
@@ -71,6 +114,12 @@ class ShutterlyCameraPreviewView(context: Context) : FrameLayout(context) {
         when (mode) {
           "contain" -> "contain"
           else -> DEFAULT_RESIZE_MODE
+        }
+    previewView.scaleType =
+        if (previewResizeMode == "contain") {
+          PreviewView.ScaleType.FIT_CENTER
+        } else {
+          PreviewView.ScaleType.FILL_CENTER
         }
   }
 
