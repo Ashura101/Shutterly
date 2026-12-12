@@ -2,6 +2,7 @@ import {
   addCameraStateListener,
   addFocusStateListener,
   addShutterListener,
+  addVideoRecordingListener,
   addZoomChangedListener,
   cancelCameraFocus,
   capturePhoto,
@@ -13,15 +14,20 @@ import {
   focusCameraAtPoint,
   getCameraCapabilities,
   getCameraPreferences,
+  getVideoRecordingStatus,
   isNativeCameraAvailable,
   normalizeCameraCapabilityMatrix,
+  pauseVideoRecording,
+  resumeVideoRecording,
   setCameraAspectRatio,
   setCameraExposureCompensation,
   setCameraFlashMode,
   setCameraLinearZoom,
   setCameraZoomRatio,
   startCameraPreview,
+  startVideoRecording,
   stopCameraPreview,
+  stopVideoRecording,
   updateCameraPreferences,
 } from '../camera';
 import { NativeBridgeUnavailableError } from '../diagnostics';
@@ -31,6 +37,7 @@ import type {
   FocusStateChangedEventPayload,
   ShutterEventPayload,
   Spec as NativeCameraSpec,
+  VideoRecordingEventPayload,
   ZoomChangedEventPayload,
 } from '../specs/NativeCamera';
 
@@ -217,6 +224,71 @@ function createFakeSpec(
     onFocusStateChanged: jest.fn().mockReturnValue({ remove: jest.fn() }),
     onZoomChanged: jest.fn().mockReturnValue({ remove: jest.fn() }),
     onShutter: jest.fn().mockReturnValue({ remove: jest.fn() }),
+    startRecording: jest.fn().mockResolvedValue({
+      state: 'starting',
+      cameraId: ' 0 ',
+      lensFacing: 'back',
+      isRecording: true,
+      isPaused: false,
+      hasAudio: false,
+      audioPermissionGranted: false,
+      mutedFallback: true,
+      elapsedDurationMs: 0,
+      bytesWritten: 0,
+    }),
+    pauseRecording: jest.fn().mockResolvedValue({
+      state: 'paused',
+      cameraId: '0',
+      lensFacing: 'BACK',
+      isRecording: true,
+      isPaused: true,
+      hasAudio: false,
+      audioPermissionGranted: false,
+      mutedFallback: true,
+      elapsedDurationMs: 1200.9,
+      bytesWritten: 400000,
+    }),
+    resumeRecording: jest.fn().mockResolvedValue({
+      state: 'recording',
+      cameraId: '0',
+      lensFacing: 'BACK',
+      isRecording: true,
+      isPaused: false,
+      hasAudio: false,
+      audioPermissionGranted: false,
+      mutedFallback: true,
+      elapsedDurationMs: 1250,
+      bytesWritten: 420000,
+    }),
+    stopRecording: jest.fn().mockResolvedValue({
+      mediaUri: 'content://media/external/video/media/77',
+      thumbnailUri: 'file:///cache/thumbnails/SHT_77_thumb.jpg',
+      thumbnailWidth: 360,
+      thumbnailHeight: 202,
+      displayName: ' SHT_77.mp4 ',
+      relativePath: 'Movies/Shutterly',
+      fileSizeBytes: 2500000,
+      width: 1920,
+      height: 1080,
+      durationMs: 3500.4,
+      hasAudio: false,
+      audioPermissionGranted: false,
+      mutedFallback: true,
+      recordedAtMs: 1765539679000,
+      cameraId: ' 0 ',
+      lensFacing: 'back',
+    }),
+    getRecordingStatus: jest.fn().mockResolvedValue({
+      state: 'idle',
+      isRecording: false,
+      isPaused: false,
+      hasAudio: false,
+      audioPermissionGranted: true,
+      mutedFallback: false,
+      elapsedDurationMs: -10,
+      bytesWritten: -5,
+    }),
+    onVideoRecordingEvent: jest.fn().mockReturnValue({ remove: jest.fn() }),
     getConstants: () => ({}),
     ...overrides,
   };
@@ -315,6 +387,24 @@ describe('NativeCamera TS wrapper', () => {
       NativeBridgeUnavailableError,
     );
     expect(() => addShutterListener(() => {}, null)).toThrow(
+      NativeBridgeUnavailableError,
+    );
+    await expect(startVideoRecording({}, null)).rejects.toThrow(
+      NativeBridgeUnavailableError,
+    );
+    await expect(pauseVideoRecording(null)).rejects.toThrow(
+      NativeBridgeUnavailableError,
+    );
+    await expect(resumeVideoRecording(null)).rejects.toThrow(
+      NativeBridgeUnavailableError,
+    );
+    await expect(stopVideoRecording(null)).rejects.toThrow(
+      NativeBridgeUnavailableError,
+    );
+    await expect(getVideoRecordingStatus(null)).rejects.toThrow(
+      NativeBridgeUnavailableError,
+    );
+    expect(() => addVideoRecordingListener(() => {}, null)).toThrow(
       NativeBridgeUnavailableError,
     );
   });
@@ -550,5 +640,89 @@ describe('NativeCamera TS wrapper', () => {
     });
     shutterSub.remove();
     expect(removeShutter).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts, pauses, resumes, stops video recording and normalizes VideoRecordingEvent telemetry', async () => {
+    let videoHandler:
+      | ((payload: VideoRecordingEventPayload) => void)
+      | undefined;
+    const removeVideoListener = jest.fn();
+    const fakeSpec = createFakeSpec({
+      onVideoRecordingEvent: jest.fn(cb => {
+        videoHandler = cb;
+        return { remove: removeVideoListener };
+      }),
+    });
+
+    const idleStatus = await getVideoRecordingStatus(fakeSpec);
+    expect(idleStatus.state).toBe('IDLE');
+    expect(idleStatus.elapsedDurationMs).toBe(0);
+    expect(idleStatus.bytesWritten).toBe(0);
+
+    const started = await startVideoRecording(
+      { enableAudio: true, rotationDegrees: 90.4 },
+      fakeSpec,
+    );
+    expect(fakeSpec.startRecording).toHaveBeenCalledWith({
+      enableAudio: true,
+      rotationDegrees: 90,
+    });
+    expect(started.state).toBe('STARTING');
+    expect(started.cameraId).toBe('0');
+    expect(started.lensFacing).toBe('BACK');
+    expect(started.mutedFallback).toBe(true);
+
+    const paused = await pauseVideoRecording(fakeSpec);
+    expect(paused.state).toBe('PAUSED');
+    expect(paused.isPaused).toBe(true);
+    expect(paused.elapsedDurationMs).toBe(1200);
+
+    const resumed = await resumeVideoRecording(fakeSpec);
+    expect(resumed.state).toBe('RECORDING');
+    expect(resumed.isPaused).toBe(false);
+
+    const result = await stopVideoRecording(fakeSpec);
+    expect(result.mediaUri).toBe('content://media/external/video/media/77');
+    expect(result.displayName).toBe('SHT_77.mp4');
+    expect(result.relativePath).toBe('Movies/Shutterly');
+    expect(result.durationMs).toBe(3500);
+    expect(result.cameraId).toBe('0');
+    expect(result.lensFacing).toBe('BACK');
+    expect(result.mutedFallback).toBe(true);
+
+    const onVideoEvent = jest.fn();
+    const videoSub = addVideoRecordingListener(onVideoEvent, fakeSpec);
+    videoHandler?.({
+      state: 'finalized',
+      cameraId: ' 0 ',
+      lensFacing: 'back',
+      isRecording: false,
+      isPaused: false,
+      hasAudio: false,
+      audioPermissionGranted: false,
+      mutedFallback: true,
+      elapsedDurationMs: 3500.7,
+      bytesWritten: 2500000,
+      outputUri: 'content://media/external/video/media/77',
+      thumbnailUri: 'file:///cache/thumbnails/SHT_77_thumb.jpg',
+      timestampMs: 800,
+    });
+    expect(onVideoEvent).toHaveBeenCalledWith({
+      state: 'FINALIZED',
+      cameraId: '0',
+      lensFacing: 'BACK',
+      isRecording: false,
+      isPaused: false,
+      hasAudio: false,
+      audioPermissionGranted: false,
+      mutedFallback: true,
+      elapsedDurationMs: 3500,
+      bytesWritten: 2500000,
+      outputUri: 'content://media/external/video/media/77',
+      thumbnailUri: 'file:///cache/thumbnails/SHT_77_thumb.jpg',
+      timestampMs: 800,
+    });
+    videoSub.remove();
+    expect(removeVideoListener).toHaveBeenCalledTimes(1);
   });
 });

@@ -23,13 +23,16 @@ import com.shutterly.media.ExifMetadataPreserver
 import com.shutterly.media.MediaRepository
 import com.shutterly.media.MediaStoreMediaRepository
 import com.shutterly.media.PhotoSaveRequest
+import com.shutterly.media.VideoSaveRequest
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +53,7 @@ data class CameraPreviewStatus(
     val hasAttachedSurface: Boolean,
     val hasBoundImageCapture: Boolean,
     val sessionState: String = if (isPreviewActive) "PREVIEWING" else "IDLE",
+    val hasBoundVideoCapture: Boolean = false,
 )
 
 /** Metadata returned after a single JPEG smoke-test capture succeeds. */
@@ -93,6 +97,10 @@ class CameraSessionManager internal constructor(
     private val jpegCropper: JpegAspectCropper = AndroidJpegAspectCropper(),
     private val displayRotationProvider: () -> Int = { resolveDefaultDisplayRotation(appContext) },
     private val wallClockMs: () -> Long = { System.currentTimeMillis() },
+    private val audioPermissionChecker: () -> Boolean = {
+      ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+          PackageManager.PERMISSION_GRANTED
+    },
 ) {
 
   private data class DesiredPreviewConfig(
@@ -100,13 +108,35 @@ class CameraSessionManager internal constructor(
       val cameraId: String?,
       val lensFacing: String,
       val aspectRatio: String,
+      val preferVideoOnFallback: Boolean = false,
   )
+
+  private class ActiveRecordingTracker(
+      val recordingId: Long,
+      val cameraId: String,
+      val lensFacing: String,
+      val stagingFile: File,
+      val recordedAtMs: Long,
+      val hasAudio: Boolean,
+      val audioPermissionGranted: Boolean,
+      val mutedFallback: Boolean,
+      val finalizeDeferred: CompletableDeferred<VideoRecordingResult> = CompletableDeferred(),
+  ) {
+    @Volatile var recordingHandle: ActiveVideoRecording? = null
+    @Volatile var state: CameraVideoRecordingState = CameraVideoRecordingState.STARTING
+    @Volatile var isPaused: Boolean = false
+    @Volatile var elapsedDurationMs: Long = 0L
+    @Volatile var bytesWritten: Long = 0L
+    val stopInvoked = AtomicBoolean(false)
+    val finalizeDispatched = AtomicBoolean(false)
+  }
 
   private val sessionMutex = Mutex()
   private val scope = CoroutineScope(SupervisorJob() + defaultDispatcher)
   private val latestRequestId = AtomicLong(0L)
   private val latestZoomRequestId = AtomicLong(0L)
   private val latestFocusRequestId = AtomicLong(0L)
+  private val latestRecordingId = AtomicLong(0L)
   private val eventListeners = CopyOnWriteArraySet<CameraSessionEventListener>()
 
   private val cameraStateThrottler =
@@ -166,6 +196,23 @@ class CameraSessionManager internal constructor(
         eventListeners.forEach { it.onZoomChanged(event) }
       }
 
+  private val videoEventThrottler =
+      EventThrottler<VideoRecordingEvent>(
+          scope = scope,
+          minIntervalMs = eventThrottleMs,
+          clockMs = clockMs,
+          areEquivalent = { a, b ->
+            a.state == b.state &&
+                a.cameraId == b.cameraId &&
+                a.isRecording == b.isRecording &&
+                a.isPaused == b.isPaused &&
+                a.elapsedDurationMs == b.elapsedDurationMs &&
+                a.bytesWritten == b.bytesWritten
+          },
+      ) { event ->
+        eventListeners.forEach { it.onVideoRecordingEvent(event) }
+      }
+
   private val stateMachine =
       CameraSessionStateMachine(
           onStateChanged = { state -> submitCameraStateEvent(state) },
@@ -174,6 +221,8 @@ class CameraSessionManager internal constructor(
   val sessionState: StateFlow<CameraSessionState> = stateMachine.state
 
   @Volatile private var activeSession: BoundCameraSession? = null
+  @Volatile private var activeRecording: ActiveRecordingTracker? = null
+  @Volatile private var lastVideoRecordingStatus: VideoRecordingStatus? = null
   @Volatile private var surfaceProvider: Preview.SurfaceProvider? = null
   @Volatile private var meteringPointSource: PreviewMeteringPointSource? = null
   @Volatile private var activeCameraId: String? = null
@@ -246,10 +295,13 @@ class CameraSessionManager internal constructor(
 
   fun hasCameraPermission(): Boolean = permissionChecker()
 
+  fun hasAudioPermission(): Boolean = audioPermissionChecker()
+
   fun getStatus(): CameraPreviewStatus {
     val state = stateMachine.current
+    val session = activeSession
     val previewActive =
-        activeSession != null &&
+        session != null &&
             (state is CameraSessionState.Previewing ||
                 state is CameraSessionState.Capturing ||
                 state is CameraSessionState.Recording)
@@ -258,21 +310,23 @@ class CameraSessionManager internal constructor(
         activeCameraId = activeCameraId,
         lensFacing = activeLensFacing,
         hasAttachedSurface = surfaceProvider != null,
-        hasBoundImageCapture = activeSession != null,
+        hasBoundImageCapture = session?.hasBoundImageCapture == true,
         sessionState = state.stateName,
+        hasBoundVideoCapture = session?.hasBoundVideoCapture == true,
     )
   }
 
   /**
-   * Binds CameraX Preview and ImageCapture to [lifecycleOwner] for the requested [cameraId] or
-   * [lensFacing] (`BACK` / `FRONT`). Rapid consecutive calls coalesce to the latest request so
-   * stale bindings are skipped cleanly.
+   * Binds CameraX Preview, ImageCapture, and VideoCapture to [lifecycleOwner] for the requested
+   * [cameraId] or [lensFacing] (`BACK` / `FRONT`). Rapid consecutive calls coalesce to the latest
+   * request so stale bindings are skipped cleanly.
    */
   suspend fun startPreview(
       lifecycleOwner: LifecycleOwner,
       cameraId: String? = null,
       lensFacing: String = "BACK",
       aspectRatio: String = currentAspectRatio,
+      preferVideo: Boolean = false,
   ): CameraPreviewStatus {
     if (!hasCameraPermission()) {
       stateMachine.tryTransitionTo(
@@ -288,6 +342,8 @@ class CameraSessionManager internal constructor(
       )
     }
 
+    stopActiveRecordingIfAny()
+
     val normalizedFacing = if (lensFacing.equals("FRONT", ignoreCase = true)) "FRONT" else "BACK"
     val normalizedRatio = normalizeAspectRatio(aspectRatio)
     val config =
@@ -296,6 +352,7 @@ class CameraSessionManager internal constructor(
             cameraId = cameraId?.trim()?.takeIf(String::isNotEmpty),
             lensFacing = normalizedFacing,
             aspectRatio = normalizedRatio,
+            preferVideoOnFallback = preferVideo,
         )
 
     val requestId = latestRequestId.incrementAndGet()
@@ -317,6 +374,7 @@ class CameraSessionManager internal constructor(
   suspend fun stopPreview(): CameraPreviewStatus {
     latestRequestId.incrementAndGet()
     cancelRecoveryJob()
+    stopActiveRecordingIfAny()
     desiredConfig = null
     wasStoppedInBackground = false
     lastClosedInBackground = false
@@ -330,6 +388,9 @@ class CameraSessionManager internal constructor(
         activeSession?.setSurfaceProvider(null)
         backend.unbindAll()
         activeSession = null
+        activeRecording = null
+        lastVideoRecordingStatus = null
+        videoEventThrottler.reset()
         activeCameraId = null
         activeLensFacing = null
         currentZoomRatio = 1.0f
@@ -653,6 +714,9 @@ class CameraSessionManager internal constructor(
   suspend fun setAspectRatio(aspectRatio: String): CameraPreviewStatus {
     val normalizedRatio = normalizeAspectRatio(aspectRatio)
     return sessionMutex.withLock {
+      if (activeRecording != null || stateMachine.current is CameraSessionState.Recording) {
+        throw CameraSessionException("Cannot change aspect ratio while video recording is active.")
+      }
       val previousRatio = currentAspectRatio
       currentAspectRatio = normalizedRatio
       val existingConfig = desiredConfig
@@ -670,38 +734,7 @@ class CameraSessionManager internal constructor(
         return@withLock getStatus()
       }
 
-      val preservedFlash = currentFlashMode
-      val preservedExposure = currentExposureIndex
-      val preservedZoom = currentZoomRatio
-      val requestId = latestRequestId.incrementAndGet()
-      val status =
-          bindDesiredConfigLocked(
-              config = updatedConfig,
-              requestId = requestId,
-              isRecovery = false,
-          )
-      val reboundSession = activeSession
-      if (reboundSession != null) {
-        val resolvedId = activeCameraId ?: reboundSession.resolvedCameraId ?: "unknown"
-        val range = resolveZoomRange(resolvedId, reboundSession)
-        val clampedZoom = preservedZoom.coerceIn(range.min, range.max)
-        if (kotlin.math.abs(clampedZoom - currentZoomRatio) > 0.01f) {
-          runCatching {
-            reboundSession.setZoomRatio(clampedZoom)
-            currentZoomRatio = clampedZoom
-          }
-        }
-        if (preservedFlash != CameraFlashMode.OFF) {
-          runCatching { applyFlashMode(reboundSession, resolvedId, preservedFlash) }
-        }
-        if (preservedExposure != 0) {
-          runCatching {
-            val appliedEv = reboundSession.setExposureCompensationIndex(preservedExposure)
-            currentExposureIndex = appliedEv
-          }
-        }
-      }
-      status
+      rebindPreservingControlsLocked(updatedConfig)
     }
   }
 
@@ -720,11 +753,27 @@ class CameraSessionManager internal constructor(
               "CAMERA permission must be granted before capturing a photo.",
           )
         }
-        val session =
+        if (activeRecording != null || stateMachine.current is CameraSessionState.Recording) {
+          throw CameraSessionException("Cannot capture photo while video recording is active.")
+        }
+        var session =
             activeSession
                 ?: throw CameraSessionException(
                     "Camera preview must be active before capturing a photo.",
                 )
+        if (!session.hasBoundImageCapture) {
+          val config =
+              desiredConfig
+                  ?: throw CameraSessionException("Camera configuration is unavailable for rebind.")
+          val photoConfig = config.copy(preferVideoOnFallback = false)
+          desiredConfig = photoConfig
+          rebindPreservingControlsLocked(photoConfig)
+          session =
+              activeSession?.takeIf { it.hasBoundImageCapture }
+                  ?: throw CameraSessionException(
+                      "ImageCapture is not supported on the active camera.",
+                  )
+        }
         val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
         val lensFacing = activeLensFacing ?: "BACK"
         val effectiveAspectRatio = normalizeAspectRatio(options.aspectRatio ?: currentAspectRatio)
@@ -915,6 +964,605 @@ class CameraSessionManager internal constructor(
         }
       }
 
+  /** Returns the current or most recently finalized video recording status. */
+  fun getRecordingStatus(): VideoRecordingStatus {
+    val tracker = activeRecording
+    if (tracker != null) {
+      return buildRecordingStatus(tracker)
+    }
+    return lastVideoRecordingStatus
+        ?: VideoRecordingStatus(
+            state = CameraVideoRecordingState.IDLE,
+            cameraId = activeCameraId,
+            lensFacing = activeLensFacing,
+            isRecording = false,
+            isPaused = false,
+            hasAudio = false,
+            audioPermissionGranted = hasAudioPermission(),
+            mutedFallback = false,
+            elapsedDurationMs = 0L,
+            bytesWritten = 0L,
+        )
+  }
+
+  /**
+   * Starts MP4 video recording on the active preview session, rebinding into video-priority
+   * fallback mode if the active lens could not bind ImageCapture + VideoCapture simultaneously.
+   * Gracefully falls back to silent video when `RECORD_AUDIO` permission is denied.
+   */
+  suspend fun startRecording(
+      options: StartVideoRecordingOptions = StartVideoRecordingOptions(),
+  ): VideoRecordingStatus =
+      sessionMutex.withLock {
+        if (!hasCameraPermission()) {
+          throw CameraPermissionException(
+              "CAMERA permission must be granted before recording video.",
+          )
+        }
+        if (activeRecording != null || stateMachine.current is CameraSessionState.Recording) {
+          throw CameraSessionException("Video recording is already in progress.")
+        }
+        if (stateMachine.current is CameraSessionState.Capturing) {
+          throw CameraSessionException("Cannot start video recording while capturing a photo.")
+        }
+        var session =
+            activeSession
+                ?: throw CameraSessionException(
+                    "Camera preview must be active before recording video.",
+                )
+        if (!session.hasBoundVideoCapture) {
+          val config =
+              desiredConfig
+                  ?: throw CameraSessionException("Camera configuration is unavailable for video bind.")
+          val videoConfig = config.copy(preferVideoOnFallback = true)
+          desiredConfig = videoConfig
+          rebindPreservingControlsLocked(videoConfig)
+          session =
+              activeSession?.takeIf { it.hasBoundVideoCapture }
+                  ?: throw CameraSessionException(
+                      "VideoCapture is not supported on the active camera.",
+                  )
+        }
+
+        val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
+        val lensFacing = activeLensFacing ?: "BACK"
+        val audioPermitted = hasAudioPermission()
+        val withAudio = options.enableAudio && audioPermitted
+        val mutedFallback = options.enableAudio && !audioPermitted
+        if (mutedFallback) {
+          Log.w(
+              TAG,
+              "RECORD_AUDIO permission denied; falling back to silent video recording on cameraId=$cameraId",
+          )
+        }
+
+        val surfaceRotation =
+            if (options.rotationDegrees != null) {
+              degreesToSurfaceRotation(options.rotationDegrees)
+            } else {
+              displayRotationProvider()
+            }
+        session.setVideoTargetRotation(surfaceRotation)
+
+        val stagingDir = File(appContext.cacheDir, STAGING_VIDEO_DIR).apply { mkdirs() }
+        val recordedAtMs = wallClockMs()
+        val stagingFile = File(stagingDir, "shutterly_video_${recordedAtMs}.mp4")
+        val tracker =
+            ActiveRecordingTracker(
+                recordingId = latestRecordingId.incrementAndGet(),
+                cameraId = cameraId,
+                lensFacing = lensFacing,
+                stagingFile = stagingFile,
+                recordedAtMs = recordedAtMs,
+                hasAudio = withAudio,
+                audioPermissionGranted = audioPermitted,
+                mutedFallback = mutedFallback,
+            )
+
+        videoEventThrottler.reset()
+        activeRecording = tracker
+        lastVideoRecordingStatus = buildRecordingStatus(tracker)
+        if (stateMachine.current is CameraSessionState.Previewing) {
+          stateMachine.tryTransitionTo(
+              CameraSessionState.Recording(cameraId, lensFacing, isPaused = false),
+          )
+        }
+        emitImmediateVideoEvent(buildRecordingEvent(tracker))
+
+        try {
+          val handle =
+              session.startVideoRecording(
+                  outputFile = stagingFile,
+                  withAudioEnabled = withAudio,
+              ) { hwEvent ->
+                handleVideoHardwareEvent(tracker, hwEvent)
+              }
+          tracker.recordingHandle = handle
+        } catch (t: Throwable) {
+          activeRecording = null
+          stagingFile.delete()
+          if (stateMachine.current is CameraSessionState.Recording) {
+            if (activeSession === session) {
+              stateMachine.tryTransitionTo(CameraSessionState.Previewing(cameraId, lensFacing))
+            } else {
+              stateMachine.tryTransitionTo(
+                  CameraSessionState.Error(
+                      code = CameraErrorCode.RECOVERABLE_ERROR,
+                      message = t.message ?: "Failed to start video recording",
+                      recoverable = true,
+                      cameraId = cameraId,
+                  ),
+              )
+            }
+          }
+          val errorStatus =
+              VideoRecordingStatus(
+                  state = CameraVideoRecordingState.ERROR,
+                  cameraId = cameraId,
+                  lensFacing = lensFacing,
+                  isRecording = false,
+                  isPaused = false,
+                  hasAudio = withAudio,
+                  audioPermissionGranted = audioPermitted,
+                  mutedFallback = mutedFallback,
+                  elapsedDurationMs = 0L,
+                  bytesWritten = 0L,
+                  errorCode = VIDEO_ERROR_START_FAILED,
+                  errorMessage = t.message ?: "Failed to start video recording",
+              )
+          lastVideoRecordingStatus = errorStatus
+          emitImmediateVideoEvent(
+              VideoRecordingEvent(
+                  state = CameraVideoRecordingState.ERROR,
+                  cameraId = cameraId,
+                  lensFacing = lensFacing,
+                  isRecording = false,
+                  isPaused = false,
+                  hasAudio = withAudio,
+                  audioPermissionGranted = audioPermitted,
+                  mutedFallback = mutedFallback,
+                  elapsedDurationMs = 0L,
+                  bytesWritten = 0L,
+                  errorCode = VIDEO_ERROR_START_FAILED,
+                  errorMessage = errorStatus.errorMessage,
+                  timestampMs = clockMs(),
+              ),
+          )
+          tracker.finalizeDeferred.completeExceptionally(t)
+          throw t
+        }
+
+        buildRecordingStatus(tracker)
+      }
+
+  /** Pauses the active video recording. Idempotent if already paused. */
+  suspend fun pauseRecording(): VideoRecordingStatus {
+    val tracker =
+        activeRecording
+            ?: throw CameraSessionException("No active video recording to pause.")
+    if (tracker.state == CameraVideoRecordingState.FINALIZING ||
+        tracker.state == CameraVideoRecordingState.FINALIZED) {
+      throw CameraSessionException("Cannot pause video recording while finalizing.")
+    }
+    if (!tracker.isPaused) {
+      tracker.recordingHandle?.pause()
+      tracker.isPaused = true
+      tracker.state = CameraVideoRecordingState.PAUSED
+      lastVideoRecordingStatus = buildRecordingStatus(tracker)
+      if (stateMachine.current is CameraSessionState.Recording) {
+        stateMachine.tryTransitionTo(
+            CameraSessionState.Recording(tracker.cameraId, tracker.lensFacing, isPaused = true),
+        )
+      }
+      emitImmediateVideoEvent(buildRecordingEvent(tracker))
+    }
+    return buildRecordingStatus(tracker)
+  }
+
+  /** Resumes a paused video recording. Idempotent if already recording. */
+  suspend fun resumeRecording(): VideoRecordingStatus {
+    val tracker =
+        activeRecording
+            ?: throw CameraSessionException("No active video recording to resume.")
+    if (tracker.state == CameraVideoRecordingState.FINALIZING ||
+        tracker.state == CameraVideoRecordingState.FINALIZED) {
+      throw CameraSessionException("Cannot resume video recording while finalizing.")
+    }
+    if (tracker.isPaused) {
+      tracker.recordingHandle?.resume()
+      tracker.isPaused = false
+      tracker.state = CameraVideoRecordingState.RECORDING
+      lastVideoRecordingStatus = buildRecordingStatus(tracker)
+      if (stateMachine.current is CameraSessionState.Recording) {
+        stateMachine.tryTransitionTo(
+            CameraSessionState.Recording(tracker.cameraId, tracker.lensFacing, isPaused = false),
+        )
+      }
+      emitImmediateVideoEvent(buildRecordingEvent(tracker))
+    }
+    return buildRecordingStatus(tracker)
+  }
+
+  /** Stops the active video recording and awaits final MP4 persistence into `Movies/Shutterly`. */
+  suspend fun stopRecording(): VideoRecordingResult {
+    val tracker =
+        activeRecording
+            ?: throw CameraSessionException("No active video recording to stop.")
+    if (tracker.stopInvoked.compareAndSet(false, true)) {
+      if (tracker.state != CameraVideoRecordingState.FINALIZED &&
+          tracker.state != CameraVideoRecordingState.ERROR) {
+        tracker.state = CameraVideoRecordingState.FINALIZING
+        tracker.isPaused = false
+        lastVideoRecordingStatus = buildRecordingStatus(tracker)
+        emitImmediateVideoEvent(buildRecordingEvent(tracker))
+      }
+      tracker.recordingHandle?.stop()
+    }
+    return tracker.finalizeDeferred.await()
+  }
+
+  private suspend fun stopActiveRecordingIfAny() {
+    val tracker = activeRecording ?: return
+    runCatching {
+      if (tracker.stopInvoked.compareAndSet(false, true)) {
+        tracker.state = CameraVideoRecordingState.FINALIZING
+        tracker.recordingHandle?.stop()
+      }
+      tracker.finalizeDeferred.await()
+    }
+  }
+
+  private fun handleVideoHardwareEvent(
+      tracker: ActiveRecordingTracker,
+      hwEvent: VideoRecordHardwareEvent,
+  ) {
+    if (activeRecording !== tracker && hwEvent !is VideoRecordHardwareEvent.Finalized) {
+      return
+    }
+    when (hwEvent) {
+      is VideoRecordHardwareEvent.Started -> {
+        tracker.elapsedDurationMs = hwEvent.elapsedDurationMs
+        tracker.bytesWritten = hwEvent.bytesWritten
+        if (tracker.state != CameraVideoRecordingState.FINALIZING) {
+          tracker.state = CameraVideoRecordingState.RECORDING
+          tracker.isPaused = false
+          lastVideoRecordingStatus = buildRecordingStatus(tracker)
+          emitImmediateVideoEvent(buildRecordingEvent(tracker))
+        }
+      }
+      is VideoRecordHardwareEvent.Status -> {
+        tracker.elapsedDurationMs = hwEvent.elapsedDurationMs
+        tracker.bytesWritten = hwEvent.bytesWritten
+        if (tracker.state == CameraVideoRecordingState.STARTING) {
+          tracker.state = CameraVideoRecordingState.RECORDING
+        }
+        if (tracker.state == CameraVideoRecordingState.RECORDING ||
+            tracker.state == CameraVideoRecordingState.PAUSED) {
+          lastVideoRecordingStatus = buildRecordingStatus(tracker)
+          videoEventThrottler.submit(buildRecordingEvent(tracker))
+        }
+      }
+      is VideoRecordHardwareEvent.Paused -> {
+        tracker.elapsedDurationMs = hwEvent.elapsedDurationMs
+        tracker.bytesWritten = hwEvent.bytesWritten
+        if (tracker.state != CameraVideoRecordingState.FINALIZING) {
+          tracker.state = CameraVideoRecordingState.PAUSED
+          tracker.isPaused = true
+          lastVideoRecordingStatus = buildRecordingStatus(tracker)
+          if (stateMachine.current is CameraSessionState.Recording) {
+            stateMachine.tryTransitionTo(
+                CameraSessionState.Recording(
+                    tracker.cameraId,
+                    tracker.lensFacing,
+                    isPaused = true,
+                ),
+            )
+          }
+          emitImmediateVideoEvent(buildRecordingEvent(tracker))
+        }
+      }
+      is VideoRecordHardwareEvent.Resumed -> {
+        tracker.elapsedDurationMs = hwEvent.elapsedDurationMs
+        tracker.bytesWritten = hwEvent.bytesWritten
+        if (tracker.state != CameraVideoRecordingState.FINALIZING) {
+          tracker.state = CameraVideoRecordingState.RECORDING
+          tracker.isPaused = false
+          lastVideoRecordingStatus = buildRecordingStatus(tracker)
+          if (stateMachine.current is CameraSessionState.Recording) {
+            stateMachine.tryTransitionTo(
+                CameraSessionState.Recording(
+                    tracker.cameraId,
+                    tracker.lensFacing,
+                    isPaused = false,
+                ),
+            )
+          }
+          emitImmediateVideoEvent(buildRecordingEvent(tracker))
+        }
+      }
+      is VideoRecordHardwareEvent.Finalized -> {
+        if (!tracker.finalizeDispatched.compareAndSet(false, true)) {
+          return
+        }
+        tracker.elapsedDurationMs = hwEvent.elapsedDurationMs
+        tracker.bytesWritten = hwEvent.bytesWritten
+        scope.launch {
+          finalizeVideoRecording(tracker, hwEvent)
+        }
+      }
+    }
+  }
+
+  private suspend fun finalizeVideoRecording(
+      tracker: ActiveRecordingTracker,
+      hwEvent: VideoRecordHardwareEvent.Finalized,
+  ) {
+    try {
+      if (hwEvent.hasError) {
+        val code = mapVideoFinalizeErrorCode(hwEvent.errorCode)
+        val message = hwEvent.errorMessage ?: "Video recording failed (code=${hwEvent.errorCode})"
+        val errorStatus =
+            VideoRecordingStatus(
+                state = CameraVideoRecordingState.ERROR,
+                cameraId = tracker.cameraId,
+                lensFacing = tracker.lensFacing,
+                isRecording = false,
+                isPaused = false,
+                hasAudio = tracker.hasAudio,
+                audioPermissionGranted = tracker.audioPermissionGranted,
+                mutedFallback = tracker.mutedFallback,
+                elapsedDurationMs = hwEvent.elapsedDurationMs,
+                bytesWritten = hwEvent.bytesWritten,
+                errorCode = code,
+                errorMessage = message,
+            )
+        clearActiveRecordingAndRestorePreview(tracker, errorStatus)
+        emitImmediateVideoEvent(
+            VideoRecordingEvent(
+                state = CameraVideoRecordingState.ERROR,
+                cameraId = tracker.cameraId,
+                lensFacing = tracker.lensFacing,
+                isRecording = false,
+                isPaused = false,
+                hasAudio = tracker.hasAudio,
+                audioPermissionGranted = tracker.audioPermissionGranted,
+                mutedFallback = tracker.mutedFallback,
+                elapsedDurationMs = hwEvent.elapsedDurationMs,
+                bytesWritten = hwEvent.bytesWritten,
+                errorCode = code,
+                errorMessage = message,
+                timestampMs = clockMs(),
+            ),
+        )
+        tracker.finalizeDeferred.completeExceptionally(CameraSessionException(message))
+        return
+      }
+
+      val saved =
+          mediaRepository.saveRecordedVideo(
+              VideoSaveRequest(
+                  sourceFile = hwEvent.outputFile,
+                  recordedAtMs = tracker.recordedAtMs,
+                  durationMs = hwEvent.elapsedDurationMs,
+                  hasAudio = tracker.hasAudio,
+              ),
+          )
+      val result =
+          VideoRecordingResult(
+              mediaUri = saved.mediaUri,
+              thumbnailUri = saved.thumbnailUri,
+              thumbnailWidth = saved.thumbnailWidth,
+              thumbnailHeight = saved.thumbnailHeight,
+              displayName = saved.displayName,
+              relativePath = saved.relativePath,
+              fileSizeBytes = saved.fileSizeBytes,
+              width = saved.width,
+              height = saved.height,
+              durationMs = if (saved.durationMs > 0L) saved.durationMs else hwEvent.elapsedDurationMs,
+              hasAudio = saved.hasAudio,
+              audioPermissionGranted = tracker.audioPermissionGranted,
+              mutedFallback = tracker.mutedFallback,
+              recordedAtMs = saved.recordedAtMs,
+              cameraId = tracker.cameraId,
+              lensFacing = tracker.lensFacing,
+          )
+      val finalizedStatus =
+          VideoRecordingStatus(
+              state = CameraVideoRecordingState.FINALIZED,
+              cameraId = tracker.cameraId,
+              lensFacing = tracker.lensFacing,
+              isRecording = false,
+              isPaused = false,
+              hasAudio = result.hasAudio,
+              audioPermissionGranted = result.audioPermissionGranted,
+              mutedFallback = result.mutedFallback,
+              elapsedDurationMs = result.durationMs,
+              bytesWritten = result.fileSizeBytes,
+              outputUri = result.mediaUri,
+          )
+      clearActiveRecordingAndRestorePreview(tracker, finalizedStatus)
+      emitImmediateVideoEvent(
+          VideoRecordingEvent(
+              state = CameraVideoRecordingState.FINALIZED,
+              cameraId = tracker.cameraId,
+              lensFacing = tracker.lensFacing,
+              isRecording = false,
+              isPaused = false,
+              hasAudio = result.hasAudio,
+              audioPermissionGranted = result.audioPermissionGranted,
+              mutedFallback = result.mutedFallback,
+              elapsedDurationMs = result.durationMs,
+              bytesWritten = result.fileSizeBytes,
+              outputUri = result.mediaUri,
+              thumbnailUri = result.thumbnailUri,
+              timestampMs = clockMs(),
+          ),
+      )
+      Log.i(
+          TAG,
+          "Video saved to MediaStore: uri=${result.mediaUri} ${result.width}x${result.height} " +
+              "durationMs=${result.durationMs} hasAudio=${result.hasAudio}",
+      )
+      tracker.finalizeDeferred.complete(result)
+    } catch (t: Throwable) {
+      val errorStatus =
+          VideoRecordingStatus(
+              state = CameraVideoRecordingState.ERROR,
+              cameraId = tracker.cameraId,
+              lensFacing = tracker.lensFacing,
+              isRecording = false,
+              isPaused = false,
+              hasAudio = tracker.hasAudio,
+              audioPermissionGranted = tracker.audioPermissionGranted,
+              mutedFallback = tracker.mutedFallback,
+              elapsedDurationMs = hwEvent.elapsedDurationMs,
+              bytesWritten = hwEvent.bytesWritten,
+              errorCode = VIDEO_ERROR_STORAGE_FAILED,
+              errorMessage = t.message ?: "Failed to save recorded MP4 video",
+          )
+      clearActiveRecordingAndRestorePreview(tracker, errorStatus)
+      emitImmediateVideoEvent(
+          VideoRecordingEvent(
+              state = CameraVideoRecordingState.ERROR,
+              cameraId = tracker.cameraId,
+              lensFacing = tracker.lensFacing,
+              isRecording = false,
+              isPaused = false,
+              hasAudio = tracker.hasAudio,
+              audioPermissionGranted = tracker.audioPermissionGranted,
+              mutedFallback = tracker.mutedFallback,
+              elapsedDurationMs = hwEvent.elapsedDurationMs,
+              bytesWritten = hwEvent.bytesWritten,
+              errorCode = VIDEO_ERROR_STORAGE_FAILED,
+              errorMessage = errorStatus.errorMessage,
+              timestampMs = clockMs(),
+          ),
+      )
+      tracker.finalizeDeferred.completeExceptionally(t)
+    } finally {
+      tracker.stagingFile.delete()
+      hwEvent.outputFile.delete()
+    }
+  }
+
+  private fun clearActiveRecordingAndRestorePreview(
+      tracker: ActiveRecordingTracker,
+      nextStatus: VideoRecordingStatus,
+  ) {
+    if (activeRecording === tracker) {
+      activeRecording = null
+    }
+    lastVideoRecordingStatus = nextStatus
+    if (stateMachine.current is CameraSessionState.Recording) {
+      if (activeSession != null) {
+        stateMachine.tryTransitionTo(
+            CameraSessionState.Previewing(tracker.cameraId, tracker.lensFacing),
+        )
+      } else {
+        stateMachine.tryTransitionTo(
+            CameraSessionState.Error(
+                code = CameraErrorCode.RECOVERABLE_ERROR,
+                message = nextStatus.errorMessage ?: "Recording ended without active session",
+                recoverable = true,
+                cameraId = tracker.cameraId,
+            ),
+        )
+      }
+    }
+  }
+
+  private fun emitImmediateVideoEvent(event: VideoRecordingEvent) {
+    videoEventThrottler.reset()
+    eventListeners.forEach { it.onVideoRecordingEvent(event) }
+  }
+
+  private fun buildRecordingStatus(tracker: ActiveRecordingTracker): VideoRecordingStatus =
+      VideoRecordingStatus(
+          state = tracker.state,
+          cameraId = tracker.cameraId,
+          lensFacing = tracker.lensFacing,
+          isRecording =
+              tracker.state == CameraVideoRecordingState.STARTING ||
+                  tracker.state == CameraVideoRecordingState.RECORDING ||
+                  tracker.state == CameraVideoRecordingState.PAUSED,
+          isPaused = tracker.isPaused,
+          hasAudio = tracker.hasAudio,
+          audioPermissionGranted = tracker.audioPermissionGranted,
+          mutedFallback = tracker.mutedFallback,
+          elapsedDurationMs = tracker.elapsedDurationMs,
+          bytesWritten = tracker.bytesWritten,
+      )
+
+  private fun buildRecordingEvent(tracker: ActiveRecordingTracker): VideoRecordingEvent =
+      VideoRecordingEvent(
+          state = tracker.state,
+          cameraId = tracker.cameraId,
+          lensFacing = tracker.lensFacing,
+          isRecording =
+              tracker.state == CameraVideoRecordingState.STARTING ||
+                  tracker.state == CameraVideoRecordingState.RECORDING ||
+                  tracker.state == CameraVideoRecordingState.PAUSED,
+          isPaused = tracker.isPaused,
+          hasAudio = tracker.hasAudio,
+          audioPermissionGranted = tracker.audioPermissionGranted,
+          mutedFallback = tracker.mutedFallback,
+          elapsedDurationMs = tracker.elapsedDurationMs,
+          bytesWritten = tracker.bytesWritten,
+          timestampMs = clockMs(),
+      )
+
+  private fun mapVideoFinalizeErrorCode(errorCode: Int): String =
+      when (errorCode) {
+        1 -> "ERROR_UNKNOWN"
+        2 -> "ERROR_FILE_SIZE_LIMIT_REACHED"
+        3 -> "ERROR_INSUFFICIENT_STORAGE"
+        4 -> "ERROR_SOURCE_INACTIVE"
+        5 -> "ERROR_INVALID_OUTPUT_OPTIONS"
+        6 -> "ERROR_ENCODING_FAILED"
+        7 -> "ERROR_RECORDER_ERROR"
+        8 -> "ERROR_NO_VALID_DATA"
+        9 -> "ERROR_DURATION_LIMIT_REACHED"
+        10 -> "ERROR_RECORDING_GARBAGE_COLLECTED"
+        else -> "ERROR_VIDEO_$errorCode"
+      }
+
+  private suspend fun rebindPreservingControlsLocked(
+      config: DesiredPreviewConfig,
+  ): CameraPreviewStatus {
+    val preservedFlash = currentFlashMode
+    val preservedExposure = currentExposureIndex
+    val preservedZoom = currentZoomRatio
+    val requestId = latestRequestId.incrementAndGet()
+    val status =
+        bindDesiredConfigLocked(
+            config = config,
+            requestId = requestId,
+            isRecovery = false,
+        )
+    val reboundSession = activeSession
+    if (reboundSession != null) {
+      val resolvedId = activeCameraId ?: reboundSession.resolvedCameraId ?: "unknown"
+      val range = resolveZoomRange(resolvedId, reboundSession)
+      val clampedZoom = preservedZoom.coerceIn(range.min, range.max)
+      if (kotlin.math.abs(clampedZoom - currentZoomRatio) > 0.01f) {
+        runCatching {
+          reboundSession.setZoomRatio(clampedZoom)
+          currentZoomRatio = clampedZoom
+        }
+      }
+      if (preservedFlash != CameraFlashMode.OFF) {
+        runCatching { applyFlashMode(reboundSession, resolvedId, preservedFlash) }
+      }
+      if (preservedExposure != 0) {
+        runCatching {
+          val appliedEv = reboundSession.setExposureCompensationIndex(preservedExposure)
+          currentExposureIndex = appliedEv
+        }
+      }
+    }
+    return status
+  }
+
   private suspend fun bindDesiredConfigLocked(
       config: DesiredPreviewConfig,
       requestId: Long,
@@ -965,6 +1613,7 @@ class CameraSessionManager internal constructor(
                 lensFacing = config.lensFacing,
                 aspectRatio = config.aspectRatio,
                 surfaceProvider = surfaceProvider,
+                preferVideoOnFallback = config.preferVideoOnFallback,
             )
           } catch (t: Throwable) {
             if (requestId != latestRequestId.get()) {
@@ -1266,6 +1915,16 @@ class CameraSessionManager internal constructor(
     detachCameraStateObserver()
     detachZoomStateObserver()
     detachLifecycleObserver()
+    activeRecording?.let { tracker ->
+      tracker.recordingHandle?.stop()
+      tracker.finalizeDeferred.completeExceptionally(
+          CameraSessionException("Camera lifecycle destroyed during video recording."),
+      )
+      tracker.stagingFile.delete()
+    }
+    activeRecording = null
+    lastVideoRecordingStatus = null
+    videoEventThrottler.reset()
     activeSession = null
     activeCameraId = null
     activeLensFacing = null
@@ -1369,6 +2028,7 @@ class CameraSessionManager internal constructor(
           is CameraSessionState.Error -> activeLensFacing
           CameraSessionState.Idle -> null
         }
+    val session = activeSession
     val event =
         CameraStateChangedEvent(
             sessionState = state.stateName,
@@ -1376,7 +2036,8 @@ class CameraSessionManager internal constructor(
             activeCameraId = cameraId,
             lensFacing = facing,
             hasAttachedSurface = surfaceProvider != null,
-            hasBoundImageCapture = activeSession != null,
+            hasBoundImageCapture = session?.hasBoundImageCapture == true,
+            hasBoundVideoCapture = session?.hasBoundVideoCapture == true,
             errorCode = (state as? CameraSessionState.Error)?.code?.name,
             errorMessage =
                 when (state) {
@@ -1505,6 +2166,9 @@ class CameraSessionManager internal constructor(
     private const val TAG = "ShutterlyCameraSession"
     private const val SMOKE_CAPTURE_DIR = "smoke_captures"
     private const val STAGING_CAPTURE_DIR = "staging_captures"
+    private const val STAGING_VIDEO_DIR = "staging_videos"
+    private const val VIDEO_ERROR_START_FAILED = "ERROR_VIDEO_START_FAILED"
+    private const val VIDEO_ERROR_STORAGE_FAILED = "ERROR_VIDEO_STORAGE_FAILED"
     private const val DEFAULT_EVENT_THROTTLE_MS = 50L
     private const val DEFAULT_FOCUS_AUTO_CANCEL_SECONDS = 5L
 

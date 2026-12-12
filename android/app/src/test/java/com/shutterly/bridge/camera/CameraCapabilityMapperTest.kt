@@ -9,9 +9,13 @@ import com.shutterly.camera.CameraFocusState
 import com.shutterly.camera.CameraFocusStateResult
 import com.shutterly.camera.CameraPreviewStatus
 import com.shutterly.camera.CameraStateChangedEvent
+import com.shutterly.camera.CameraVideoRecordingState
 import com.shutterly.camera.CameraZoomState
 import com.shutterly.camera.FocusStateChangedEvent
 import com.shutterly.camera.SmokeCaptureResult
+import com.shutterly.camera.VideoRecordingEvent
+import com.shutterly.camera.VideoRecordingResult
+import com.shutterly.camera.VideoRecordingStatus
 import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.CameraDeviceCapability
@@ -228,6 +232,87 @@ class CameraCapabilityMapperTest {
       map.putString("sessionState", "PREVIEWING")
       map.putString("state", "LOCKED")
       map.putDouble("zoomRatio", 2.0)
+    }
+  }
+
+  @Test
+  fun `toWritableMap maps video recording status, result, and telemetry events`() {
+    val map = mockk<WritableMap>(relaxed = true)
+    val array = mockk<WritableArray>(relaxed = true)
+    val mapper = CameraCapabilityMapper(mapFactory = { map }, arrayFactory = { array })
+
+    mapper.toWritableMap(
+        CameraPreviewStatus(
+            isPreviewActive = true,
+            activeCameraId = "0",
+            lensFacing = "BACK",
+            hasAttachedSurface = true,
+            hasBoundImageCapture = true,
+            hasBoundVideoCapture = true,
+        ),
+    )
+    mapper.toWritableMap(
+        VideoRecordingStatus(
+            state = CameraVideoRecordingState.PAUSED,
+            cameraId = "0",
+            lensFacing = "BACK",
+            isRecording = true,
+            isPaused = true,
+            hasAudio = false,
+            audioPermissionGranted = false,
+            mutedFallback = true,
+            elapsedDurationMs = 3400L,
+            bytesWritten = 1_200_000L,
+        ),
+    )
+    mapper.toWritableMap(
+        VideoRecordingResult(
+            mediaUri = "content://media/external/video/media/77",
+            thumbnailUri = "file:///cache/thumbnails/SHT_VID_thumb.jpg",
+            thumbnailWidth = 360,
+            thumbnailHeight = 202,
+            displayName = "SHT_VID.mp4",
+            relativePath = "Movies/Shutterly",
+            fileSizeBytes = 2_400_000L,
+            width = 1920,
+            height = 1080,
+            durationMs = 4500L,
+            hasAudio = false,
+            audioPermissionGranted = false,
+            mutedFallback = true,
+            recordedAtMs = 1_765_539_679_000L,
+            cameraId = "0",
+            lensFacing = "BACK",
+        ),
+    )
+    mapper.toWritableMap(
+        VideoRecordingEvent(
+            state = CameraVideoRecordingState.FINALIZED,
+            cameraId = "0",
+            lensFacing = "BACK",
+            isRecording = false,
+            isPaused = false,
+            hasAudio = true,
+            audioPermissionGranted = true,
+            mutedFallback = false,
+            elapsedDurationMs = 4500L,
+            bytesWritten = 2_400_000L,
+            outputUri = "content://media/external/video/media/77",
+            thumbnailUri = "file:///cache/thumbnails/SHT_VID_thumb.jpg",
+            timestampMs = 999L,
+        ),
+    )
+
+    verify {
+      map.putBoolean("hasBoundVideoCapture", true)
+      map.putString("state", "PAUSED")
+      map.putBoolean("mutedFallback", true)
+      map.putString("mediaUri", "content://media/external/video/media/77")
+      map.putString("relativePath", "Movies/Shutterly")
+      map.putDouble("durationMs", 4500.0)
+      map.putString("state", "FINALIZED")
+      map.putString("outputUri", "content://media/external/video/media/77")
+      map.putDouble("timestampMs", 999.0)
     }
   }
 }

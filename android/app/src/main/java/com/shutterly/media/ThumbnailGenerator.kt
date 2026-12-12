@@ -3,6 +3,7 @@ package com.shutterly.media
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.media.MediaMetadataRetriever
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileOutputStream
@@ -16,6 +17,12 @@ interface ThumbnailGenerator {
       displayName: String,
       orientation: Int,
   ): ThumbnailResult?
+
+  /** Extracts a representative JPEG frame thumbnail from a recorded MP4 video file. */
+  suspend fun generateVideoThumbnail(
+      sourceFile: File,
+      displayName: String,
+  ): ThumbnailResult? = null
 }
 
 /** Platform bitmap decode/transform/encode abstraction for JVM testing. */
@@ -24,6 +31,16 @@ interface ThumbnailBitmapProcessor {
       sourceFile: File,
       targetFile: File,
       orientation: Int,
+      maxDimensionPx: Int,
+      jpegQuality: Int,
+  ): Pair<Int, Int>?
+}
+
+/** Platform video frame extraction abstraction for JVM testing. */
+fun interface VideoThumbnailProcessor {
+  fun createVideoThumbnailFile(
+      sourceFile: File,
+      targetFile: File,
       maxDimensionPx: Int,
       jpegQuality: Int,
   ): Pair<Int, Int>?
@@ -121,6 +138,54 @@ internal object AndroidThumbnailBitmapProcessor : ThumbnailBitmapProcessor {
   }
 }
 
+internal object AndroidVideoThumbnailProcessor : VideoThumbnailProcessor {
+  override fun createVideoThumbnailFile(
+      sourceFile: File,
+      targetFile: File,
+      maxDimensionPx: Int,
+      jpegQuality: Int,
+  ): Pair<Int, Int>? {
+    val retriever = MediaMetadataRetriever()
+    val rawFrame =
+        try {
+          retriever.setDataSource(sourceFile.absolutePath)
+          retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+              ?: retriever.getFrameAtTime(-1L)
+        } finally {
+          runCatching { retriever.release() }
+        } ?: return null
+
+    val scaled =
+        try {
+          val longest = max(rawFrame.width, rawFrame.height)
+          if (longest > maxDimensionPx && maxDimensionPx > 0) {
+            val scale = maxDimensionPx.toFloat() / longest.toFloat()
+            val targetW = (rawFrame.width * scale).roundToInt().coerceAtLeast(1)
+            val targetH = (rawFrame.height * scale).roundToInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(rawFrame, targetW, targetH, true)
+          } else {
+            rawFrame
+          }
+        } catch (t: Throwable) {
+          rawFrame.recycle()
+          throw t
+        }
+
+    return try {
+      targetFile.parentFile?.mkdirs()
+      FileOutputStream(targetFile).use { output ->
+        scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(50, 100), output)
+      }
+      scaled.width to scaled.height
+    } finally {
+      if (scaled !== rawFrame) {
+        scaled.recycle()
+      }
+      rawFrame.recycle()
+    }
+  }
+}
+
 /**
  * Generates and caches bounded JPEG thumbnails under [thumbnailsDir] (`cacheDir/thumbnails`),
  * returning `file://` URIs ready for React Native `<Image />` rendering in the camera HUD.
@@ -131,6 +196,7 @@ class FileThumbnailGenerator(
     private val jpegQuality: Int = DEFAULT_JPEG_QUALITY,
     private val maxCachedThumbnails: Int = DEFAULT_MAX_CACHED_THUMBNAILS,
     private val bitmapProcessor: ThumbnailBitmapProcessor = AndroidThumbnailBitmapProcessor,
+    private val videoThumbnailProcessor: VideoThumbnailProcessor = AndroidVideoThumbnailProcessor,
 ) : ThumbnailGenerator {
 
   override suspend fun generateJpegThumbnail(
@@ -138,11 +204,7 @@ class FileThumbnailGenerator(
       displayName: String,
       orientation: Int,
   ): ThumbnailResult? {
-    val sanitizedBase =
-        displayName.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank {
-          "thumb"
-        }
-    val targetFile = File(thumbnailsDir, "${sanitizedBase}_thumb.jpg")
+    val targetFile = resolveThumbnailTargetFile(displayName)
     val dimensions =
         bitmapProcessor.createThumbnailFile(
             sourceFile = sourceFile,
@@ -152,6 +214,37 @@ class FileThumbnailGenerator(
             jpegQuality = jpegQuality,
         ) ?: return null
 
+    return finalizeThumbnailFile(targetFile, dimensions)
+  }
+
+  override suspend fun generateVideoThumbnail(
+      sourceFile: File,
+      displayName: String,
+  ): ThumbnailResult? {
+    val targetFile = resolveThumbnailTargetFile(displayName)
+    val dimensions =
+        videoThumbnailProcessor.createVideoThumbnailFile(
+            sourceFile = sourceFile,
+            targetFile = targetFile,
+            maxDimensionPx = maxDimensionPx,
+            jpegQuality = jpegQuality,
+        ) ?: return null
+
+    return finalizeThumbnailFile(targetFile, dimensions)
+  }
+
+  private fun resolveThumbnailTargetFile(displayName: String): File {
+    val sanitizedBase =
+        displayName.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank {
+          "thumb"
+        }
+    return File(thumbnailsDir, "${sanitizedBase}_thumb.jpg")
+  }
+
+  private fun finalizeThumbnailFile(
+      targetFile: File,
+      dimensions: Pair<Int, Int>,
+  ): ThumbnailResult {
     pruneOldThumbnailsIfNeeded()
     val sizeBytes = if (targetFile.exists()) targetFile.length() else 0L
     return ThumbnailResult(

@@ -233,6 +233,190 @@ class MediaStoreMediaRepositoryTest {
     assertTrue(File(thumbsDir, "SHT_3_thumb.jpg").exists())
   }
 
+  @Test
+  fun `saveRecordedVideo writes MP4 to MediaStore Movies Shutterly, clears IS_PENDING, and generates thumbnail`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val sourceFile = tempFolder.newFile("recorded_clip.mp4")
+        sourceFile.writeBytes(byteArrayOf(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70))
+
+        val contentResolver = mockk<ContentResolver>()
+        val imageCollectionUri = mockk<Uri>()
+        val videoCollectionUri = mockk<Uri>()
+        val insertedUri = mockk<Uri>()
+        every { insertedUri.toString() } returns "content://media/external/video/media/77"
+
+        val recordedPutCalls = mutableListOf<Map<String, Any?>>()
+        val capturedBytes = ByteArrayOutputStream()
+
+        every { contentResolver.insert(videoCollectionUri, any()) } returns insertedUri
+        every { contentResolver.openOutputStream(insertedUri) } returns capturedBytes
+        every { contentResolver.update(insertedUri, any(), null, null) } returns 1
+
+        val thumbnailGenerator =
+            object : ThumbnailGenerator {
+              override suspend fun generateJpegThumbnail(
+                  sourceFile: File,
+                  displayName: String,
+                  orientation: Int,
+              ): ThumbnailResult? = null
+
+              override suspend fun generateVideoThumbnail(
+                  sourceFile: File,
+                  displayName: String,
+              ): ThumbnailResult =
+                  ThumbnailResult(
+                      uri = "file:///cache/thumbnails/${displayName}_thumb.jpg",
+                      width = 360,
+                      height = 202,
+                      fileSizeBytes = 900L,
+                  )
+            }
+
+        val repository =
+            MediaStoreMediaRepository(
+                contentResolver = contentResolver,
+                exifPreserver =
+                    ExifMetadataPreserver(
+                        timeZone = TimeZone.getTimeZone("UTC"),
+                        documentFactory = ExifMetadataPreserverTest.FakeExifDocumentFactory(),
+                    ),
+                thumbnailGenerator = thumbnailGenerator,
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                ioDispatcher = dispatcher,
+                collectionUri = imageCollectionUri,
+                videoCollectionUri = videoCollectionUri,
+                videoMetadataReader = VideoMetadataReader { VideoFileMetadata(1920, 1080, 4250L) },
+                contentValuesFactory = {
+                  val map = linkedMapOf<String, Any?>()
+                  recordedPutCalls.add(map)
+                  mockContentValues(map)
+                },
+            )
+
+        val saved =
+            repository.saveRecordedVideo(
+                VideoSaveRequest(
+                    sourceFile = sourceFile,
+                    displayName = "SHT_VID_77.mp4",
+                    recordedAtMs = 1_765_539_679_000L,
+                    hasAudio = true,
+                ),
+            )
+
+        assertEquals("content://media/external/video/media/77", saved.mediaUri)
+        assertEquals("SHT_VID_77.mp4", saved.displayName)
+        assertEquals("Movies/Shutterly", saved.relativePath)
+        assertEquals("video/mp4", saved.mimeType)
+        assertEquals(1920, saved.width)
+        assertEquals(1080, saved.height)
+        assertEquals(4250L, saved.durationMs)
+        assertTrue(saved.hasAudio)
+        assertEquals("file:///cache/thumbnails/SHT_VID_77.mp4_thumb.jpg", saved.thumbnailUri)
+        assertEquals(360, saved.thumbnailWidth)
+        assertEquals(202, saved.thumbnailHeight)
+
+        assertArrayEquals(sourceFile.readBytes(), capturedBytes.toByteArray())
+        assertEquals(2, recordedPutCalls.size)
+        val insertValues = recordedPutCalls[0]
+        assertEquals("SHT_VID_77.mp4", insertValues[MediaStore.Video.Media.DISPLAY_NAME])
+        assertEquals("video/mp4", insertValues[MediaStore.Video.Media.MIME_TYPE])
+        assertEquals("Movies/Shutterly", insertValues[MediaStore.Video.Media.RELATIVE_PATH])
+        assertEquals(1, insertValues[MediaStore.Video.Media.IS_PENDING])
+        assertEquals(4250L, insertValues[MediaStore.Video.Media.DURATION])
+        assertEquals(1920, insertValues[MediaStore.Video.Media.WIDTH])
+        assertEquals(1080, insertValues[MediaStore.Video.Media.HEIGHT])
+
+        val updateValues = recordedPutCalls[1]
+        assertEquals(0, updateValues[MediaStore.Video.Media.IS_PENDING])
+      }
+
+  @Test
+  fun `saveRecordedVideo omits scoped storage columns on API 28 and deletes pending row on stream failure`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val sourceFile = tempFolder.newFile("recorded_clip_p.mp4")
+        sourceFile.writeBytes(byteArrayOf(0x00, 0x00, 0x00, 0x18))
+
+        val contentResolver = mockk<ContentResolver>(relaxed = true)
+        val videoCollectionUri = mockk<Uri>()
+        val insertedUri = mockk<Uri>()
+        every { insertedUri.toString() } returns "content://media/external/video/media/88"
+
+        val recordedPutCalls = mutableListOf<Map<String, Any?>>()
+        every { contentResolver.insert(videoCollectionUri, any()) } returns insertedUri
+        every { contentResolver.openOutputStream(insertedUri) } returns null
+
+        val repository =
+            MediaStoreMediaRepository(
+                contentResolver = contentResolver,
+                thumbnailGenerator =
+                    object : ThumbnailGenerator {
+                      override suspend fun generateJpegThumbnail(
+                          sourceFile: File,
+                          displayName: String,
+                          orientation: Int,
+                      ): ThumbnailResult? = null
+                    },
+                sdkInt = Build.VERSION_CODES.P,
+                ioDispatcher = dispatcher,
+                collectionUri = mockk(),
+                videoCollectionUri = videoCollectionUri,
+                videoMetadataReader = VideoMetadataReader { VideoFileMetadata(1280, 720, 1500L) },
+                contentValuesFactory = {
+                  val map = linkedMapOf<String, Any?>()
+                  recordedPutCalls.add(map)
+                  mockContentValues(map)
+                },
+            )
+
+        var caught: MediaStorageException? = null
+        try {
+          repository.saveRecordedVideo(VideoSaveRequest(sourceFile = sourceFile))
+        } catch (e: MediaStorageException) {
+          caught = e
+        }
+
+        assertNotNull(caught)
+        assertEquals(1, recordedPutCalls.size)
+        assertFalse(recordedPutCalls[0].containsKey(MediaStore.Video.Media.RELATIVE_PATH))
+        assertFalse(recordedPutCalls[0].containsKey(MediaStore.Video.Media.IS_PENDING))
+        verify(exactly = 1) { contentResolver.delete(insertedUri, null, null) }
+      }
+
+  @Test
+  fun `FileThumbnailGenerator extracts video thumbnail URI and prunes oldest cache files`() =
+      runTest {
+        val thumbsDir = tempFolder.newFolder("video_thumbnails")
+        val source = tempFolder.newFile("clip.mp4")
+        source.writeBytes(byteArrayOf(0x01, 0x02, 0x03))
+
+        val generator =
+            FileThumbnailGenerator(
+                thumbnailsDir = thumbsDir,
+                maxDimensionPx = 360,
+                maxCachedThumbnails = 1,
+                videoThumbnailProcessor =
+                    VideoThumbnailProcessor { _, targetFile, _, _ ->
+                      targetFile.parentFile?.mkdirs()
+                      targetFile.writeBytes(byteArrayOf(1, 2, 3))
+                      360 to 202
+                    },
+            )
+
+        val v1 = generator.generateVideoThumbnail(source, "SHT_V1.mp4")
+        File(thumbsDir, "SHT_V1_thumb.jpg").setLastModified(1000L)
+        val v2 = generator.generateVideoThumbnail(source, "SHT_V2.mp4")
+
+        assertNotNull(v1)
+        assertNotNull(v2)
+        assertTrue(v2!!.uri.startsWith("file:"))
+        assertEquals(360, v2.width)
+        assertEquals(202, v2.height)
+        assertFalse(File(thumbsDir, "SHT_V1_thumb.jpg").exists())
+        assertTrue(File(thumbsDir, "SHT_V2_thumb.jpg").exists())
+      }
+
   private fun mockContentValues(backingMap: MutableMap<String, Any?>): ContentValues {
     val cv = mockk<ContentValues>(relaxed = true)
     every { cv.put(any<String>(), any<String>()) } answers {

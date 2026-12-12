@@ -136,6 +136,7 @@ dependencies {
     implementation("androidx.camera:camera-core:${rootProject.ext.cameraXVersion}")
     implementation("androidx.camera:camera-camera2:${rootProject.ext.cameraXVersion}")
     implementation("androidx.camera:camera-lifecycle:${rootProject.ext.cameraXVersion}")
+    implementation("androidx.camera:camera-video:${rootProject.ext.cameraXVersion}")
     implementation("androidx.camera:camera-view:${rootProject.ext.cameraXVersion}")
     implementation("androidx.camera:camera-extensions:${rootProject.ext.cameraXVersion}")
 

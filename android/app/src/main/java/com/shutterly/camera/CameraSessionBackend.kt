@@ -1,8 +1,11 @@
 package com.shutterly.camera
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.hardware.camera2.CameraManager
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -20,6 +23,15 @@ import androidx.camera.core.ZoomState
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -69,6 +81,79 @@ internal data class CameraHardwareStateEvent(
     val isRecoverableError: Boolean = false,
 )
 
+/** Normalized CameraX [VideoRecordEvent] decoupled from CameraX classes for unit testing. */
+internal sealed interface VideoRecordHardwareEvent {
+  data class Started(val elapsedDurationMs: Long = 0L, val bytesWritten: Long = 0L) :
+      VideoRecordHardwareEvent
+
+  data class Status(val elapsedDurationMs: Long, val bytesWritten: Long) : VideoRecordHardwareEvent
+
+  data class Paused(val elapsedDurationMs: Long, val bytesWritten: Long) : VideoRecordHardwareEvent
+
+  data class Resumed(val elapsedDurationMs: Long, val bytesWritten: Long) :
+      VideoRecordHardwareEvent
+
+  data class Finalized(
+      val outputFile: File,
+      val elapsedDurationMs: Long,
+      val bytesWritten: Long,
+      val errorCode: Int = 0,
+      val errorMessage: String? = null,
+      val hasError: Boolean = false,
+  ) : VideoRecordHardwareEvent
+}
+
+/** Control handle for an in-progress CameraX [Recording]. */
+internal interface ActiveVideoRecording {
+  fun pause()
+
+  fun resume()
+
+  fun stop()
+}
+
+/** Result of binding Preview + ImageCapture + VideoCapture with simultaneous-stream fallback. */
+internal data class BoundUseCaseResult<T>(
+    val camera: T,
+    val hasBoundImageCapture: Boolean,
+    val hasBoundVideoCapture: Boolean,
+)
+
+/**
+ * Attempts to bind Preview + ImageCapture + VideoCapture together, falling back cleanly if a
+ * lens/stream combination cannot bind ImageCapture and VideoCapture simultaneously.
+ */
+internal fun <T> bindWithStreamFallback(
+    preferVideoOnFallback: Boolean,
+    bindBoth: () -> T,
+    bindImageOnly: () -> T,
+    bindVideoOnly: () -> T,
+    onFallback: (Throwable) -> Unit = {},
+): BoundUseCaseResult<T> {
+  return try {
+    BoundUseCaseResult(
+        camera = bindBoth(),
+        hasBoundImageCapture = true,
+        hasBoundVideoCapture = true,
+    )
+  } catch (t: IllegalArgumentException) {
+    onFallback(t)
+    if (preferVideoOnFallback) {
+      BoundUseCaseResult(
+          camera = bindVideoOnly(),
+          hasBoundImageCapture = false,
+          hasBoundVideoCapture = true,
+      )
+    } else {
+      BoundUseCaseResult(
+          camera = bindImageOnly(),
+          hasBoundImageCapture = true,
+          hasBoundVideoCapture = false,
+      )
+    }
+  }
+}
+
 /** Callbacks delivered when the host [LifecycleOwner] moves between background and foreground. */
 internal interface SessionLifecycleCallbacks {
   fun onForegroundStarted(isResumed: Boolean)
@@ -78,9 +163,15 @@ internal interface SessionLifecycleCallbacks {
   fun onLifecycleDestroyed()
 }
 
-/** Handle to an active bound camera session (Preview + ImageCapture + CameraControl). */
+/** Handle to an active bound camera session (Preview + ImageCapture + VideoCapture + CameraControl). */
 internal interface BoundCameraSession {
   val resolvedCameraId: String?
+
+  val hasBoundImageCapture: Boolean
+    get() = true
+
+  val hasBoundVideoCapture: Boolean
+    get() = false
 
   fun setSurfaceProvider(provider: Preview.SurfaceProvider?)
 
@@ -118,12 +209,22 @@ internal interface BoundCameraSession {
 
   fun setTargetRotation(surfaceRotation: Int) {}
 
+  fun setVideoTargetRotation(surfaceRotation: Int) {}
+
   suspend fun captureJpegToFile(outputFile: File): SmokeCaptureResult
 
   suspend fun captureJpegToFile(
       outputFile: File,
       onShutter: (() -> Unit)?,
   ): SmokeCaptureResult = captureJpegToFile(outputFile)
+
+  fun startVideoRecording(
+      outputFile: File,
+      withAudioEnabled: Boolean,
+      onEvent: (VideoRecordHardwareEvent) -> Unit,
+  ): ActiveVideoRecording {
+    throw CameraSessionException("VideoCapture is not bound for the active session.")
+  }
 }
 
 /** Abstraction over CameraX/Camera2 platform APIs so [CameraSessionManager] is JVM-testable. */
@@ -136,6 +237,7 @@ internal interface CameraSessionBackend {
       lensFacing: String,
       aspectRatio: String,
       surfaceProvider: Preview.SurfaceProvider?,
+      preferVideoOnFallback: Boolean = false,
   ): BoundCameraSession
 
   fun unbindAll()
@@ -174,6 +276,7 @@ internal class AndroidCameraXSessionBackend(
       lensFacing: String,
       aspectRatio: String,
       surfaceProvider: Preview.SurfaceProvider?,
+      preferVideoOnFallback: Boolean,
   ): BoundCameraSession {
     val provider = getOrCreateProvider()
     provider.unbindAll()
@@ -190,8 +293,42 @@ internal class AndroidCameraXSessionBackend(
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setResolutionSelector(resolutionSelector)
             .build()
+    val recorder =
+        Recorder.Builder()
+            .setExecutor(ioExecutor)
+            .setQualitySelector(
+                QualitySelector.fromOrderedList(
+                    listOf(Quality.UHD, Quality.FHD, Quality.HD, Quality.SD),
+                    FallbackStrategy.lowerQualityOrHigherThan(Quality.SD),
+                ),
+            )
+            .build()
+    val videoCapture = VideoCapture.withOutput(recorder)
 
-    val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
+    val boundResult =
+        bindWithStreamFallback(
+            preferVideoOnFallback = preferVideoOnFallback,
+            bindBoth = {
+              provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture, videoCapture)
+            },
+            bindImageOnly = {
+              provider.unbindAll()
+              provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
+            },
+            bindVideoOnly = {
+              provider.unbindAll()
+              provider.bindToLifecycle(lifecycleOwner, selector, preview, videoCapture)
+            },
+            onFallback = { error ->
+              Log.w(
+                  TAG,
+                  "Simultaneous Preview+ImageCapture+VideoCapture bind failed for cameraId=$cameraId; " +
+                      "falling back (preferVideo=$preferVideoOnFallback): ${error.message}",
+              )
+            },
+        )
+
+    val camera = boundResult.camera
     val resolvedId =
         try {
           Camera2CameraInfo.from(camera.cameraInfo).cameraId
@@ -200,9 +337,11 @@ internal class AndroidCameraXSessionBackend(
         }
 
     return AndroidBoundCameraSession(
+        appContext = appContext,
         camera = camera,
         preview = preview,
-        imageCapture = imageCapture,
+        imageCapture = if (boundResult.hasBoundImageCapture) imageCapture else null,
+        videoCapture = if (boundResult.hasBoundVideoCapture) videoCapture else null,
         resolvedCameraId = resolvedId,
         ioExecutor = ioExecutor,
     )
@@ -300,12 +439,20 @@ internal class AndroidCameraXSessionBackend(
       }
 
   private class AndroidBoundCameraSession(
+      private val appContext: Context,
       private val camera: Camera,
       private val preview: Preview,
-      private val imageCapture: ImageCapture,
+      private val imageCapture: ImageCapture?,
+      private val videoCapture: VideoCapture<Recorder>?,
       override val resolvedCameraId: String?,
       private val ioExecutor: Executor,
   ) : BoundCameraSession {
+
+    override val hasBoundImageCapture: Boolean
+      get() = imageCapture != null
+
+    override val hasBoundVideoCapture: Boolean
+      get() = videoCapture != null
 
     override fun setSurfaceProvider(provider: Preview.SurfaceProvider?) {
       preview.setSurfaceProvider(provider)
@@ -388,7 +535,7 @@ internal class AndroidCameraXSessionBackend(
     override fun hasFlashUnit(): Boolean = camera.cameraInfo.hasFlashUnit()
 
     override fun setImageCaptureFlashMode(flashMode: Int) {
-      imageCapture.flashMode = flashMode
+      imageCapture?.flashMode = flashMode
     }
 
     override suspend fun setTorchEnabled(enabled: Boolean) {
@@ -396,7 +543,11 @@ internal class AndroidCameraXSessionBackend(
     }
 
     override fun setTargetRotation(surfaceRotation: Int) {
-      imageCapture.targetRotation = surfaceRotation
+      imageCapture?.targetRotation = surfaceRotation
+    }
+
+    override fun setVideoTargetRotation(surfaceRotation: Int) {
+      videoCapture?.targetRotation = surfaceRotation
     }
 
     override suspend fun captureJpegToFile(outputFile: File): SmokeCaptureResult =
@@ -406,13 +557,16 @@ internal class AndroidCameraXSessionBackend(
         outputFile: File,
         onShutter: (() -> Unit)?,
     ): SmokeCaptureResult {
+      val boundImageCapture =
+          imageCapture
+              ?: throw CameraSessionException("ImageCapture is not bound for the active session.")
       val outputOptions = ImageCapture.OutputFileOptions.Builder(outputFile).build()
       val startedAtMs = System.currentTimeMillis()
       val cameraId = resolvedCameraId ?: "unknown"
       val shutterDispatched = AtomicBoolean(false)
 
       return suspendCancellableCoroutine { continuation ->
-        imageCapture.takePicture(
+        boundImageCapture.takePicture(
             outputOptions,
             ioExecutor,
             object : ImageCapture.OnImageSavedCallback {
@@ -451,6 +605,91 @@ internal class AndroidCameraXSessionBackend(
               }
             },
         )
+      }
+    }
+
+    override fun startVideoRecording(
+        outputFile: File,
+        withAudioEnabled: Boolean,
+        onEvent: (VideoRecordHardwareEvent) -> Unit,
+    ): ActiveVideoRecording {
+      val boundVideoCapture =
+          videoCapture
+              ?: throw CameraSessionException("VideoCapture is not bound for the active session.")
+      val outputOptions = FileOutputOptions.Builder(outputFile).build()
+      var pending = boundVideoCapture.output.prepareRecording(appContext, outputOptions)
+      if (withAudioEnabled &&
+          ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+              PackageManager.PERMISSION_GRANTED) {
+        pending = pending.withAudioEnabled()
+      }
+
+      val recording =
+          pending.start(ioExecutor) { recordEvent ->
+            val stats = recordEvent.recordingStats
+            val durationMs = TimeUnit.NANOSECONDS.toMillis(stats.recordedDurationNanos).coerceAtLeast(0L)
+            val bytesWritten = stats.numBytesRecorded.coerceAtLeast(0L)
+            when (recordEvent) {
+              is VideoRecordEvent.Start ->
+                  onEvent(
+                      VideoRecordHardwareEvent.Started(
+                          elapsedDurationMs = durationMs,
+                          bytesWritten = bytesWritten,
+                      ),
+                  )
+              is VideoRecordEvent.Status ->
+                  onEvent(
+                      VideoRecordHardwareEvent.Status(
+                          elapsedDurationMs = durationMs,
+                          bytesWritten = bytesWritten,
+                      ),
+                  )
+              is VideoRecordEvent.Pause ->
+                  onEvent(
+                      VideoRecordHardwareEvent.Paused(
+                          elapsedDurationMs = durationMs,
+                          bytesWritten = bytesWritten,
+                      ),
+                  )
+              is VideoRecordEvent.Resume ->
+                  onEvent(
+                      VideoRecordHardwareEvent.Resumed(
+                          elapsedDurationMs = durationMs,
+                          bytesWritten = bytesWritten,
+                      ),
+                  )
+              is VideoRecordEvent.Finalize -> {
+                val hasError = recordEvent.hasError()
+                val errCode = recordEvent.error
+                val errMsg =
+                    recordEvent.cause?.message
+                        ?: if (hasError) "Video recording failed (code=$errCode)" else null
+                onEvent(
+                    VideoRecordHardwareEvent.Finalized(
+                        outputFile = outputFile,
+                        elapsedDurationMs = durationMs,
+                        bytesWritten = bytesWritten,
+                        errorCode = errCode,
+                        errorMessage = errMsg,
+                        hasError = hasError,
+                    ),
+                )
+              }
+            }
+          }
+
+      return object : ActiveVideoRecording {
+        override fun pause() {
+          recording.pause()
+        }
+
+        override fun resume() {
+          recording.resume()
+        }
+
+        override fun stop() {
+          recording.stop()
+        }
       }
     }
 
@@ -518,5 +757,9 @@ internal class AndroidCameraXSessionBackend(
           isRecoverableError = recoverable,
       )
     }
+  }
+
+  companion object {
+    private const val TAG = "ShutterlyCameraBackend"
   }
 }

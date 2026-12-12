@@ -105,6 +105,7 @@ export type CameraPreviewStatusPayload = {
   lensFacing?: string;
   hasAttachedSurface: boolean;
   hasBoundImageCapture: boolean;
+  hasBoundVideoCapture?: boolean;
   sessionState?: string;
 };
 
@@ -161,6 +162,7 @@ export type CameraStateChangedEventPayload = {
   lensFacing?: string;
   hasAttachedSurface: boolean;
   hasBoundImageCapture: boolean;
+  hasBoundVideoCapture?: boolean;
   errorCode?: string;
   errorMessage?: string;
   recoverable?: boolean;
@@ -257,6 +259,64 @@ export type ShutterEventPayload = {
   timestampMs: number;
 };
 
+export type StartVideoRecordingOptionsPayload = {
+  enableAudio?: boolean;
+  rotationDegrees?: number;
+};
+
+export type VideoRecordingStatusPayload = {
+  state: string;
+  cameraId?: string;
+  lensFacing?: string;
+  isRecording: boolean;
+  isPaused: boolean;
+  hasAudio: boolean;
+  audioPermissionGranted: boolean;
+  mutedFallback: boolean;
+  elapsedDurationMs: number;
+  bytesWritten: number;
+  outputUri?: string;
+  errorCode?: string;
+  errorMessage?: string;
+};
+
+export type VideoRecordingResultPayload = {
+  mediaUri: string;
+  thumbnailUri?: string;
+  thumbnailWidth: number;
+  thumbnailHeight: number;
+  displayName: string;
+  relativePath: string;
+  fileSizeBytes: number;
+  width: number;
+  height: number;
+  durationMs: number;
+  hasAudio: boolean;
+  audioPermissionGranted: boolean;
+  mutedFallback: boolean;
+  recordedAtMs: number;
+  cameraId: string;
+  lensFacing: string;
+};
+
+export type VideoRecordingEventPayload = {
+  state: string;
+  cameraId?: string;
+  lensFacing?: string;
+  isRecording: boolean;
+  isPaused: boolean;
+  hasAudio: boolean;
+  audioPermissionGranted: boolean;
+  mutedFallback: boolean;
+  elapsedDurationMs: number;
+  bytesWritten: number;
+  outputUri?: string;
+  thumbnailUri?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  timestampMs: number;
+};
+
 export interface Spec extends TurboModule {
   getCameraCapabilities(): Promise<CameraCapabilityMatrixPayload>;
   startPreview(
@@ -280,6 +340,13 @@ export interface Spec extends TurboModule {
   capturePhoto(
     options: CapturePhotoOptionsPayload,
   ): Promise<PhotoCaptureResultPayload>;
+  startRecording(
+    options: StartVideoRecordingOptionsPayload,
+  ): Promise<VideoRecordingStatusPayload>;
+  pauseRecording(): Promise<VideoRecordingStatusPayload>;
+  resumeRecording(): Promise<VideoRecordingStatusPayload>;
+  stopRecording(): Promise<VideoRecordingResultPayload>;
+  getRecordingStatus(): Promise<VideoRecordingStatusPayload>;
   getCameraPreferences(): Promise<CameraPreferencesPayload>;
   updateCameraPreferences(
     patch: CameraPreferencesPatchPayload,
@@ -289,6 +356,7 @@ export interface Spec extends TurboModule {
   readonly onFocusStateChanged: CodegenTypes.EventEmitter<FocusStateChangedEventPayload>;
   readonly onZoomChanged: CodegenTypes.EventEmitter<ZoomChangedEventPayload>;
   readonly onShutter: CodegenTypes.EventEmitter<ShutterEventPayload>;
+  readonly onVideoRecordingEvent: CodegenTypes.EventEmitter<VideoRecordingEventPayload>;
 }
 
 export default TurboModuleRegistry.get<Spec>('NativeCamera');

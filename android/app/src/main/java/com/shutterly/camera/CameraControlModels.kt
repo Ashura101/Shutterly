@@ -80,6 +80,7 @@ data class CameraStateChangedEvent(
     val lensFacing: String?,
     val hasAttachedSurface: Boolean,
     val hasBoundImageCapture: Boolean,
+    val hasBoundVideoCapture: Boolean = false,
     val errorCode: String? = null,
     val errorMessage: String? = null,
     val recoverable: Boolean? = null,
@@ -146,7 +147,80 @@ data class ShutterEvent(
     val timestampMs: Long = 0L,
 )
 
-/** Listener for throttled camera session, focus, zoom, and shutter events. */
+/** Lifecycle status of active or finalized MP4 video recording. */
+enum class CameraVideoRecordingState {
+  IDLE,
+  STARTING,
+  RECORDING,
+  PAUSED,
+  FINALIZING,
+  FINALIZED,
+  ERROR,
+}
+
+/** Options configuring an MP4 video recording session. */
+data class StartVideoRecordingOptions(
+    val enableAudio: Boolean = true,
+    val rotationDegrees: Int? = null,
+)
+
+/** Snapshot of active or idle video recording state returned by recording controls. */
+data class VideoRecordingStatus(
+    val state: CameraVideoRecordingState,
+    val cameraId: String?,
+    val lensFacing: String?,
+    val isRecording: Boolean,
+    val isPaused: Boolean,
+    val hasAudio: Boolean,
+    val audioPermissionGranted: Boolean,
+    val mutedFallback: Boolean,
+    val elapsedDurationMs: Long,
+    val bytesWritten: Long,
+    val outputUri: String? = null,
+    val errorCode: String? = null,
+    val errorMessage: String? = null,
+)
+
+/** Finalized MP4 video recording metadata returned after MediaStore persistence. */
+data class VideoRecordingResult(
+    val mediaUri: String,
+    val thumbnailUri: String?,
+    val thumbnailWidth: Int,
+    val thumbnailHeight: Int,
+    val displayName: String,
+    val relativePath: String,
+    val fileSizeBytes: Long,
+    val width: Int,
+    val height: Int,
+    val durationMs: Long,
+    val hasAudio: Boolean,
+    val audioPermissionGranted: Boolean,
+    val mutedFallback: Boolean,
+    val recordedAtMs: Long,
+    val cameraId: String,
+    val lensFacing: String,
+)
+
+/** Video recording telemetry event emitted on state transitions and throttled progress ticks. */
+data class VideoRecordingEvent(
+    val state: CameraVideoRecordingState,
+    val cameraId: String?,
+    val lensFacing: String?,
+    val isRecording: Boolean,
+    val isPaused: Boolean,
+    val hasAudio: Boolean,
+    val audioPermissionGranted: Boolean,
+    val mutedFallback: Boolean,
+    val elapsedDurationMs: Long,
+    val bytesWritten: Long,
+    val outputUri: String? = null,
+    val thumbnailUri: String? = null,
+    val errorCode: String? = null,
+    val errorMessage: String? = null,
+    val timestampMs: Long = 0L,
+)
+
+/** Listener for throttled camera session, focus, zoom, shutter, and video recording events. */
 interface CameraSessionEventListener {
   fun onCameraStateChanged(event: CameraStateChangedEvent) {}
 
@@ -155,6 +229,8 @@ interface CameraSessionEventListener {
   fun onZoomChanged(event: ZoomChangedEvent) {}
 
   fun onShutter(event: ShutterEvent) {}
+
+  fun onVideoRecordingEvent(event: VideoRecordingEvent) {}
 }
 
 /** Provides CameraX [MeteringPoint] instances from normalized `[0..1]` preview coordinates. */
