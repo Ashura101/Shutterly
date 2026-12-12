@@ -12,6 +12,9 @@ import com.shutterly.camera.CameraZoomState
 import com.shutterly.camera.DeviceOrientationSample
 import com.shutterly.camera.FocusStateChangedEvent
 import com.shutterly.camera.PhotoCaptureResult
+import com.shutterly.camera.ProControlState
+import com.shutterly.camera.ProTelemetryEvent
+import com.shutterly.camera.RggbGains
 import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.SmokeCaptureResult
 import com.shutterly.camera.VideoRecordingEvent
@@ -29,6 +32,7 @@ import com.shutterly.camera.capabilities.IntRangeInfo
 import com.shutterly.camera.capabilities.LongRangeInfo
 import com.shutterly.camera.capabilities.ManualSensorCapabilities
 import com.shutterly.camera.capabilities.SizeInfo
+import com.shutterly.camera.capabilities.VideoCapabilitiesSummary
 
 /** Maps [com.shutterly.camera] models into React Native [WritableMap] bridge payloads. */
 class CameraCapabilityMapper(
@@ -299,6 +303,65 @@ class CameraCapabilityMapper(
     return map
   }
 
+  fun toWritableMap(state: ProControlState): WritableMap {
+    val map = mapFactory()
+    state.cameraId?.let { map.putString("cameraId", it) }
+    map.putString("isoMode", state.isoMode.name)
+    state.manualIso?.let { map.putInt("manualIso", it) }
+    map.putString("shutterMode", state.shutterMode.name)
+    state.manualShutterSpeedNs?.let { map.putDouble("manualShutterSpeedNs", it.toDouble()) }
+    map.putString("focusMode", state.focusMode.name)
+    state.manualFocusDistanceDiopters?.let {
+      map.putDouble("manualFocusDistanceDiopters", it.toDouble())
+    }
+    map.putString("wbMode", state.wbMode.name)
+    state.colorTemperatureKelvin?.let { map.putInt("colorTemperatureKelvin", it) }
+    state.rggbGains?.let { map.putMap("rggbGains", toWritableMap(it)) }
+    map.putBoolean("afLocked", state.afLocked)
+    map.putBoolean("aeLocked", state.aeLocked)
+    map.putBoolean("isFixedFocus", state.isFixedFocus)
+    map.putBoolean("isManualSensorSupported", state.isManualSensorSupported)
+    map.putBoolean("isManualFocusSupported", state.isManualFocusSupported)
+    map.putBoolean("isManualWhiteBalanceSupported", state.isManualWhiteBalanceSupported)
+    map.putBoolean("isAfLockSupported", state.isAfLockSupported)
+    map.putBoolean("isAeLockSupported", state.isAeLockSupported)
+    state.activePhysicalCameraId?.let { map.putString("activePhysicalCameraId", it) }
+    return map
+  }
+
+  fun toWritableMap(gains: RggbGains): WritableMap {
+    val map = mapFactory()
+    map.putDouble("red", gains.red.toDouble())
+    map.putDouble("greenEven", gains.greenEven.toDouble())
+    map.putDouble("greenOdd", gains.greenOdd.toDouble())
+    map.putDouble("blue", gains.blue.toDouble())
+    return map
+  }
+
+  fun toWritableMap(event: ProTelemetryEvent): WritableMap {
+    val map = mapFactory()
+    map.putString("cameraId", event.cameraId)
+    event.activePhysicalCameraId?.let { map.putString("activePhysicalCameraId", it) }
+    event.activeFocalLengthMm?.let { map.putDouble("activeFocalLengthMm", it) }
+    event.activeApertureFNumber?.let { map.putDouble("activeApertureFNumber", it) }
+    event.iso?.let { map.putInt("iso", it) }
+    event.shutterSpeedNs?.let { map.putDouble("shutterSpeedNs", it.toDouble()) }
+    event.focusDistanceDiopters?.let { map.putDouble("focusDistanceDiopters", it) }
+    event.colorTemperature?.let { map.putInt("colorTemperature", it) }
+    map.putBoolean("afLocked", event.afLocked)
+    map.putBoolean("aeLocked", event.aeLocked)
+    map.putString("isoMode", event.isoMode)
+    map.putString("shutterMode", event.shutterMode)
+    map.putString("focusMode", event.focusMode)
+    map.putString("wbMode", event.wbMode)
+    map.putBoolean("isFixedFocus", event.isFixedFocus)
+    event.afState?.let { map.putString("afState", it) }
+    event.aeState?.let { map.putString("aeState", it) }
+    event.awbState?.let { map.putString("awbState", it) }
+    map.putDouble("timestampMs", event.timestampMs.toDouble())
+    return map
+  }
+
   private fun toWritableMap(camera: CameraDeviceCapability): WritableMap {
     val map = mapFactory()
     map.putString("cameraId", camera.cameraId)
@@ -341,6 +404,14 @@ class CameraCapabilityMapper(
     if (camera.inspectionError != null) {
       map.putString("inspectionError", camera.inspectionError)
     }
+    map.putBoolean("hasFlashUnit", camera.hasFlashUnit)
+    map.putBoolean("supportsOpticalStabilization", camera.supportsOpticalStabilization)
+    map.putArray(
+        "oisSupportedPhysicalCameraIds",
+        stringArray(camera.oisSupportedPhysicalCameraIds),
+    )
+    map.putArray("supportedStillFormats", stringArray(camera.supportedStillFormats))
+    camera.videoCapabilities?.let { map.putMap("videoCapabilities", toWritableMap(it)) }
 
     return map
   }
@@ -358,6 +429,10 @@ class CameraCapabilityMapper(
     val samples = arrayFactory()
     stream.sampleResolutions.forEach { samples.pushMap(toWritableMap(it)) }
     map.putArray("sampleResolutions", samples)
+
+    val allSizes = arrayFactory()
+    stream.resolutions.forEach { allSizes.pushMap(toWritableMap(it)) }
+    map.putArray("resolutions", allSizes)
     return map
   }
 
@@ -383,6 +458,32 @@ class CameraCapabilityMapper(
     map.putArray("awbModes", stringArray(manual.awbModes))
     map.putArray("opticalStabilizationModes", stringArray(manual.opticalStabilizationModes))
     map.putArray("videoStabilizationModes", stringArray(manual.videoStabilizationModes))
+    map.putArray("colorCorrectionModes", stringArray(manual.colorCorrectionModes))
+    manual.colorTemperatureRange?.let { map.putMap("colorTemperatureRange", toWritableMap(it)) }
+    map.putBoolean("aeLockAvailable", manual.aeLockAvailable)
+    map.putBoolean("awbLockAvailable", manual.awbLockAvailable)
+    map.putArray("aeTargetFpsRanges", intRangeArray(manual.aeTargetFpsRanges))
+    map.putBoolean("supportsManualWhiteBalance", manual.supportsManualWhiteBalance)
+    map.putBoolean("supportsColorTemperature", manual.supportsColorTemperature)
+    return map
+  }
+
+  private fun toWritableMap(video: VideoCapabilitiesSummary): WritableMap {
+    val map = mapFactory()
+    map.putArray("supportedQualities", stringArray(video.supportedQualities))
+    val resArray = arrayFactory()
+    video.supportedResolutions.forEach { resArray.pushMap(toWritableMap(it)) }
+    map.putArray("supportedResolutions", resArray)
+    map.putArray("aeTargetFpsRanges", intRangeArray(video.aeTargetFpsRanges))
+    map.putArray("supportedFrameRates", intArray(video.supportedFrameRates))
+    map.putArray("highSpeedFpsRanges", intRangeArray(video.highSpeedFpsRanges))
+    map.putArray("stabilizationModes", stringArray(video.stabilizationModes))
+    map.putBoolean("supportsVideoStabilization", video.supportsVideoStabilization)
+    map.putBoolean("supportsOpticalStabilization", video.supportsOpticalStabilization)
+    map.putArray("supportedCodecs", stringArray(video.supportedCodecs))
+    map.putArray("supportedDynamicRangeProfiles", stringArray(video.supportedDynamicRangeProfiles))
+    map.putBoolean("supportsTenBitHdr", video.supportsTenBitHdr)
+    video.recommendedTenBitProfile?.let { map.putString("recommendedTenBitProfile", it) }
     return map
   }
 
@@ -425,6 +526,12 @@ class CameraCapabilityMapper(
 
   private fun stringArray(items: List<String>): WritableArray =
       arrayFactory().apply { items.forEach(::pushString) }
+
+  private fun intArray(items: List<Int>): WritableArray =
+      arrayFactory().apply { items.forEach(::pushInt) }
+
+  private fun intRangeArray(items: List<IntRangeInfo>): WritableArray =
+      arrayFactory().apply { items.forEach { pushMap(toWritableMap(it)) } }
 
   private fun floatArray(items: List<Float>): WritableArray =
       arrayFactory().apply { items.forEach { pushDouble(it.toDouble()) } }

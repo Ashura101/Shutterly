@@ -6,18 +6,24 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.params.DynamicRangeProfiles
 import android.hardware.camera2.params.StreamConfigurationMap
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaRecorder
 import android.os.Build
 import android.util.Range
 import android.util.Rational
 import android.util.Size
-import android.util.SizeF
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.DynamicRange
 import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.Quality
+import androidx.camera.video.Recorder
 import com.google.common.util.concurrent.ListenableFuture
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -55,6 +61,24 @@ interface CameraCharacteristicsReader {
   fun manualSensorCapabilities(sdkInt: Int): ManualSensorCapabilities
 
   fun hasFlashUnit(): Boolean = false
+
+  fun aeLockAvailable(): Boolean = false
+
+  fun awbLockAvailable(): Boolean = false
+
+  fun colorCorrectionModes(sdkInt: Int): List<String> = emptyList()
+
+  fun colorTemperatureRange(sdkInt: Int): IntRangeInfo? = null
+
+  fun aeTargetFpsRanges(): List<IntRangeInfo> = emptyList()
+
+  fun videoOutputResolutions(): List<SizeInfo> = emptyList()
+
+  fun highSpeedVideoFpsRanges(): List<IntRangeInfo> = emptyList()
+
+  fun dynamicRangeProfiles(sdkInt: Int): List<String> = emptyList()
+
+  fun recommendedTenBitDynamicRangeProfile(sdkInt: Int): String? = null
 }
 
 /** Abstraction over [CameraManager] for unit-testable capability inspection. */
@@ -134,6 +158,94 @@ class AndroidCameraCharacteristicsReader(
   override fun hasFlashUnit(): Boolean =
       characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
 
+  override fun aeLockAvailable(): Boolean =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        characteristics.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true
+      } else {
+        false
+      }
+
+  override fun awbLockAvailable(): Boolean =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        characteristics.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true
+      } else {
+        false
+      }
+
+  override fun colorCorrectionModes(sdkInt: Int): List<String> {
+    if (sdkInt < CameraCapabilityInspector.SDK_ANDROID_16) return emptyList()
+    return try {
+      (characteristics.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_MODES) ?: IntArray(0))
+          .map(CameraCapabilityInspector::colorCorrectionModeName)
+          .distinct()
+    } catch (_: Throwable) {
+      emptyList()
+    }
+  }
+
+  override fun colorTemperatureRange(sdkInt: Int): IntRangeInfo? {
+    if (sdkInt < CameraCapabilityInspector.SDK_ANDROID_16) return null
+    return try {
+      characteristics
+          .get(CameraCharacteristics.COLOR_CORRECTION_COLOR_TEMPERATURE_RANGE)
+          ?.toIntRangeInfo()
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  override fun aeTargetFpsRanges(): List<IntRangeInfo> =
+      (characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+              ?: emptyArray())
+          .map { it.toIntRangeInfo() }
+          .distinct()
+          .sortedWith(compareBy<IntRangeInfo> { it.max }.thenBy { it.min })
+
+  override fun videoOutputResolutions(): List<SizeInfo> {
+    val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return emptyList()
+    return (map.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty())
+        .sortedByDescending { it.width.toLong() * it.height.toLong() }
+        .map { it.toSizeInfo() }
+  }
+
+  override fun highSpeedVideoFpsRanges(): List<IntRangeInfo> {
+    val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return emptyList()
+    return try {
+      map.highSpeedVideoFpsRanges
+          ?.map { it.toIntRangeInfo() }
+          ?.distinct()
+          ?.sortedWith(compareBy<IntRangeInfo> { it.max }.thenBy { it.min })
+          .orEmpty()
+    } catch (_: Throwable) {
+      emptyList()
+    }
+  }
+
+  override fun dynamicRangeProfiles(sdkInt: Int): List<String> {
+    if (sdkInt < Build.VERSION_CODES.TIRAMISU) return emptyList()
+    return try {
+      val profiles =
+          characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
+              ?: return emptyList()
+      profiles.supportedProfiles.map(CameraCapabilityInspector::dynamicRangeProfileName).distinct()
+    } catch (_: Throwable) {
+      emptyList()
+    }
+  }
+
+  override fun recommendedTenBitDynamicRangeProfile(sdkInt: Int): String? {
+    if (sdkInt < Build.VERSION_CODES.TIRAMISU) return null
+    return try {
+      val profile =
+          characteristics.get(
+              CameraCharacteristics.REQUEST_RECOMMENDED_TEN_BIT_DYNAMIC_RANGE_PROFILE,
+          ) ?: return null
+      CameraCapabilityInspector.dynamicRangeProfileName(profile)
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
   override fun manualSensorCapabilities(sdkInt: Int): ManualSensorCapabilities {
     val isoRange =
         characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.toIntRangeInfo()
@@ -178,6 +290,20 @@ class AndroidCameraCharacteristicsReader(
         (characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
                 ?: IntArray(0))
             .map(CameraCapabilityInspector::videoStabilizationModeName)
+    val ccModes = colorCorrectionModes(sdkInt)
+    val tempRange = colorTemperatureRange(sdkInt)
+    val aeLock = aeLockAvailable()
+    val awbLock = awbLockAvailable()
+    val fpsRanges = aeTargetFpsRanges()
+    val supportsManualPostProcessing =
+        availableCapabilities()
+            .contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING)
+    val supportsManualWb =
+        awbModes.contains("OFF") ||
+            supportsManualPostProcessing ||
+            ccModes.contains("CCT") ||
+            ccModes.contains("TRANSFORM_MATRIX")
+    val supportsCct = ccModes.contains("CCT") || supportsManualWb
 
     return ManualSensorCapabilities(
         isoRange = isoRange,
@@ -194,6 +320,15 @@ class AndroidCameraCharacteristicsReader(
         awbModes = awbModes,
         opticalStabilizationModes = oisModes,
         videoStabilizationModes = videoStabModes,
+        colorCorrectionModes = ccModes,
+        colorTemperatureRange =
+            tempRange
+                ?: if (supportsManualWb) CameraCapabilityInspector.DEFAULT_COLOR_TEMP_RANGE else null,
+        aeLockAvailable = aeLock,
+        awbLockAvailable = awbLock,
+        aeTargetFpsRanges = fpsRanges,
+        supportsManualWhiteBalance = supportsManualWb,
+        supportsColorTemperature = supportsCct,
     )
   }
 
@@ -220,6 +355,8 @@ class AndroidCameraCharacteristicsReader(
       val sortedSizes = sizes.sortedByDescending { it.width.toLong() * it.height.toLong() }
       val sortedHighRes = highResSizes.sortedByDescending { it.width.toLong() * it.height.toLong() }
 
+      val allResolutions = sortedSizes.map { it.toSizeInfo() }
+
       result.add(
           FormatStreamCapabilities(
               formatCode = formatCode,
@@ -230,9 +367,8 @@ class AndroidCameraCharacteristicsReader(
               highResolutionCount = sortedHighRes.size,
               maxHighResolution = sortedHighRes.firstOrNull()?.toSizeInfo(),
               sampleResolutions =
-                  sortedSizes
-                      .take(CameraCapabilityInspector.MAX_SAMPLE_RESOLUTIONS)
-                      .map { it.toSizeInfo() },
+                  allResolutions.take(CameraCapabilityInspector.MAX_SAMPLE_RESOLUTIONS),
+              resolutions = allResolutions,
           ),
       )
     }
@@ -255,19 +391,75 @@ class AndroidCameraCharacteristicsReader(
       if (denominator == 0) null else numerator.toDouble() / denominator.toDouble()
 }
 
+/** Video encoder codec capabilities discovered on the device. */
+data class VideoCodecProbeResult(
+    val supportedCodecs: List<String> = emptyList(),
+    val supportsTenBitHevc: Boolean = false,
+)
+
+interface VideoCodecProber {
+  fun probe(): VideoCodecProbeResult
+}
+
+class AndroidVideoCodecProber : VideoCodecProber {
+  override fun probe(): VideoCodecProbeResult {
+    return try {
+      val codecs = linkedSetOf<String>()
+      var tenBitHevc = false
+      val codecInfos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+      for (info in codecInfos) {
+        if (!info.isEncoder) continue
+        for (type in info.supportedTypes) {
+          when (type.lowercase()) {
+            "video/avc" -> codecs.add("H264")
+            "video/hevc" -> {
+              codecs.add("HEVC")
+              val caps = runCatching { info.getCapabilitiesForType(type) }.getOrNull()
+              val profiles = caps?.profileLevels.orEmpty()
+              if (profiles.any {
+                it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                    it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
+                    it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
+              }) {
+                tenBitHevc = true
+              }
+            }
+            "video/av01" -> codecs.add("AV1")
+            "video/x-vnd.on2.vp9" -> codecs.add("VP9")
+          }
+        }
+      }
+      VideoCodecProbeResult(
+          supportedCodecs = codecs.toList(),
+          supportsTenBitHevc = tenBitHevc,
+      )
+    } catch (_: Throwable) {
+      VideoCodecProbeResult()
+    }
+  }
+}
+
+/** CameraX video capabilities discovered per listed camera ID. */
+data class CameraXVideoProbeInfo(
+    val supportedQualities: List<String> = emptyList(),
+    val supportedDynamicRanges: List<String> = emptyList(),
+    val isStabilizationSupported: Boolean = false,
+)
+
 /** Result of probing CameraX provider and vendor ExtensionsManager support per camera ID. */
 data class CameraXExtensionProbeResult(
     val cameraXAvailable: Boolean,
     val extensionsAvailable: Boolean,
     val extensionsByCameraId: Map<String, List<CameraExtensionStatus>>,
     val errorMessage: String? = null,
+    val videoByCameraId: Map<String, CameraXVideoProbeInfo> = emptyMap(),
 )
 
 interface CameraXExtensionProber {
   suspend fun probe(): CameraXExtensionProbeResult
 }
 
-/** Probes CameraX [ProcessCameraProvider] and [ExtensionsManager] on the live device. */
+/** Probes CameraX [ProcessCameraProvider], [ExtensionsManager], and [Recorder.getVideoCapabilities]. */
 class AndroidCameraXExtensionProber(
     private val context: Context,
     private val executor: Executor = Executors.newSingleThreadExecutor(),
@@ -277,6 +469,12 @@ class AndroidCameraXExtensionProber(
   override suspend fun probe(): CameraXExtensionProbeResult {
     return try {
       val cameraProvider = ProcessCameraProvider.getInstance(context).await(executor)
+      val videoByCameraId = linkedMapOf<String, CameraXVideoProbeInfo>()
+      for (cameraInfo in cameraProvider.availableCameraInfos) {
+        val cameraId = Camera2CameraInfo.from(cameraInfo).cameraId
+        videoByCameraId[cameraId] = probeCameraXVideo(cameraInfo)
+      }
+
       val extensionsManager =
           try {
             ExtensionsManager.getInstanceAsync(context, cameraProvider).await(executor)
@@ -286,6 +484,7 @@ class AndroidCameraXExtensionProber(
                 extensionsAvailable = false,
                 extensionsByCameraId = emptyMap(),
                 errorMessage = "ExtensionsManager unavailable: ${t.message ?: t.javaClass.simpleName}",
+                videoByCameraId = videoByCameraId,
             )
           }
 
@@ -310,6 +509,7 @@ class AndroidCameraXExtensionProber(
           cameraXAvailable = true,
           extensionsAvailable = true,
           extensionsByCameraId = extensionsByCameraId,
+          videoByCameraId = videoByCameraId,
       )
     } catch (t: Throwable) {
       CameraXExtensionProbeResult(
@@ -318,6 +518,41 @@ class AndroidCameraXExtensionProber(
           extensionsByCameraId = emptyMap(),
           errorMessage = "CameraX provider unavailable: ${t.message ?: t.javaClass.simpleName}",
       )
+    }
+  }
+
+  private fun probeCameraXVideo(cameraInfo: androidx.camera.core.CameraInfo): CameraXVideoProbeInfo {
+    return try {
+      val videoCaps = Recorder.getVideoCapabilities(cameraInfo)
+      val qualities =
+          videoCaps.getSupportedQualities(DynamicRange.SDR).mapNotNull { quality ->
+            when (quality) {
+              Quality.UHD -> "UHD"
+              Quality.FHD -> "FHD"
+              Quality.HD -> "HD"
+              Quality.SD -> "SD"
+              else -> null
+            }
+          }
+      val dynamicRanges =
+          videoCaps.supportedDynamicRanges.map { dr ->
+            when (dr) {
+              DynamicRange.SDR -> "SDR"
+              DynamicRange.HLG_10_BIT -> "HLG10"
+              DynamicRange.HDR10_10_BIT -> "HDR10"
+              DynamicRange.HDR10_PLUS_10_BIT -> "HDR10_PLUS"
+              DynamicRange.DOLBY_VISION_10_BIT -> "DOLBY_VISION_10B"
+              DynamicRange.DOLBY_VISION_8_BIT -> "DOLBY_VISION_8B"
+              else -> dr.toString()
+            }
+          }
+      CameraXVideoProbeInfo(
+          supportedQualities = qualities.distinct(),
+          supportedDynamicRanges = dynamicRanges.distinct(),
+          isStabilizationSupported = videoCaps.isStabilizationSupported,
+      )
+    } catch (_: Throwable) {
+      CameraXVideoProbeInfo()
     }
   }
 
@@ -354,6 +589,7 @@ class AndroidCameraXExtensionProber(
 class CameraCapabilityInspector(
     private val characteristicsSource: CameraCharacteristicsSource,
     private val extensionProber: CameraXExtensionProber? = null,
+    private val videoCodecProber: VideoCodecProber = AndroidVideoCodecProber(),
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT },
     private val manufacturerProvider: () -> String = { Build.MANUFACTURER.orEmpty() },
@@ -398,13 +634,15 @@ class CameraCapabilityInspector(
     }
 
     val extensionProbe = extensionProber?.probe()
+    val codecProbe = videoCodecProber.probe()
 
-    val cameras =
+    val initialCameras =
         allIds.map { cameraId ->
           val reader = characteristicsCache[cameraId]
           val isListed = listedSet.contains(cameraId)
           val parents = parentLogicalMap[cameraId].orEmpty().distinct()
           val extensions = extensionProbe?.extensionsByCameraId?.get(cameraId).orEmpty()
+          val cameraXVideo = extensionProbe?.videoByCameraId?.get(cameraId)
           if (reader == null) {
             emptyErrorCapability(
                 cameraId = cameraId,
@@ -421,8 +659,31 @@ class CameraCapabilityInspector(
                 listedInCameraIdList = isListed,
                 parentLogicalIds = parents,
                 extensions = extensions,
+                cameraXVideo = cameraXVideo,
+                codecProbe = codecProbe,
             )
           }
+        }
+
+    // Resolve OIS across physical sub-cameras (e.g. logical "0" inheriting OIS from physical "5"/"6")
+    val byId = initialCameras.associateBy { it.cameraId }
+    val cameras =
+        initialCameras.map { device ->
+          val directOis = device.manualSensor.opticalStabilizationModes.any { it == "ON" }
+          val oisPhysicalIds =
+              device.physicalCameraIds.filter { subId ->
+                byId[subId]?.manualSensor?.opticalStabilizationModes?.any { it == "ON" } == true
+              }
+          val supportsOis = directOis || oisPhysicalIds.isNotEmpty()
+          val updatedVideo =
+              device.videoCapabilities?.copy(
+                  supportsOpticalStabilization = supportsOis,
+              )
+          device.copy(
+              supportsOpticalStabilization = supportsOis,
+              oisSupportedPhysicalCameraIds = oisPhysicalIds,
+              videoCapabilities = updatedVideo,
+          )
         }
 
     return CameraCapabilityMatrixSnapshot(
@@ -446,6 +707,8 @@ class CameraCapabilityInspector(
       listedInCameraIdList: Boolean,
       parentLogicalIds: List<String>,
       extensions: List<CameraExtensionStatus>,
+      cameraXVideo: CameraXVideoProbeInfo?,
+      codecProbe: VideoCodecProbeResult,
   ): CameraDeviceCapability {
     val capabilitiesRaw = reader.availableCapabilities()
     val capabilityNames = capabilitiesRaw.map(::capabilityName).distinct()
@@ -465,6 +728,62 @@ class CameraCapabilityInspector(
     val maxResStreamCapabilities = reader.maxResolutionStreamCapabilities(sdkInt)
     val manualSensor = reader.manualSensorCapabilities(sdkInt)
     val hasFlashUnit = reader.hasFlashUnit()
+    val supportsTenBit =
+        if (sdkInt >= Build.VERSION_CODES.TIRAMISU) {
+          capabilitySet.contains(
+              CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT,
+          )
+        } else {
+          false
+        }
+    val supportedStillFormats =
+        streamCapabilities
+            .map { it.formatName }
+            .filter { STILL_FORMAT_NAMES.contains(it) }
+            .distinct()
+
+    val videoResolutions = reader.videoOutputResolutions()
+    val highSpeedFps = reader.highSpeedVideoFpsRanges()
+    val characteristicsDynamicRanges = reader.dynamicRangeProfiles(sdkInt)
+    val recommendedTenBit = reader.recommendedTenBitDynamicRangeProfile(sdkInt)
+    val fpsRanges = manualSensor.aeTargetFpsRanges
+    val derivedFrameRates =
+        (fpsRanges + highSpeedFps)
+            .filter { it.max > 0 }
+            .flatMap { range ->
+              if (range.min == range.max) listOf(range.max) else listOf(range.min, range.max)
+            }
+            .filter { it >= 15 }
+            .distinct()
+            .sorted()
+    val mergedQualities =
+        cameraXVideo?.supportedQualities?.takeIf { it.isNotEmpty() }
+            ?: inferQualitiesFromResolutions(videoResolutions)
+    val mergedDynamicRanges =
+        (characteristicsDynamicRanges + cameraXVideo?.supportedDynamicRanges.orEmpty()).distinct()
+    val supportsTenBitHdr =
+        supportsTenBit ||
+            mergedDynamicRanges.any { it != "STANDARD" && it != "SDR" } ||
+            (codecProbe.supportsTenBitHevc && supportsTenBit)
+    val supportsVideoStab =
+        (cameraXVideo?.isStabilizationSupported == true) ||
+            manualSensor.videoStabilizationModes.any { it != "OFF" }
+    val videoSummary =
+        VideoCapabilitiesSummary(
+            supportedQualities = mergedQualities,
+            supportedResolutions = videoResolutions,
+            aeTargetFpsRanges = fpsRanges,
+            supportedFrameRates = derivedFrameRates,
+            highSpeedFpsRanges = highSpeedFps,
+            stabilizationModes = manualSensor.videoStabilizationModes,
+            supportsVideoStabilization = supportsVideoStab,
+            supportsOpticalStabilization =
+                manualSensor.opticalStabilizationModes.any { it == "ON" },
+            supportedCodecs = codecProbe.supportedCodecs,
+            supportedDynamicRangeProfiles = mergedDynamicRanges,
+            supportsTenBitHdr = supportsTenBitHdr,
+            recommendedTenBitProfile = recommendedTenBit,
+        )
 
     return CameraDeviceCapability(
         cameraId = cameraId,
@@ -498,14 +817,7 @@ class CameraCapabilityInspector(
             ),
         supportsBurstCapture =
             capabilitySet.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE),
-        supportsTenBitDynamicRange =
-            if (sdkInt >= Build.VERSION_CODES.TIRAMISU) {
-              capabilitySet.contains(
-                  CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT,
-              )
-            } else {
-              false
-            },
+        supportsTenBitDynamicRange = supportsTenBit,
         supportsUltraHighResolution =
             if (sdkInt >= Build.VERSION_CODES.S) {
               capabilitySet.contains(
@@ -519,7 +831,26 @@ class CameraCapabilityInspector(
         manualSensor = manualSensor,
         cameraXExtensions = extensions,
         hasFlashUnit = hasFlashUnit,
+        supportedStillFormats = supportedStillFormats,
+        videoCapabilities = videoSummary,
     )
+  }
+
+  private fun inferQualitiesFromResolutions(resolutions: List<SizeInfo>): List<String> {
+    if (resolutions.isEmpty()) return emptyList()
+    val qualities = linkedSetOf<String>()
+    for (size in resolutions) {
+      val shortSide = minOf(size.width, size.height)
+      val longSide = maxOf(size.width, size.height)
+      when {
+        shortSide >= 4320 || longSide >= 7680 -> qualities.add("8K")
+        shortSide >= 2160 || longSide >= 3840 -> qualities.add("UHD")
+        shortSide >= 1080 || longSide >= 1920 -> qualities.add("FHD")
+        shortSide >= 720 || longSide >= 1280 -> qualities.add("HD")
+        shortSide >= 480 -> qualities.add("SD")
+      }
+    }
+    return qualities.toList()
   }
 
   private fun emptyErrorCapability(
@@ -577,6 +908,10 @@ class CameraCapabilityInspector(
 
   companion object {
     internal const val MAX_SAMPLE_RESOLUTIONS = 6
+    internal const val SDK_ANDROID_16 = 36
+    internal val DEFAULT_COLOR_TEMP_RANGE = IntRangeInfo(2000, 10000)
+    internal val STILL_FORMAT_NAMES =
+        setOf("JPEG", "RAW_SENSOR", "RAW10", "RAW12", "RAW_PRIVATE", "HEIC", "JPEG_R")
 
     fun lensFacingName(facing: Int?): String =
         when (facing) {
@@ -710,6 +1045,30 @@ class CameraCapabilityInspector(
           CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION ->
               "PREVIEW_STABILIZATION"
           else -> "VSTAB_$mode"
+        }
+
+    internal fun colorCorrectionModeName(mode: Int): String =
+        when (mode) {
+          CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX -> "TRANSFORM_MATRIX"
+          CameraMetadata.COLOR_CORRECTION_MODE_FAST -> "FAST"
+          CameraMetadata.COLOR_CORRECTION_MODE_HIGH_QUALITY -> "HIGH_QUALITY"
+          CameraMetadata.COLOR_CORRECTION_MODE_CCT -> "CCT"
+          else -> "CC_$mode"
+        }
+
+    internal fun dynamicRangeProfileName(profile: Long): String =
+        when (profile) {
+          DynamicRangeProfiles.STANDARD -> "STANDARD"
+          DynamicRangeProfiles.HLG10 -> "HLG10"
+          DynamicRangeProfiles.HDR10 -> "HDR10"
+          DynamicRangeProfiles.HDR10_PLUS -> "HDR10_PLUS"
+          DynamicRangeProfiles.DOLBY_VISION_10B_HDR_REF -> "DOLBY_VISION_10B_HDR_REF"
+          DynamicRangeProfiles.DOLBY_VISION_10B_HDR_REF_PO -> "DOLBY_VISION_10B_HDR_REF_PO"
+          DynamicRangeProfiles.DOLBY_VISION_10B_HDR_OEM -> "DOLBY_VISION_10B_HDR_OEM"
+          DynamicRangeProfiles.DOLBY_VISION_10B_HDR_OEM_PO -> "DOLBY_VISION_10B_HDR_OEM_PO"
+          DynamicRangeProfiles.DOLBY_VISION_8B_HDR_REF -> "DOLBY_VISION_8B_HDR_REF"
+          DynamicRangeProfiles.DOLBY_VISION_8B_HDR_OEM -> "DOLBY_VISION_8B_HDR_OEM"
+          else -> "PROFILE_0x${profile.toString(16).uppercase()}"
         }
   }
 }

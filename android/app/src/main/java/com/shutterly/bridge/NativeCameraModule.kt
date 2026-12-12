@@ -15,10 +15,16 @@ import com.shutterly.camera.CameraPermissionException
 import com.shutterly.camera.CameraSessionEventListener
 import com.shutterly.camera.CameraSessionManager
 import com.shutterly.camera.CameraStateChangedEvent
+import com.shutterly.camera.CameraWhiteBalanceMode
 import com.shutterly.camera.CapturePhotoOptions
 import com.shutterly.camera.DeviceOrientationMonitor
 import com.shutterly.camera.DeviceOrientationSample
 import com.shutterly.camera.FocusStateChangedEvent
+import com.shutterly.camera.ManualLensOptions
+import com.shutterly.camera.ProControlMode
+import com.shutterly.camera.ProControlsPatch
+import com.shutterly.camera.ProTelemetryEvent
+import com.shutterly.camera.RggbGains
 import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.StartVideoRecordingOptions
 import com.shutterly.camera.VideoRecordingEvent
@@ -48,6 +54,8 @@ interface CameraBridgeEventSink {
   fun emitVideoRecordingEvent(payload: WritableMap) {}
 
   fun emitDeviceOrientationChanged(payload: WritableMap) {}
+
+  fun emitProTelemetryChanged(payload: WritableMap) {}
 }
 
 /**
@@ -131,6 +139,17 @@ class NativeCameraModule(
               eventSink.emitVideoRecordingEvent(payload)
             } else {
               emitOnVideoRecordingEvent(payload)
+            }
+          }
+        }
+
+        override fun onProTelemetryChanged(event: ProTelemetryEvent) {
+          emitSafe("onProTelemetryChanged") {
+            val payload = mapper.toWritableMap(event)
+            if (eventSink != null) {
+              eventSink.emitProTelemetryChanged(payload)
+            } else {
+              emitOnProTelemetryChanged(payload)
             }
           }
         }
@@ -448,6 +467,75 @@ class NativeCameraModule(
     }
   }
 
+  override fun getProControlState(promise: Promise) {
+    try {
+      promise.resolve(mapper.toWritableMap(sessionManager.getProControlState()))
+    } catch (t: Throwable) {
+      promise.reject(ERROR_CONTROL_FAILED, "Failed to read Pro control state", t)
+    }
+  }
+
+  override fun setProControls(patch: ReadableMap, promise: Promise) {
+    val parsedPatch =
+        try {
+          parseProControlsPatch(patch)
+        } catch (e: IllegalArgumentException) {
+          promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+          return
+        }
+    scope.launch {
+      try {
+        val state = sessionManager.setProControls(parsedPatch)
+        promise.resolve(mapper.toWritableMap(state))
+      } catch (e: IllegalArgumentException) {
+        promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+      } catch (t: Throwable) {
+        promise.reject(ERROR_CONTROL_FAILED, "Failed to update Pro controls", t)
+      }
+    }
+  }
+
+  override fun resetProControls(promise: Promise) {
+    scope.launch {
+      try {
+        val state = sessionManager.resetProControls()
+        promise.resolve(mapper.toWritableMap(state))
+      } catch (t: Throwable) {
+        promise.reject(ERROR_CONTROL_FAILED, "Failed to reset Pro controls", t)
+      }
+    }
+  }
+
+  override fun selectManualLens(options: ReadableMap, promise: Promise) {
+    val parsedOptions =
+        try {
+          parseManualLensOptions(options)
+        } catch (e: IllegalArgumentException) {
+          promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+          return
+        }
+    scope.launch {
+      val lifecycleOwner = reactApplicationContext.currentActivity as? LifecycleOwner
+      if (lifecycleOwner == null) {
+        promise.reject(
+            ERROR_NO_LIFECYCLE,
+            "Current activity is unavailable or does not implement LifecycleOwner",
+        )
+        return@launch
+      }
+      try {
+        val status = sessionManager.selectManualLens(lifecycleOwner, parsedOptions)
+        promise.resolve(mapper.toWritableMap(status))
+      } catch (e: CameraPermissionException) {
+        promise.reject(ERROR_PERMISSION_DENIED, e.message, e)
+      } catch (e: IllegalArgumentException) {
+        promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+      } catch (t: Throwable) {
+        promise.reject(ERROR_PREVIEW_FAILED, "Failed to select manual lens", t)
+      }
+    }
+  }
+
   private fun parseCaptureOptions(options: ReadableMap): CapturePhotoOptions {
     val aspectRatio =
         readOptionalString(options, "aspectRatio")?.let { raw ->
@@ -523,6 +611,92 @@ class NativeCameraModule(
         gridEnabled = gridEnabled,
         levelEnabled = levelEnabled,
     )
+  }
+
+  private fun parseProControlsPatch(patch: ReadableMap): ProControlsPatch {
+    val isoMode = readOptionalString(patch, "isoMode")?.let(ProControlMode::fromString)
+    val manualIso =
+        readOptionalNumber(patch, "manualIso")?.let { raw ->
+          require(raw.isFinite() && raw > 0.0) { "manualIso must be a positive finite number." }
+          raw.roundToInt()
+        }
+    val shutterMode = readOptionalString(patch, "shutterMode")?.let(ProControlMode::fromString)
+    val manualShutterSpeedNs =
+        readOptionalNumber(patch, "manualShutterSpeedNs")?.let { raw ->
+          require(raw.isFinite() && raw > 0.0) {
+            "manualShutterSpeedNs must be a positive finite number."
+          }
+          Math.round(raw)
+        }
+    val focusMode = readOptionalString(patch, "focusMode")?.let(ProControlMode::fromString)
+    val manualFocusDistanceDiopters =
+        readOptionalNumber(patch, "manualFocusDistanceDiopters")?.let { raw ->
+          require(raw.isFinite() && raw >= 0.0) {
+            "manualFocusDistanceDiopters must be a non-negative finite number."
+          }
+          raw.toFloat()
+        }
+    val wbMode = readOptionalString(patch, "wbMode")?.let(CameraWhiteBalanceMode::fromString)
+    val colorTemperatureKelvin =
+        readOptionalNumber(patch, "colorTemperatureKelvin")?.let { raw ->
+          require(raw.isFinite() && raw > 0.0) {
+            "colorTemperatureKelvin must be a positive finite number."
+          }
+          raw.roundToInt()
+        }
+    val rggbGains = readOptionalMap(patch, "rggbGains")?.let(::parseRggbGains)
+    val afLocked = readOptionalBoolean(patch, "afLocked")
+    val aeLocked = readOptionalBoolean(patch, "aeLocked")
+
+    return ProControlsPatch(
+        isoMode = isoMode,
+        manualIso = manualIso,
+        shutterMode = shutterMode,
+        manualShutterSpeedNs = manualShutterSpeedNs,
+        focusMode = focusMode,
+        manualFocusDistanceDiopters = manualFocusDistanceDiopters,
+        wbMode = wbMode,
+        colorTemperatureKelvin = colorTemperatureKelvin,
+        rggbGains = rggbGains,
+        afLocked = afLocked,
+        aeLocked = aeLocked,
+    )
+  }
+
+  private fun parseRggbGains(map: ReadableMap): RggbGains {
+    val red = readRequiredFiniteFloat(map, "red")
+    val greenEven = readRequiredFiniteFloat(map, "greenEven")
+    val greenOdd = readRequiredFiniteFloat(map, "greenOdd")
+    val blue = readRequiredFiniteFloat(map, "blue")
+    return RggbGains(red = red, greenEven = greenEven, greenOdd = greenOdd, blue = blue)
+  }
+
+  private fun parseManualLensOptions(options: ReadableMap): ManualLensOptions {
+    val cameraId =
+        readOptionalString(options, "cameraId")?.trim()?.takeIf(String::isNotEmpty)
+            ?: throw IllegalArgumentException("cameraId is required.")
+    val zoomRatio =
+        readOptionalNumber(options, "zoomRatio")?.let { raw ->
+          require(raw.isFinite() && raw > 0.0) { "zoomRatio must be a positive finite number." }
+          raw.toFloat()
+        }
+    return ManualLensOptions(cameraId = cameraId, zoomRatio = zoomRatio)
+  }
+
+  private fun readRequiredFiniteFloat(map: ReadableMap, key: String): Float {
+    val value =
+        readOptionalNumber(map, key)
+            ?: throw IllegalArgumentException("Expected finite number for '$key'.")
+    require(value.isFinite() && value > 0.0) { "'$key' must be a positive finite number." }
+    return value.toFloat()
+  }
+
+  private fun readOptionalMap(map: ReadableMap, key: String): ReadableMap? {
+    if (!map.hasKey(key) || map.isNull(key)) return null
+    if (map.getType(key) != ReadableType.Map) {
+      throw IllegalArgumentException("Expected object map for '$key'.")
+    }
+    return map.getMap(key)
   }
 
   private fun readOptionalString(map: ReadableMap, key: String): String? {

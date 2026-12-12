@@ -2,29 +2,38 @@ import {
   addCameraStateListener,
   addDeviceOrientationListener,
   addFocusStateListener,
+  addProTelemetryListener,
   addShutterListener,
   addVideoRecordingListener,
   addZoomChangedListener,
   cancelCameraFocus,
   capturePhoto,
   captureSmokePhoto,
+  clampColorTemperatureKelvin,
   clampExposureCompensationIndex,
+  clampFocusDistanceDiopters,
   clampFocusPoint,
+  clampIso,
   clampLinearZoom,
+  clampShutterSpeedNs,
   clampZoomRatio,
   focusCameraAtPoint,
   getCameraCapabilities,
   getCameraPreferences,
+  getProControlState,
   getVideoRecordingStatus,
   isNativeCameraAvailable,
   normalizeCameraCapabilityMatrix,
   pauseVideoRecording,
+  resetProControls,
   resumeVideoRecording,
+  selectManualLens,
   setCameraAspectRatio,
   setCameraExposureCompensation,
   setCameraFlashMode,
   setCameraLinearZoom,
   setCameraZoomRatio,
+  setProControls,
   startCameraPreview,
   startDeviceOrientationUpdates,
   startVideoRecording,
@@ -39,6 +48,7 @@ import type {
   CameraStateChangedEventPayload,
   DeviceOrientationEventPayload,
   FocusStateChangedEventPayload,
+  ProTelemetryEventPayload,
   ShutterEventPayload,
   Spec as NativeCameraSpec,
   VideoRecordingEventPayload,
@@ -296,6 +306,67 @@ function createFakeSpec(
     startOrientationUpdates: jest.fn().mockResolvedValue(true),
     stopOrientationUpdates: jest.fn().mockResolvedValue(undefined),
     onDeviceOrientationChanged: jest.fn().mockReturnValue({ remove: jest.fn() }),
+    getProControlState: jest.fn().mockResolvedValue({
+      cameraId: '0',
+      isoMode: 'AUTO',
+      shutterMode: 'AUTO',
+      focusMode: 'AUTO',
+      wbMode: 'AUTO',
+      afLocked: false,
+      aeLocked: false,
+      isFixedFocus: false,
+      isManualSensorSupported: true,
+      isManualFocusSupported: true,
+      isManualWhiteBalanceSupported: true,
+      isAfLockSupported: true,
+      isAeLockSupported: true,
+      activePhysicalCameraId: '5',
+    }),
+    setProControls: jest.fn().mockResolvedValue({
+      cameraId: '0',
+      isoMode: 'MANUAL',
+      manualIso: 400,
+      shutterMode: 'MANUAL',
+      manualShutterSpeedNs: 10000000,
+      focusMode: 'MANUAL',
+      manualFocusDistanceDiopters: 2.5,
+      wbMode: 'MANUAL',
+      colorTemperatureKelvin: 5200,
+      afLocked: false,
+      aeLocked: true,
+      isFixedFocus: false,
+      isManualSensorSupported: true,
+      isManualFocusSupported: true,
+      isManualWhiteBalanceSupported: true,
+      isAfLockSupported: true,
+      isAeLockSupported: true,
+      activePhysicalCameraId: '5',
+    }),
+    resetProControls: jest.fn().mockResolvedValue({
+      cameraId: '0',
+      isoMode: 'AUTO',
+      shutterMode: 'AUTO',
+      focusMode: 'AUTO',
+      wbMode: 'AUTO',
+      afLocked: false,
+      aeLocked: false,
+      isFixedFocus: false,
+      isManualSensorSupported: true,
+      isManualFocusSupported: true,
+      isManualWhiteBalanceSupported: true,
+      isAfLockSupported: true,
+      isAeLockSupported: true,
+      activePhysicalCameraId: '5',
+    }),
+    selectManualLens: jest.fn().mockResolvedValue({
+      isPreviewActive: true,
+      activeCameraId: '0',
+      lensFacing: 'BACK',
+      hasAttachedSurface: true,
+      hasBoundImageCapture: true,
+      sessionState: 'PREVIEWING',
+    }),
+    onProTelemetryChanged: jest.fn().mockReturnValue({ remove: jest.fn() }),
     getConstants: () => ({}),
     ...overrides,
   };
@@ -769,5 +840,133 @@ describe('NativeCamera TS wrapper', () => {
     });
     sub.remove();
     expect(removeOrientationListener).toHaveBeenCalledTimes(1);
+  });
+
+  it('clamps Pro manual parameters safely within hardware ranges', () => {
+    expect(clampIso(10, { min: 25, max: 3200 })).toBe(25);
+    expect(clampIso(6400, { min: 25, max: 3200 })).toBe(3200);
+    expect(clampIso(Number.NaN, { min: 25, max: 3200 })).toBe(25);
+
+    expect(
+      clampShutterSpeedNs(1000, { min: 49854, max: 149993768 }),
+    ).toBe(49854);
+    expect(
+      clampShutterSpeedNs(500000000, { min: 49854, max: 149993768 }),
+    ).toBe(149993768);
+
+    expect(clampFocusDistanceDiopters(15.0, 10.0)).toBe(10.0);
+    expect(clampFocusDistanceDiopters(-2.0, 10.0)).toBe(0);
+    expect(clampFocusDistanceDiopters(5.0, 0.0)).toBe(0);
+
+    expect(clampColorTemperatureKelvin(1500, { min: 2000, max: 10000 })).toBe(
+      2000,
+    );
+    expect(clampColorTemperatureKelvin(12000, { min: 2000, max: 10000 })).toBe(
+      10000,
+    );
+  });
+
+  it('delegates Pro control commands, manual lens selection, and normalizes onProTelemetryChanged', async () => {
+    let telemetryHandler:
+      | ((payload: ProTelemetryEventPayload) => void)
+      | undefined;
+    const removeTelemetryListener = jest.fn();
+
+    const fakeSpec = createFakeSpec({
+      onProTelemetryChanged: jest.fn().mockImplementation(handler => {
+        telemetryHandler = handler;
+        return { remove: removeTelemetryListener };
+      }),
+    });
+
+    const initial = await getProControlState(fakeSpec);
+    expect(initial.isoMode).toBe('AUTO');
+    expect(initial.activePhysicalCameraId).toBe('5');
+
+    const updated = await setProControls(
+      {
+        isoMode: 'MANUAL',
+        manualIso: 400.4,
+        shutterMode: 'MANUAL',
+        manualShutterSpeedNs: 10_000_000,
+        focusMode: 'MANUAL',
+        manualFocusDistanceDiopters: 2.5,
+        wbMode: 'MANUAL',
+        colorTemperatureKelvin: 5200.2,
+        aeLocked: true,
+      },
+      fakeSpec,
+    );
+    expect(fakeSpec.setProControls).toHaveBeenCalledWith({
+      isoMode: 'MANUAL',
+      manualIso: 400,
+      shutterMode: 'MANUAL',
+      manualShutterSpeedNs: 10_000_000,
+      focusMode: 'MANUAL',
+      manualFocusDistanceDiopters: 2.5,
+      wbMode: 'MANUAL',
+      colorTemperatureKelvin: 5200,
+      aeLocked: true,
+    });
+    expect(updated.isoMode).toBe('MANUAL');
+    expect(updated.manualIso).toBe(400);
+    expect(updated.aeLocked).toBe(true);
+
+    const reset = await resetProControls(fakeSpec);
+    expect(reset.isoMode).toBe('AUTO');
+    expect(reset.wbMode).toBe('AUTO');
+
+    await selectManualLens({ cameraId: ' 0 ', zoomRatio: 3.0 }, fakeSpec);
+    expect(fakeSpec.selectManualLens).toHaveBeenCalledWith({
+      cameraId: '0',
+      zoomRatio: 3.0,
+    });
+
+    const listener = jest.fn();
+    const sub = addProTelemetryListener(listener, fakeSpec);
+    telemetryHandler?.({
+      cameraId: ' 0 ',
+      activePhysicalCameraId: ' 6 ',
+      activeFocalLengthMm: 7.0,
+      activeApertureFNumber: 2.4,
+      iso: 200.4,
+      shutterSpeedNs: 8_333_333.2,
+      focusDistanceDiopters: 1.25,
+      colorTemperature: 5600.1,
+      afLocked: true,
+      aeLocked: false,
+      isoMode: 'manual',
+      shutterMode: 'auto',
+      focusMode: 'auto',
+      wbMode: 'daylight',
+      isFixedFocus: false,
+      afState: ' FOCUSED_LOCKED ',
+      aeState: ' CONVERGED ',
+      awbState: ' CONVERGED ',
+      timestampMs: 999,
+    });
+    expect(listener).toHaveBeenCalledWith({
+      cameraId: '0',
+      activePhysicalCameraId: '6',
+      activeFocalLengthMm: 7.0,
+      activeApertureFNumber: 2.4,
+      iso: 200,
+      shutterSpeedNs: 8_333_333,
+      focusDistanceDiopters: 1.25,
+      colorTemperature: 5600,
+      afLocked: true,
+      aeLocked: false,
+      isoMode: 'MANUAL',
+      shutterMode: 'AUTO',
+      focusMode: 'AUTO',
+      wbMode: 'DAYLIGHT',
+      isFixedFocus: false,
+      afState: 'FOCUSED_LOCKED',
+      aeState: 'CONVERGED',
+      awbState: 'CONVERGED',
+      timestampMs: 999,
+    });
+    sub.remove();
+    expect(removeTelemetryListener).toHaveBeenCalledTimes(1);
   });
 });

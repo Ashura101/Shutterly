@@ -21,9 +21,15 @@ import NativeCamera, {
   type FocusStateChangedEventPayload,
   type PhotoCaptureResultPayload,
   type PreservedExifMetadataPayload,
+  type ProControlStatePayload,
+  type ProControlsPatchPayload,
+  type ProTelemetryEventPayload,
+  type RggbGainsPayload,
+  type SelectManualLensOptionsPayload,
   type ShutterEventPayload,
   type SmokeCaptureResultPayload,
   type Spec as NativeCameraSpec,
+  type VideoCapabilitiesSummaryPayload,
   type VideoRecordingEventPayload,
   type VideoRecordingResultPayload,
   type VideoRecordingStatusPayload,
@@ -37,6 +43,7 @@ export type CameraLongRange = CameraLongRangePayload;
 export type CameraFloatRange = CameraFloatRangePayload;
 export type CameraStreamCapability = CameraStreamCapabilityPayload;
 export type CameraManualSensor = CameraManualSensorPayload;
+export type CameraVideoCapabilities = VideoCapabilitiesSummaryPayload;
 export type CameraExtensionStatus = CameraExtensionStatusPayload;
 export type CameraDeviceCapability = CameraDeviceCapabilityPayload;
 export type CameraCapabilityMatrix = CameraCapabilityMatrixPayload;
@@ -184,6 +191,56 @@ export type DeviceOrientationEvent = Omit<
   orientationDegrees: DeviceOrientationQuarterTurn;
 };
 
+export type ProControlMode = 'AUTO' | 'MANUAL';
+export type CameraWhiteBalanceMode =
+  | 'AUTO'
+  | 'INCANDESCENT'
+  | 'FLUORESCENT'
+  | 'WARM_FLUORESCENT'
+  | 'DAYLIGHT'
+  | 'CLOUDY_DAYLIGHT'
+  | 'TWILIGHT'
+  | 'SHADE'
+  | 'MANUAL';
+
+export type RggbGains = RggbGainsPayload;
+
+export type ProControlsPatch = {
+  isoMode?: ProControlMode;
+  manualIso?: number;
+  shutterMode?: ProControlMode;
+  manualShutterSpeedNs?: number;
+  focusMode?: ProControlMode;
+  manualFocusDistanceDiopters?: number;
+  wbMode?: CameraWhiteBalanceMode;
+  colorTemperatureKelvin?: number;
+  rggbGains?: RggbGains;
+  afLocked?: boolean;
+  aeLocked?: boolean;
+};
+
+export type ProControlState = Omit<
+  ProControlStatePayload,
+  'isoMode' | 'shutterMode' | 'focusMode' | 'wbMode'
+> & {
+  isoMode: ProControlMode;
+  shutterMode: ProControlMode;
+  focusMode: ProControlMode;
+  wbMode: CameraWhiteBalanceMode;
+};
+
+export type SelectManualLensOptions = SelectManualLensOptionsPayload;
+
+export type ProTelemetryEvent = Omit<
+  ProTelemetryEventPayload,
+  'isoMode' | 'shutterMode' | 'focusMode' | 'wbMode'
+> & {
+  isoMode: ProControlMode;
+  shutterMode: ProControlMode;
+  focusMode: ProControlMode;
+  wbMode: CameraWhiteBalanceMode;
+};
+
 export function isNativeCameraAvailable(
   nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
 ): boolean {
@@ -306,6 +363,67 @@ export function clampExposureCompensationIndex(
   }
   const rounded = Math.round(index);
   return Math.min(max, Math.max(min, rounded));
+}
+
+export function clampIso(iso: number, range?: CameraIntRange): number {
+  const min =
+    range && Number.isFinite(range.min) ? Math.max(1, Math.trunc(range.min)) : 100;
+  const max =
+    range && Number.isFinite(range.max)
+      ? Math.max(min, Math.trunc(range.max))
+      : min;
+  if (!Number.isFinite(iso)) {
+    return min;
+  }
+  return Math.min(max, Math.max(min, Math.round(iso)));
+}
+
+export function clampShutterSpeedNs(
+  shutterNs: number,
+  range?: CameraLongRange,
+): number {
+  const min =
+    range && Number.isFinite(range.min) ? Math.max(1, Math.trunc(range.min)) : 1_000_000;
+  const max =
+    range && Number.isFinite(range.max)
+      ? Math.max(min, Math.trunc(range.max))
+      : min;
+  if (!Number.isFinite(shutterNs)) {
+    return min;
+  }
+  return Math.min(max, Math.max(min, Math.round(shutterNs)));
+}
+
+export function clampFocusDistanceDiopters(
+  diopters: number,
+  minFocusDistanceDiopters?: number,
+): number {
+  const max =
+    minFocusDistanceDiopters != null &&
+    Number.isFinite(minFocusDistanceDiopters) &&
+    minFocusDistanceDiopters > 0
+      ? minFocusDistanceDiopters
+      : 0;
+  if (!Number.isFinite(diopters) || max <= 0) {
+    return 0;
+  }
+  return Math.min(max, Math.max(0, diopters));
+}
+
+export function clampColorTemperatureKelvin(
+  kelvin: number,
+  range?: CameraIntRange,
+): number {
+  const min =
+    range && Number.isFinite(range.min) ? Math.max(1000, Math.trunc(range.min)) : 2000;
+  const max =
+    range && Number.isFinite(range.max)
+      ? Math.max(min, Math.trunc(range.max))
+      : 10000;
+  if (!Number.isFinite(kelvin)) {
+    return Math.min(max, Math.max(min, 5500));
+  }
+  return Math.min(max, Math.max(min, Math.round(kelvin)));
 }
 
 export async function setCameraZoomRatio(
@@ -604,6 +722,104 @@ export function addDeviceOrientationListener(
   }
   return nativeModule.onDeviceOrientationChanged(payload => {
     listener(normalizeDeviceOrientationEvent(payload));
+  });
+}
+
+export async function getProControlState(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<ProControlState> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.getProControlState();
+  return normalizeProControlState(payload);
+}
+
+export async function setProControls(
+  patch: ProControlsPatch,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<ProControlState> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payloadPatch: ProControlsPatchPayload = {
+    ...(patch.isoMode !== undefined ? { isoMode: patch.isoMode } : {}),
+    ...(patch.manualIso !== undefined && Number.isFinite(patch.manualIso)
+      ? { manualIso: Math.round(patch.manualIso) }
+      : {}),
+    ...(patch.shutterMode !== undefined
+      ? { shutterMode: patch.shutterMode }
+      : {}),
+    ...(patch.manualShutterSpeedNs !== undefined &&
+    Number.isFinite(patch.manualShutterSpeedNs)
+      ? { manualShutterSpeedNs: Math.round(patch.manualShutterSpeedNs) }
+      : {}),
+    ...(patch.focusMode !== undefined ? { focusMode: patch.focusMode } : {}),
+    ...(patch.manualFocusDistanceDiopters !== undefined &&
+    Number.isFinite(patch.manualFocusDistanceDiopters)
+      ? { manualFocusDistanceDiopters: patch.manualFocusDistanceDiopters }
+      : {}),
+    ...(patch.wbMode !== undefined ? { wbMode: patch.wbMode } : {}),
+    ...(patch.colorTemperatureKelvin !== undefined &&
+    Number.isFinite(patch.colorTemperatureKelvin)
+      ? { colorTemperatureKelvin: Math.round(patch.colorTemperatureKelvin) }
+      : {}),
+    ...(patch.rggbGains !== undefined
+      ? {
+          rggbGains: {
+            red: patch.rggbGains.red,
+            greenEven: patch.rggbGains.greenEven,
+            greenOdd: patch.rggbGains.greenOdd,
+            blue: patch.rggbGains.blue,
+          },
+        }
+      : {}),
+    ...(patch.afLocked !== undefined
+      ? { afLocked: Boolean(patch.afLocked) }
+      : {}),
+    ...(patch.aeLocked !== undefined
+      ? { aeLocked: Boolean(patch.aeLocked) }
+      : {}),
+  };
+  const payload = await nativeModule.setProControls(payloadPatch);
+  return normalizeProControlState(payload);
+}
+
+export async function resetProControls(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<ProControlState> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.resetProControls();
+  return normalizeProControlState(payload);
+}
+
+export async function selectManualLens(
+  options: SelectManualLensOptions,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<CameraPreviewStatus> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const cameraId = options.cameraId.trim();
+  return nativeModule.selectManualLens({
+    cameraId,
+    ...(options.zoomRatio != null && Number.isFinite(options.zoomRatio)
+      ? { zoomRatio: options.zoomRatio }
+      : {}),
+  });
+}
+
+export function addProTelemetryListener(
+  listener: (event: ProTelemetryEvent) => void,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): EventSubscription {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  return nativeModule.onProTelemetryChanged(payload => {
+    listener(normalizeProTelemetryEvent(payload));
   });
 }
 
@@ -963,6 +1179,116 @@ export function normalizeDeviceOrientationEvent(
   };
 }
 
+export function normalizeProControlState(
+  payload: ProControlStatePayload,
+): ProControlState {
+  return {
+    ...(payload.cameraId ? { cameraId: normalizeLabel(payload.cameraId) } : {}),
+    isoMode: normalizeProControlMode(payload.isoMode),
+    ...(payload.manualIso != null && Number.isFinite(payload.manualIso)
+      ? { manualIso: Math.trunc(payload.manualIso) }
+      : {}),
+    shutterMode: normalizeProControlMode(payload.shutterMode),
+    ...(payload.manualShutterSpeedNs != null &&
+    Number.isFinite(payload.manualShutterSpeedNs)
+      ? { manualShutterSpeedNs: Math.trunc(payload.manualShutterSpeedNs) }
+      : {}),
+    focusMode: normalizeProControlMode(payload.focusMode),
+    ...(payload.manualFocusDistanceDiopters != null &&
+    Number.isFinite(payload.manualFocusDistanceDiopters)
+      ? { manualFocusDistanceDiopters: payload.manualFocusDistanceDiopters }
+      : {}),
+    wbMode: normalizeWhiteBalanceMode(payload.wbMode),
+    ...(payload.colorTemperatureKelvin != null &&
+    Number.isFinite(payload.colorTemperatureKelvin)
+      ? { colorTemperatureKelvin: Math.trunc(payload.colorTemperatureKelvin) }
+      : {}),
+    ...(payload.rggbGains ? { rggbGains: { ...payload.rggbGains } } : {}),
+    afLocked: Boolean(payload.afLocked),
+    aeLocked: Boolean(payload.aeLocked),
+    isFixedFocus: Boolean(payload.isFixedFocus),
+    isManualSensorSupported: Boolean(payload.isManualSensorSupported),
+    isManualFocusSupported: Boolean(payload.isManualFocusSupported),
+    isManualWhiteBalanceSupported: Boolean(
+      payload.isManualWhiteBalanceSupported,
+    ),
+    isAfLockSupported: Boolean(payload.isAfLockSupported),
+    isAeLockSupported: Boolean(payload.isAeLockSupported),
+    ...(payload.activePhysicalCameraId
+      ? { activePhysicalCameraId: normalizeLabel(payload.activePhysicalCameraId) }
+      : {}),
+  };
+}
+
+export function normalizeProTelemetryEvent(
+  payload: ProTelemetryEventPayload,
+): ProTelemetryEvent {
+  return {
+    cameraId: normalizeLabel(payload.cameraId),
+    ...(payload.activePhysicalCameraId
+      ? { activePhysicalCameraId: normalizeLabel(payload.activePhysicalCameraId) }
+      : {}),
+    ...(payload.activeFocalLengthMm != null &&
+    Number.isFinite(payload.activeFocalLengthMm)
+      ? { activeFocalLengthMm: payload.activeFocalLengthMm }
+      : {}),
+    ...(payload.activeApertureFNumber != null &&
+    Number.isFinite(payload.activeApertureFNumber)
+      ? { activeApertureFNumber: payload.activeApertureFNumber }
+      : {}),
+    ...(payload.iso != null && Number.isFinite(payload.iso)
+      ? { iso: Math.trunc(payload.iso) }
+      : {}),
+    ...(payload.shutterSpeedNs != null &&
+    Number.isFinite(payload.shutterSpeedNs)
+      ? { shutterSpeedNs: Math.trunc(payload.shutterSpeedNs) }
+      : {}),
+    ...(payload.focusDistanceDiopters != null &&
+    Number.isFinite(payload.focusDistanceDiopters)
+      ? { focusDistanceDiopters: payload.focusDistanceDiopters }
+      : {}),
+    ...(payload.colorTemperature != null &&
+    Number.isFinite(payload.colorTemperature)
+      ? { colorTemperature: Math.trunc(payload.colorTemperature) }
+      : {}),
+    afLocked: Boolean(payload.afLocked),
+    aeLocked: Boolean(payload.aeLocked),
+    isoMode: normalizeProControlMode(payload.isoMode),
+    shutterMode: normalizeProControlMode(payload.shutterMode),
+    focusMode: normalizeProControlMode(payload.focusMode),
+    wbMode: normalizeWhiteBalanceMode(payload.wbMode),
+    isFixedFocus: Boolean(payload.isFixedFocus),
+    ...(payload.afState ? { afState: payload.afState.trim() } : {}),
+    ...(payload.aeState ? { aeState: payload.aeState.trim() } : {}),
+    ...(payload.awbState ? { awbState: payload.awbState.trim() } : {}),
+    timestampMs: Number.isFinite(payload.timestampMs) ? payload.timestampMs : 0,
+  };
+}
+
+function normalizeProControlMode(value: string | undefined): ProControlMode {
+  return value?.trim().toUpperCase() === 'MANUAL' ? 'MANUAL' : 'AUTO';
+}
+
+function normalizeWhiteBalanceMode(
+  value: string | undefined,
+): CameraWhiteBalanceMode {
+  const upper = value?.trim().toUpperCase();
+  switch (upper) {
+    case 'INCANDESCENT':
+    case 'FLUORESCENT':
+    case 'WARM_FLUORESCENT':
+    case 'DAYLIGHT':
+    case 'CLOUDY_DAYLIGHT':
+    case 'TWILIGHT':
+    case 'SHADE':
+    case 'MANUAL':
+    case 'AUTO':
+      return upper;
+    default:
+      return 'AUTO';
+  }
+}
+
 function normalizeQuarterTurn(value: number | undefined): DeviceOrientationQuarterTurn {
   if (value == null || !Number.isFinite(value)) {
     return 0;
@@ -1091,16 +1417,36 @@ function normalizeDeviceCapability(
       : [],
     capabilities: Array.isArray(device.capabilities) ? device.capabilities : [],
     streamCapabilities: Array.isArray(device.streamCapabilities)
-      ? device.streamCapabilities
+      ? device.streamCapabilities.map(stream => ({
+          ...stream,
+          resolutions: Array.isArray(stream.resolutions)
+            ? stream.resolutions
+            : stream.sampleResolutions,
+        }))
       : [],
     maxResolutionStreamCapabilities: Array.isArray(
       device.maxResolutionStreamCapabilities,
     )
       ? device.maxResolutionStreamCapabilities
       : [],
+    manualSensor: {
+      ...device.manualSensor,
+      ...(Array.isArray(device.manualSensor.colorCorrectionModes)
+        ? { colorCorrectionModes: device.manualSensor.colorCorrectionModes }
+        : {}),
+      ...(Array.isArray(device.manualSensor.aeTargetFpsRanges)
+        ? { aeTargetFpsRanges: device.manualSensor.aeTargetFpsRanges }
+        : {}),
+    },
     cameraXExtensions: Array.isArray(device.cameraXExtensions)
       ? device.cameraXExtensions
       : [],
+    ...(device.oisSupportedPhysicalCameraIds
+      ? { oisSupportedPhysicalCameraIds: device.oisSupportedPhysicalCameraIds }
+      : {}),
+    ...(device.supportedStillFormats
+      ? { supportedStillFormats: device.supportedStillFormats }
+      : {}),
   };
 }
 

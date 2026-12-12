@@ -26,6 +26,20 @@ data class LensCapabilityProfile(
     val supportsRaw: Boolean,
     val supportsTenBitDynamicRange: Boolean,
     val supportedExtensions: List<String>,
+    val isoRange: IntRangeInfo? = null,
+    val exposureTimeRangeNs: LongRangeInfo? = null,
+    val hyperfocalDistanceDiopters: Float? = null,
+    val awbModes: List<String> = emptyList(),
+    val colorCorrectionModes: List<String> = emptyList(),
+    val colorTemperatureRange: IntRangeInfo? = null,
+    val supportsManualSensor: Boolean = false,
+    val supportsManualWhiteBalance: Boolean = false,
+    val supportsColorTemperature: Boolean = false,
+    val aeLockAvailable: Boolean = false,
+    val awbLockAvailable: Boolean = false,
+    val supportsOpticalStabilization: Boolean = false,
+    val supportedStillFormats: List<String> = emptyList(),
+    val videoCapabilities: VideoCapabilitiesSummary? = null,
 )
 
 /** Preset zoom/camera entry for the camera HUD (e.g., 0.6×, 1×, 3× rear; 1× front). */
@@ -164,6 +178,82 @@ class CameraCapabilityRegistry {
     )
   }
 
+  /** Clamps [requestedIso] to the hardware `SENSOR_INFO_SENSITIVITY_RANGE`, or `null` if unavailable. */
+  fun clampIso(cameraId: String, requestedIso: Int): Int? {
+    val range = current.profilesById[cameraId]?.isoRange ?: return null
+    if (range.min > range.max) return null
+    return requestedIso.coerceIn(range.min, range.max)
+  }
+
+  /** Clamps [requestedNs] to `SENSOR_INFO_EXPOSURE_TIME_RANGE`, or `null` if unavailable. */
+  fun clampShutterSpeedNs(cameraId: String, requestedNs: Long): Long? {
+    val range = current.profilesById[cameraId]?.exposureTimeRangeNs ?: return null
+    if (range.min > range.max) return null
+    return requestedNs.coerceIn(range.min, range.max)
+  }
+
+  /**
+   * Clamps [requestedDiopters] to `[0f, minimumFocusDistanceDiopters]`, returning `null` if focus
+   * is fixed at [zoomRatio] or minimum focus distance is unavailable.
+   */
+  fun clampFocusDistanceDiopters(
+      cameraId: String,
+      requestedDiopters: Float,
+      zoomRatio: Float = 1.0f,
+  ): Float? {
+    if (isFixedFocusAtZoom(cameraId, zoomRatio)) return null
+    val profile = current.profilesById[cameraId] ?: return null
+    val maxDiopters = profile.minimumFocusDistanceDiopters ?: return null
+    if (maxDiopters <= 0.0f) return null
+    return requestedDiopters.coerceIn(0.0f, maxDiopters)
+  }
+
+  /** Clamps [requestedKelvin] to the supported color temperature range, or `null` if unsupported. */
+  fun clampColorTemperatureKelvin(cameraId: String, requestedKelvin: Int): Int? {
+    val profile = current.profilesById[cameraId] ?: return null
+    if (!profile.supportsManualWhiteBalance && !profile.supportsColorTemperature) return null
+    val range = profile.colorTemperatureRange ?: IntRangeInfo(2000, 10000)
+    if (range.min > range.max) return null
+    return requestedKelvin.coerceIn(range.min, range.max)
+  }
+
+  /**
+   * Resolves the physical sub-camera profile attributed to [cameraId] at [zoomRatio] when
+   * [cameraId] is a logical multi-camera (e.g. on S25 logical `"0"`: `< 1.0×` -> ultrawide `"2"`,
+   * `1.0×..<3.0×` -> main wide `"5"`, `>= 3.0×` -> `3×` tele `"6"`).
+   */
+  fun resolvePhysicalSubCameraForZoom(
+      cameraId: String,
+      zoomRatio: Float,
+  ): LensCapabilityProfile? {
+    val profile = current.profilesById[cameraId] ?: return null
+    if (!profile.isLogicalMultiCamera || profile.physicalCameraIds.isEmpty()) return null
+    val subProfiles = profile.physicalCameraIds.mapNotNull { current.profilesById[it] }
+    if (subProfiles.isEmpty()) return null
+
+    if (zoomRatio < 1.0f - ZOOM_EPSILON) {
+      return findUltrawideSubCamera(profile, current.profilesById)
+    }
+    if (zoomRatio >= TELE_3X_ZOOM - ZOOM_EPSILON) {
+      val logicalFocal = profile.focalLengthsMm.maxOrNull() ?: 0f
+      val teleSub =
+          subProfiles
+              .filter { (it.focalLengthsMm.maxOrNull() ?: 0f) > logicalFocal + 0.2f }
+              .maxByOrNull { it.focalLengthsMm.maxOrNull() ?: 0f }
+      if (teleSub != null) return teleSub
+    }
+    // Default / 1x physical main wide sensor (focal length closest to logical primary)
+    val logicalFocal = profile.focalLengthsMm.firstOrNull()
+    return if (logicalFocal != null) {
+      subProfiles.minByOrNull { sub ->
+        val subFocal = sub.focalLengthsMm.firstOrNull() ?: Float.MAX_VALUE
+        abs(subFocal - logicalFocal)
+      }
+    } else {
+      subProfiles.firstOrNull { !it.isFixedFocus } ?: subProfiles.firstOrNull()
+    }
+  }
+
   /**
    * Determines whether focus is fixed for [cameraId] at [zoomRatio]. On logical multi-cameras
    * (such as S25 `cameraId=0`), zooming below `1.0×` switches to the ultrawide physical lens, which
@@ -200,6 +290,10 @@ class CameraCapabilityRegistry {
               it == "ON_AUTO_FLASH" || it == "ON_ALWAYS_FLASH" || it == "ON_AUTO_FLASH_REDEYE"
             }
 
+    val supportsOis =
+        device.supportsOpticalStabilization ||
+            device.manualSensor.opticalStabilizationModes.any { it == "ON" }
+
     return LensCapabilityProfile(
         cameraId = device.cameraId,
         lensFacing = device.lensFacing,
@@ -221,6 +315,20 @@ class CameraCapabilityRegistry {
         supportsRaw = device.supportsRaw,
         supportsTenBitDynamicRange = device.supportsTenBitDynamicRange,
         supportedExtensions = device.cameraXExtensions.filter { it.supported }.map { it.mode },
+        isoRange = device.manualSensor.isoRange,
+        exposureTimeRangeNs = device.manualSensor.exposureTimeRangeNs,
+        hyperfocalDistanceDiopters = device.manualSensor.hyperfocalDistanceDiopters,
+        awbModes = device.manualSensor.awbModes,
+        colorCorrectionModes = device.manualSensor.colorCorrectionModes,
+        colorTemperatureRange = device.manualSensor.colorTemperatureRange,
+        supportsManualSensor = device.supportsManualSensor,
+        supportsManualWhiteBalance = device.manualSensor.supportsManualWhiteBalance,
+        supportsColorTemperature = device.manualSensor.supportsColorTemperature,
+        aeLockAvailable = device.manualSensor.aeLockAvailable,
+        awbLockAvailable = device.manualSensor.awbLockAvailable,
+        supportsOpticalStabilization = supportsOis,
+        supportedStillFormats = device.supportedStillFormats,
+        videoCapabilities = device.videoCapabilities,
     )
   }
 

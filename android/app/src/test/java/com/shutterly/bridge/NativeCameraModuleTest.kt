@@ -18,10 +18,16 @@ import com.shutterly.camera.CameraPreviewStatus
 import com.shutterly.camera.CameraSessionEventListener
 import com.shutterly.camera.CameraSessionManager
 import com.shutterly.camera.CameraStateChangedEvent
+import com.shutterly.camera.CameraWhiteBalanceMode
 import com.shutterly.camera.CameraZoomState
 import com.shutterly.camera.CapturePhotoOptions
 import com.shutterly.camera.FocusStateChangedEvent
+import com.shutterly.camera.ManualLensOptions
 import com.shutterly.camera.PhotoCaptureResult
+import com.shutterly.camera.ProControlMode
+import com.shutterly.camera.ProControlState
+import com.shutterly.camera.ProControlsPatch
+import com.shutterly.camera.ProTelemetryEvent
 import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.SmokeCaptureResult
 import com.shutterly.camera.StartVideoRecordingOptions
@@ -595,6 +601,110 @@ class NativeCameraModuleTest {
           promise.reject(NativeCameraModule.ERROR_INVALID_ARGUMENT, any<String>(), any<Throwable>())
         }
         verify(exactly = 1) { eventSink.emitVideoRecordingEvent(eventMap) }
+        module.invalidate()
+      }
+
+  @Test
+  fun `Pro control commands, manual lens selection, and onProTelemetryChanged delegate and validate`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val reactContext = mockk<ReactApplicationContext>(relaxed = true)
+        val activity = mockk<ComponentActivity>(relaxed = true)
+        val sessionManager = mockk<CameraSessionManager>()
+        val listenerSlot = slot<CameraSessionEventListener>()
+        every { sessionManager.addEventListener(capture(listenerSlot)) } returns {}
+        every { reactContext.currentActivity } returns activity
+
+        val mapper = mockk<CameraCapabilityMapper>()
+        val eventSink = mockk<CameraBridgeEventSink>(relaxed = true)
+        val promise = mockk<Promise>(relaxed = true)
+
+        val proState =
+            ProControlState(
+                cameraId = "0",
+                isoMode = ProControlMode.MANUAL,
+                manualIso = 400,
+                wbMode = CameraWhiteBalanceMode.DAYLIGHT,
+                aeLocked = true,
+                activePhysicalCameraId = "5",
+            )
+        val lensStatus =
+            CameraPreviewStatus(
+                isPreviewActive = true,
+                activeCameraId = "0",
+                lensFacing = "BACK",
+                hasAttachedSurface = true,
+                hasBoundImageCapture = true,
+            )
+        val telemetryEvent =
+            ProTelemetryEvent(
+                cameraId = "0",
+                activePhysicalCameraId = "5",
+                iso = 400,
+                shutterSpeedNs = 10_000_000L,
+                afLocked = false,
+                aeLocked = true,
+                timestampMs = 88L,
+            )
+
+        val proMap = mockk<WritableMap>()
+        val lensMap = mockk<WritableMap>()
+        val telemetryMap = mockk<WritableMap>()
+
+        every { sessionManager.getProControlState() } returns proState
+        coEvery {
+          sessionManager.setProControls(
+              ProControlsPatch(
+                  isoMode = ProControlMode.MANUAL,
+                  manualIso = 400,
+                  wbMode = CameraWhiteBalanceMode.DAYLIGHT,
+                  aeLocked = true,
+              ),
+          )
+        } returns proState
+        coEvery { sessionManager.resetProControls() } returns ProControlState(cameraId = "0")
+        coEvery {
+          sessionManager.selectManualLens(activity, ManualLensOptions(cameraId = "0", zoomRatio = 3.0f))
+        } returns lensStatus
+        every { mapper.toWritableMap(any<ProControlState>()) } returns proMap
+        every { mapper.toWritableMap(lensStatus) } returns lensMap
+        every { mapper.toWritableMap(telemetryEvent) } returns telemetryMap
+
+        val module =
+            NativeCameraModule(
+                reactContext = reactContext,
+                sessionManager = sessionManager,
+                mapper = mapper,
+                dispatcher = dispatcher,
+                eventSink = eventSink,
+                preferencesRepository = createPreferencesRepoMock(),
+            )
+
+        module.getProControlState(promise)
+        module.setProControls(
+            mockReadableMap(
+                strings = mapOf("isoMode" to "MANUAL", "wbMode" to "DAYLIGHT"),
+                numbers = mapOf("manualIso" to 400.0),
+                booleans = mapOf("aeLocked" to true),
+            ),
+            promise,
+        )
+        module.resetProControls(promise)
+        module.selectManualLens(
+            mockReadableMap(strings = mapOf("cameraId" to "0"), numbers = mapOf("zoomRatio" to 3.0)),
+            promise,
+        )
+        module.setProControls(mockReadableMap(numbers = mapOf("manualIso" to -10.0)), promise)
+        module.selectManualLens(mockReadableMap(strings = mapOf("cameraId" to " ")), promise)
+        listenerSlot.captured.onProTelemetryChanged(telemetryEvent)
+        advanceUntilIdle()
+
+        verify(exactly = 3) { promise.resolve(proMap) }
+        verify(exactly = 1) { promise.resolve(lensMap) }
+        verify(exactly = 2) {
+          promise.reject(NativeCameraModule.ERROR_INVALID_ARGUMENT, any<String>(), any<Throwable>())
+        }
+        verify(exactly = 1) { eventSink.emitProTelemetryChanged(telemetryMap) }
         module.invalidate()
       }
 

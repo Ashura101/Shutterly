@@ -26,6 +26,7 @@ class CameraCapabilityInspectorTest {
                         CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA,
                         CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR,
                         CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW,
+                        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT,
                     ),
                 focalLengths = listOf(5.4f),
                 apertures = listOf(1.8f),
@@ -33,6 +34,7 @@ class CameraCapabilityInspectorTest {
                 exposureRangeNs = LongRangeInfo(100_000L, 30_000_000_000L),
                 zoomRange = FloatRangeInfo(0.6f, 30.0f),
                 hasFlash = true,
+                oisModes = listOf("OFF"),
                 streams =
                     listOf(
                         FormatStreamCapabilities(
@@ -75,6 +77,7 @@ class CameraCapabilityInspectorTest {
                 isoRange = IntRangeInfo(50, 1600),
                 exposureRangeNs = LongRangeInfo(200_000L, 10_000_000_000L),
                 zoomRange = null,
+                oisModes = listOf("OFF", "ON"),
                 streams =
                     listOf(
                         FormatStreamCapabilities(
@@ -88,6 +91,26 @@ class CameraCapabilityInspectorTest {
                             sampleResolutions = listOf(SizeInfo(4000, 3000, 12.0)),
                         ),
                     ),
+            )
+
+        val ultrawideReader =
+            FakeCharacteristicsReader(
+                lensFacing = CameraCharacteristics.LENS_FACING_BACK,
+                hardwareLevel = CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED,
+                physicalIds = emptyList(),
+                capabilities =
+                    intArrayOf(
+                        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE,
+                        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR,
+                        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW,
+                    ),
+                focalLengths = listOf(2.2f),
+                apertures = listOf(2.2f),
+                isoRange = IntRangeInfo(48, 3200),
+                exposureRangeNs = LongRangeInfo(49_854L, 149_993_768L),
+                zoomRange = FloatRangeInfo(1.0f, 8.0f),
+                oisModes = listOf("OFF"),
+                streams = emptyList(),
             )
 
         val frontReader =
@@ -113,7 +136,7 @@ class CameraCapabilityInspectorTest {
                   when (cameraId) {
                     "0" -> logicalBackReader
                     "1" -> frontReader
-                    "2" -> physicalTeleReader
+                    "2" -> ultrawideReader
                     "5" -> physicalTeleReader
                     else -> error("Unknown camera $cameraId")
                   }
@@ -134,8 +157,16 @@ class CameraCapabilityInspectorTest {
             CameraCapabilityInspector(
                 characteristicsSource = source,
                 extensionProber = extensionProber,
+                videoCodecProber =
+                    object : VideoCodecProber {
+                      override fun probe(): VideoCodecProbeResult =
+                          VideoCodecProbeResult(
+                              supportedCodecs = listOf("H264", "HEVC"),
+                              supportsTenBitHevc = true,
+                          )
+                    },
                 nowMs = { 999L },
-                sdkIntProvider = { 35 },
+                sdkIntProvider = { 36 },
                 manufacturerProvider = { "samsung" },
                 modelProvider = { "SM-S931B" },
             )
@@ -164,8 +195,23 @@ class CameraCapabilityInspectorTest {
 
         val jpegStream = logical.streamCapabilities.first { it.formatName == "JPEG" }
         assertEquals(2, jpegStream.outputCount)
+        assertEquals(2, jpegStream.resolutions.size)
         assertEquals(4000, jpegStream.maxResolution?.width)
         assertEquals(12.0, jpegStream.maxResolution?.megapixels ?: 0.0, 0.01)
+        assertTrue(logical.supportedStillFormats.containsAll(listOf("JPEG", "RAW_SENSOR")))
+        assertTrue(logical.supportsOpticalStabilization)
+        assertEquals(listOf("5"), logical.oisSupportedPhysicalCameraIds)
+        val videoCaps = logical.videoCapabilities
+        assertNotNull(videoCaps)
+        assertTrue(videoCaps!!.supportsOpticalStabilization)
+        assertTrue(videoCaps.supportedFrameRates.contains(60))
+        assertTrue(videoCaps.supportedDynamicRangeProfiles.contains("HLG10"))
+        assertTrue(videoCaps.supportsTenBitHdr)
+        assertEquals("HLG10", videoCaps.recommendedTenBitProfile)
+        assertTrue(logical.manualSensor.aeLockAvailable)
+        assertTrue(logical.manualSensor.awbLockAvailable)
+        assertTrue(logical.manualSensor.supportsManualWhiteBalance)
+        assertEquals(IntRangeInfo(2000, 10000), logical.manualSensor.colorTemperatureRange)
 
         val physicalOnly = snapshot.cameras.first { it.cameraId == "5" }
         assertFalse(physicalOnly.listedInCameraIdList)
@@ -225,8 +271,20 @@ class CameraCapabilityInspectorTest {
       private val zoomRange: FloatRangeInfo?,
       private val streams: List<FormatStreamCapabilities>,
       private val hasFlash: Boolean = false,
+      private val oisModes: List<String> = listOf("ON"),
   ) : CameraCharacteristicsReader {
     override fun hasFlashUnit(): Boolean = hasFlash
+    override fun aeLockAvailable(): Boolean = true
+    override fun awbLockAvailable(): Boolean = true
+    override fun colorCorrectionModes(sdkInt: Int): List<String> =
+        listOf("FAST", "HIGH_QUALITY", "TRANSFORM_MATRIX", "CCT")
+    override fun colorTemperatureRange(sdkInt: Int): IntRangeInfo = IntRangeInfo(2000, 10000)
+    override fun aeTargetFpsRanges(): List<IntRangeInfo> =
+        listOf(IntRangeInfo(15, 30), IntRangeInfo(30, 30), IntRangeInfo(60, 60))
+    override fun videoOutputResolutions(): List<SizeInfo> =
+        listOf(SizeInfo(3840, 2160, 8.29), SizeInfo(1920, 1080, 2.07))
+    override fun dynamicRangeProfiles(sdkInt: Int): List<String> = listOf("STANDARD", "HLG10")
+    override fun recommendedTenBitDynamicRangeProfile(sdkInt: Int): String = "HLG10"
     override fun lensFacing(): Int = lensFacing
 
     override fun hardwareLevel(): Int = hardwareLevel
@@ -265,9 +323,16 @@ class CameraCapabilityInspectorTest {
             zoomRatioRange = zoomRange,
             aeModes = listOf("ON"),
             afModes = listOf("CONTINUOUS_PICTURE"),
-            awbModes = listOf("AUTO"),
-            opticalStabilizationModes = listOf("ON"),
+            awbModes = listOf("OFF", "AUTO", "DAYLIGHT"),
+            opticalStabilizationModes = oisModes,
             videoStabilizationModes = listOf("ON"),
+            colorCorrectionModes = colorCorrectionModes(sdkInt),
+            colorTemperatureRange = colorTemperatureRange(sdkInt),
+            aeLockAvailable = aeLockAvailable(),
+            awbLockAvailable = awbLockAvailable(),
+            aeTargetFpsRanges = aeTargetFpsRanges(),
+            supportsManualWhiteBalance = true,
+            supportsColorTemperature = true,
         )
   }
 }
