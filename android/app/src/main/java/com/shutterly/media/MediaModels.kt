@@ -73,6 +73,41 @@ data class SavedPhotoMedia(
     val exif: PreservedExifMetadata,
 )
 
+/** Input payload for persisting a recorded MP4 video to MediaStore. */
+data class VideoSaveRequest(
+    val sourceFile: File,
+    val displayName: String? = null,
+    val recordedAtMs: Long = System.currentTimeMillis(),
+    val relativePath: String = DEFAULT_MOVIES_RELATIVE_PATH,
+    val mimeType: String = MIME_TYPE_MP4,
+    val durationMs: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    val hasAudio: Boolean = true,
+) {
+  companion object {
+    const val DEFAULT_MOVIES_RELATIVE_PATH = "Movies/Shutterly"
+    const val MIME_TYPE_MP4 = "video/mp4"
+  }
+}
+
+/** Metadata returned after persisting a video into MediaStore and generating a HUD thumbnail. */
+data class SavedVideoMedia(
+    val mediaUri: String,
+    val displayName: String,
+    val relativePath: String,
+    val mimeType: String,
+    val fileSizeBytes: Long,
+    val width: Int,
+    val height: Int,
+    val durationMs: Long,
+    val hasAudio: Boolean,
+    val recordedAtMs: Long,
+    val thumbnailUri: String?,
+    val thumbnailWidth: Int,
+    val thumbnailHeight: Int,
+)
+
 /** Thrown when persisting media to MediaStore or local storage fails. */
 class MediaStorageException(message: String, cause: Throwable? = null) :
     IOException(message, cause)

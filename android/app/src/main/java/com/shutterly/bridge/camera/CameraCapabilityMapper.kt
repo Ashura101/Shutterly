@@ -13,6 +13,9 @@ import com.shutterly.camera.FocusStateChangedEvent
 import com.shutterly.camera.PhotoCaptureResult
 import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.SmokeCaptureResult
+import com.shutterly.camera.VideoRecordingEvent
+import com.shutterly.camera.VideoRecordingResult
+import com.shutterly.camera.VideoRecordingStatus
 import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.media.CameraPreferences
 import com.shutterly.media.PreservedExifMetadata
@@ -63,6 +66,7 @@ class CameraCapabilityMapper(
     }
     map.putBoolean("hasAttachedSurface", status.hasAttachedSurface)
     map.putBoolean("hasBoundImageCapture", status.hasBoundImageCapture)
+    map.putBoolean("hasBoundVideoCapture", status.hasBoundVideoCapture)
     map.putString("sessionState", status.sessionState)
     return map
   }
@@ -131,6 +135,7 @@ class CameraCapabilityMapper(
     event.lensFacing?.let { map.putString("lensFacing", it) }
     map.putBoolean("hasAttachedSurface", event.hasAttachedSurface)
     map.putBoolean("hasBoundImageCapture", event.hasBoundImageCapture)
+    map.putBoolean("hasBoundVideoCapture", event.hasBoundVideoCapture)
     event.errorCode?.let { map.putString("errorCode", it) }
     event.errorMessage?.let { map.putString("errorMessage", it) }
     event.recoverable?.let { map.putBoolean("recoverable", it) }
@@ -219,6 +224,65 @@ class CameraCapabilityMapper(
     map.putString("lensFacing", event.lensFacing)
     map.putString("aspectRatio", event.aspectRatio)
     map.putString("flashMode", event.flashMode)
+    map.putDouble("timestampMs", event.timestampMs.toDouble())
+    return map
+  }
+
+  fun toWritableMap(status: VideoRecordingStatus): WritableMap {
+    val map = mapFactory()
+    map.putString("state", status.state.name)
+    status.cameraId?.let { map.putString("cameraId", it) }
+    status.lensFacing?.let { map.putString("lensFacing", it) }
+    map.putBoolean("isRecording", status.isRecording)
+    map.putBoolean("isPaused", status.isPaused)
+    map.putBoolean("hasAudio", status.hasAudio)
+    map.putBoolean("audioPermissionGranted", status.audioPermissionGranted)
+    map.putBoolean("mutedFallback", status.mutedFallback)
+    map.putDouble("elapsedDurationMs", status.elapsedDurationMs.toDouble())
+    map.putDouble("bytesWritten", status.bytesWritten.toDouble())
+    status.outputUri?.let { map.putString("outputUri", it) }
+    status.errorCode?.let { map.putString("errorCode", it) }
+    status.errorMessage?.let { map.putString("errorMessage", it) }
+    return map
+  }
+
+  fun toWritableMap(result: VideoRecordingResult): WritableMap {
+    val map = mapFactory()
+    map.putString("mediaUri", result.mediaUri)
+    result.thumbnailUri?.let { map.putString("thumbnailUri", it) }
+    map.putInt("thumbnailWidth", result.thumbnailWidth)
+    map.putInt("thumbnailHeight", result.thumbnailHeight)
+    map.putString("displayName", result.displayName)
+    map.putString("relativePath", result.relativePath)
+    map.putDouble("fileSizeBytes", result.fileSizeBytes.toDouble())
+    map.putInt("width", result.width)
+    map.putInt("height", result.height)
+    map.putDouble("durationMs", result.durationMs.toDouble())
+    map.putBoolean("hasAudio", result.hasAudio)
+    map.putBoolean("audioPermissionGranted", result.audioPermissionGranted)
+    map.putBoolean("mutedFallback", result.mutedFallback)
+    map.putDouble("recordedAtMs", result.recordedAtMs.toDouble())
+    map.putString("cameraId", result.cameraId)
+    map.putString("lensFacing", result.lensFacing)
+    return map
+  }
+
+  fun toWritableMap(event: VideoRecordingEvent): WritableMap {
+    val map = mapFactory()
+    map.putString("state", event.state.name)
+    event.cameraId?.let { map.putString("cameraId", it) }
+    event.lensFacing?.let { map.putString("lensFacing", it) }
+    map.putBoolean("isRecording", event.isRecording)
+    map.putBoolean("isPaused", event.isPaused)
+    map.putBoolean("hasAudio", event.hasAudio)
+    map.putBoolean("audioPermissionGranted", event.audioPermissionGranted)
+    map.putBoolean("mutedFallback", event.mutedFallback)
+    map.putDouble("elapsedDurationMs", event.elapsedDurationMs.toDouble())
+    map.putDouble("bytesWritten", event.bytesWritten.toDouble())
+    event.outputUri?.let { map.putString("outputUri", it) }
+    event.thumbnailUri?.let { map.putString("thumbnailUri", it) }
+    event.errorCode?.let { map.putString("errorCode", it) }
+    event.errorMessage?.let { map.putString("errorMessage", it) }
     map.putDouble("timestampMs", event.timestampMs.toDouble())
     return map
   }

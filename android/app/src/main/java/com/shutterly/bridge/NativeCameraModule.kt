@@ -18,6 +18,8 @@ import com.shutterly.camera.CameraStateChangedEvent
 import com.shutterly.camera.CapturePhotoOptions
 import com.shutterly.camera.FocusStateChangedEvent
 import com.shutterly.camera.ShutterEvent
+import com.shutterly.camera.StartVideoRecordingOptions
+import com.shutterly.camera.VideoRecordingEvent
 import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.media.CameraPreferencesPatch
@@ -40,6 +42,8 @@ interface CameraBridgeEventSink {
   fun emitZoomChanged(payload: WritableMap)
 
   fun emitShutter(payload: WritableMap) {}
+
+  fun emitVideoRecordingEvent(payload: WritableMap) {}
 }
 
 /**
@@ -106,6 +110,17 @@ class NativeCameraModule(
               eventSink.emitShutter(payload)
             } else {
               emitOnShutter(payload)
+            }
+          }
+        }
+
+        override fun onVideoRecordingEvent(event: VideoRecordingEvent) {
+          emitSafe("onVideoRecordingEvent") {
+            val payload = mapper.toWritableMap(event)
+            if (eventSink != null) {
+              eventSink.emitVideoRecordingEvent(payload)
+            } else {
+              emitOnVideoRecordingEvent(payload)
             }
           }
         }
@@ -313,6 +328,70 @@ class NativeCameraModule(
     }
   }
 
+  override fun startRecording(options: ReadableMap, promise: Promise) {
+    val parsedOptions =
+        try {
+          parseStartVideoOptions(options)
+        } catch (e: IllegalArgumentException) {
+          promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+          return
+        }
+    scope.launch {
+      try {
+        val status = sessionManager.startRecording(parsedOptions)
+        promise.resolve(mapper.toWritableMap(status))
+      } catch (e: CameraPermissionException) {
+        promise.reject(ERROR_PERMISSION_DENIED, e.message, e)
+      } catch (t: Throwable) {
+        promise.reject(ERROR_RECORDING_FAILED, "Failed to start video recording", t)
+      }
+    }
+  }
+
+  override fun pauseRecording(promise: Promise) {
+    scope.launch {
+      try {
+        val status = sessionManager.pauseRecording()
+        promise.resolve(mapper.toWritableMap(status))
+      } catch (t: Throwable) {
+        promise.reject(ERROR_RECORDING_FAILED, "Failed to pause video recording", t)
+      }
+    }
+  }
+
+  override fun resumeRecording(promise: Promise) {
+    scope.launch {
+      try {
+        val status = sessionManager.resumeRecording()
+        promise.resolve(mapper.toWritableMap(status))
+      } catch (t: Throwable) {
+        promise.reject(ERROR_RECORDING_FAILED, "Failed to resume video recording", t)
+      }
+    }
+  }
+
+  override fun stopRecording(promise: Promise) {
+    scope.launch {
+      try {
+        val result = sessionManager.stopRecording()
+        promise.resolve(mapper.toWritableMap(result))
+      } catch (t: Throwable) {
+        promise.reject(ERROR_RECORDING_FAILED, "Failed to stop video recording", t)
+      }
+    }
+  }
+
+  override fun getRecordingStatus(promise: Promise) {
+    scope.launch {
+      try {
+        val status = sessionManager.getRecordingStatus()
+        promise.resolve(mapper.toWritableMap(status))
+      } catch (t: Throwable) {
+        promise.reject(ERROR_RECORDING_FAILED, "Failed to get video recording status", t)
+      }
+    }
+  }
+
   override fun getCameraPreferences(promise: Promise) {
     scope.launch {
       try {
@@ -359,6 +438,19 @@ class NativeCameraModule(
     return CapturePhotoOptions(
         aspectRatio = aspectRatio,
         flashMode = flashMode,
+        rotationDegrees = rotationDegrees,
+    )
+  }
+
+  private fun parseStartVideoOptions(options: ReadableMap): StartVideoRecordingOptions {
+    val enableAudio = readOptionalBoolean(options, "enableAudio") ?: true
+    val rotationDegrees =
+        readOptionalNumber(options, "rotationDegrees")?.let { raw ->
+          require(raw.isFinite()) { "rotationDegrees must be a finite number." }
+          raw.roundToInt()
+        }
+    return StartVideoRecordingOptions(
+        enableAudio = enableAudio,
         rotationDegrees = rotationDegrees,
     )
   }
@@ -496,6 +588,7 @@ class NativeCameraModule(
     const val ERROR_PERMISSION_DENIED = "E_CAMERA_PERMISSION_DENIED"
     const val ERROR_PREVIEW_FAILED = "E_CAMERA_PREVIEW_FAILED"
     const val ERROR_CAPTURE_FAILED = "E_CAMERA_CAPTURE_FAILED"
+    const val ERROR_RECORDING_FAILED = "E_CAMERA_RECORDING_FAILED"
     const val ERROR_CONTROL_FAILED = "E_CAMERA_CONTROL_FAILED"
     const val ERROR_INVALID_ARGUMENT = "E_CAMERA_INVALID_ARGUMENT"
     const val ERROR_PREFERENCES_FAILED = "E_CAMERA_PREFERENCES_FAILED"

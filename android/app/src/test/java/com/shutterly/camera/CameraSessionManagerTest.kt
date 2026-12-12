@@ -19,6 +19,8 @@ import com.shutterly.media.MediaRepository
 import com.shutterly.media.PhotoSaveRequest
 import com.shutterly.media.PreservedExifMetadata
 import com.shutterly.media.SavedPhotoMedia
+import com.shutterly.media.SavedVideoMedia
+import com.shutterly.media.VideoSaveRequest
 import io.mockk.mockk
 import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -524,6 +526,290 @@ class CameraSessionManagerTest {
         assertEquals(ImageCapture.FLASH_MODE_AUTO, reboundSession.lastImageCaptureFlashMode)
       }
 
+  @Test
+  fun `bindWithStreamFallback chooses simultaneous, image-only, or video-only use cases`() {
+    val both =
+        bindWithStreamFallback(
+            preferVideoOnFallback = false,
+            bindBoth = { "BOTH" },
+            bindImageOnly = { "IMAGE" },
+            bindVideoOnly = { "VIDEO" },
+        )
+    assertEquals("BOTH", both.camera)
+    assertTrue(both.hasBoundImageCapture)
+    assertTrue(both.hasBoundVideoCapture)
+
+    val imageFallback =
+        bindWithStreamFallback(
+            preferVideoOnFallback = false,
+            bindBoth = { throw IllegalArgumentException("Unsupported stream combo") },
+            bindImageOnly = { "IMAGE" },
+            bindVideoOnly = { "VIDEO" },
+        )
+    assertEquals("IMAGE", imageFallback.camera)
+    assertTrue(imageFallback.hasBoundImageCapture)
+    assertFalse(imageFallback.hasBoundVideoCapture)
+
+    val videoFallback =
+        bindWithStreamFallback(
+            preferVideoOnFallback = true,
+            bindBoth = { throw IllegalArgumentException("Unsupported stream combo") },
+            bindImageOnly = { "IMAGE" },
+            bindVideoOnly = { "VIDEO" },
+        )
+    assertEquals("VIDEO", videoFallback.camera)
+    assertFalse(videoFallback.hasBoundImageCapture)
+    assertTrue(videoFallback.hasBoundVideoCapture)
+  }
+
+  @Test
+  fun `startRecording, pauseRecording, resumeRecording, and stopRecording emit telemetry and save MP4`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val mediaRepo = FakeMediaRepository()
+        val manager =
+            createManager(
+                backend = backend,
+                dispatcher = dispatcher,
+                eventThrottleMs = 50L,
+                mediaRepository = mediaRepo,
+                audioPermissionGranted = true,
+            )
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+        val videoEvents = mutableListOf<VideoRecordingEvent>()
+        val sessionStates = mutableListOf<CameraStateChangedEvent>()
+        manager.addEventListener(
+            object : CameraSessionEventListener {
+              override fun onVideoRecordingEvent(event: VideoRecordingEvent) {
+                videoEvents.add(event)
+              }
+
+              override fun onCameraStateChanged(event: CameraStateChangedEvent) {
+                sessionStates.add(event)
+              }
+            },
+        )
+
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+        val session = backend.activeSessions.single()
+
+        val initialStatus =
+            manager.startRecording(StartVideoRecordingOptions(enableAudio = true, rotationDegrees = 90))
+        assertEquals(CameraVideoRecordingState.STARTING, initialStatus.state)
+        assertTrue(initialStatus.isRecording)
+        assertFalse(initialStatus.isPaused)
+        assertTrue(initialStatus.hasAudio)
+        assertTrue(initialStatus.audioPermissionGranted)
+        assertFalse(initialStatus.mutedFallback)
+        assertEquals(Surface.ROTATION_90, session.lastVideoTargetRotation)
+        assertTrue(session.lastWithAudioEnabled == true)
+        assertTrue(manager.sessionState.value is CameraSessionState.Recording)
+
+        // Emit hardware Start and throttled Status updates
+        session.emitVideoEvent(VideoRecordHardwareEvent.Started(elapsedDurationMs = 0L, bytesWritten = 0L))
+        session.emitVideoEvent(
+            VideoRecordHardwareEvent.Status(elapsedDurationMs = 100L, bytesWritten = 40_000L),
+        )
+        dispatcher.scheduler.advanceTimeBy(20L)
+        session.emitVideoEvent(
+            VideoRecordHardwareEvent.Status(elapsedDurationMs = 120L, bytesWritten = 48_000L),
+        )
+        dispatcher.scheduler.advanceTimeBy(60L)
+        session.emitVideoEvent(
+            VideoRecordHardwareEvent.Status(elapsedDurationMs = 200L, bytesWritten = 80_000L),
+        )
+
+        val paused = manager.pauseRecording()
+        assertEquals(CameraVideoRecordingState.PAUSED, paused.state)
+        assertTrue(paused.isPaused)
+        assertEquals(CameraSessionState.Recording("0", "BACK", isPaused = true), manager.sessionState.value)
+        assertTrue(session.lastVideoRecordingPaused)
+
+        val resumed = manager.resumeRecording()
+        assertEquals(CameraVideoRecordingState.RECORDING, resumed.state)
+        assertFalse(resumed.isPaused)
+        assertEquals(CameraSessionState.Recording("0", "BACK", isPaused = false), manager.sessionState.value)
+        assertFalse(session.lastVideoRecordingPaused)
+
+        val stopDeferred = async { manager.stopRecording() }
+        advanceUntilIdle()
+        assertTrue(session.lastVideoRecordingStopped)
+
+        val stagingFile = session.lastVideoOutputFile!!
+        stagingFile.writeBytes(byteArrayOf(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70))
+        session.emitVideoEvent(
+            VideoRecordHardwareEvent.Finalized(
+                outputFile = stagingFile,
+                elapsedDurationMs = 2500L,
+                bytesWritten = 1_024_000L,
+            ),
+        )
+        advanceUntilIdle()
+
+        val result = stopDeferred.await()
+        assertEquals("content://media/external/video/media/202", result.mediaUri)
+        assertEquals("file:///cache/thumbnails/SHT_VID_202_thumb.jpg", result.thumbnailUri)
+        assertEquals("Movies/Shutterly", result.relativePath)
+        assertEquals(2500L, result.durationMs)
+        assertTrue(result.hasAudio)
+        assertFalse(result.mutedFallback)
+        assertEquals(1, mediaRepo.savedVideoRequests.size)
+        assertFalse(stagingFile.exists())
+        assertTrue(manager.sessionState.value is CameraSessionState.Previewing)
+
+        assertTrue(videoEvents.any { it.state == CameraVideoRecordingState.STARTING })
+        assertTrue(videoEvents.any { it.state == CameraVideoRecordingState.RECORDING && it.elapsedDurationMs == 200L })
+        assertTrue(videoEvents.any { it.state == CameraVideoRecordingState.PAUSED })
+        assertTrue(videoEvents.any { it.state == CameraVideoRecordingState.FINALIZING })
+        val finalizedEvent = videoEvents.last()
+        assertEquals(CameraVideoRecordingState.FINALIZED, finalizedEvent.state)
+        assertEquals("content://media/external/video/media/202", finalizedEvent.outputUri)
+        assertEquals("file:///cache/thumbnails/SHT_VID_202_thumb.jpg", finalizedEvent.thumbnailUri)
+        assertTrue(sessionStates.any { it.sessionState == "RECORDING" })
+      }
+
+  @Test
+  fun `startRecording falls back gracefully to silent video when RECORD_AUDIO is denied`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val manager =
+            createManager(
+                backend = backend,
+                dispatcher = dispatcher,
+                audioPermissionGranted = false,
+            )
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+        val session = backend.activeSessions.single()
+
+        val status = manager.startRecording(StartVideoRecordingOptions(enableAudio = true))
+        assertFalse(status.hasAudio)
+        assertFalse(status.audioPermissionGranted)
+        assertTrue(status.mutedFallback)
+        assertEquals(false, session.lastWithAudioEnabled)
+
+        val stopDeferred = async { manager.stopRecording() }
+        advanceUntilIdle()
+        val stagingFile = session.lastVideoOutputFile!!
+        stagingFile.writeBytes(byteArrayOf(0x01, 0x02, 0x03))
+        session.emitVideoEvent(
+            VideoRecordHardwareEvent.Finalized(
+                outputFile = stagingFile,
+                elapsedDurationMs = 1000L,
+                bytesWritten = 500_000L,
+            ),
+        )
+        advanceUntilIdle()
+
+        val result = stopDeferred.await()
+        assertFalse(result.hasAudio)
+        assertFalse(result.audioPermissionGranted)
+        assertTrue(result.mutedFallback)
+      }
+
+  @Test
+  fun `startRecording rebinds to video-only when simultaneous ImageCapture + VideoCapture bind is unsupported`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend(canBindSimultaneously = false)
+        val manager = createManager(backend = backend, dispatcher = dispatcher)
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+        val previewStatus = manager.startPreview(lifecycleOwner, cameraId = "2", lensFacing = "BACK")
+        advanceUntilIdle()
+        assertTrue(previewStatus.hasBoundImageCapture)
+        assertFalse(previewStatus.hasBoundVideoCapture)
+
+        manager.setZoomRatio(2.0f)
+        manager.setExposureCompensationIndex(3)
+
+        val recStatus = manager.startRecording(StartVideoRecordingOptions(enableAudio = false))
+        assertEquals(2, backend.bindCalls.size)
+        assertTrue(backend.bindCalls.last().preferVideoOnFallback)
+        assertTrue(recStatus.isRecording)
+
+        val videoSession = backend.activeSessions.last()
+        assertFalse(videoSession.hasBoundImageCapture)
+        assertTrue(videoSession.hasBoundVideoCapture)
+        assertEquals(2.0f, videoSession.getCurrentZoomState().zoomRatio, 0.01f)
+        assertEquals(3, videoSession.getExposureCapability().currentIndex)
+
+        val stopDeferred = async { manager.stopRecording() }
+        advanceUntilIdle()
+        val stagingFile = videoSession.lastVideoOutputFile!!
+        stagingFile.writeBytes(byteArrayOf(0x01, 0x02))
+        videoSession.emitVideoEvent(
+            VideoRecordHardwareEvent.Finalized(
+                outputFile = stagingFile,
+                elapsedDurationMs = 800L,
+                bytesWritten = 120_000L,
+            ),
+        )
+        advanceUntilIdle()
+        stopDeferred.await()
+
+        // Subsequent capturePhoto automatically rebinds back to ImageCapture
+        val photo = manager.capturePhoto()
+        assertEquals(3, backend.bindCalls.size)
+        assertFalse(backend.bindCalls.last().preferVideoOnFallback)
+        assertEquals("content://media/external/images/media/101", photo.mediaUri)
+      }
+
+  @Test
+  fun `video finalize error emits ERROR telemetry, cleans staging file, and restores Previewing`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val manager = createManager(backend = backend, dispatcher = dispatcher)
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+        val videoEvents = mutableListOf<VideoRecordingEvent>()
+        manager.addEventListener(
+            object : CameraSessionEventListener {
+              override fun onVideoRecordingEvent(event: VideoRecordingEvent) {
+                videoEvents.add(event)
+              }
+            },
+        )
+
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+        val session = backend.activeSessions.single()
+
+        manager.startRecording()
+        val stagingFile = session.lastVideoOutputFile!!
+        stagingFile.writeBytes(byteArrayOf(0x01))
+
+        val stopDeferred = async {
+          runCatching { manager.stopRecording() }
+        }
+        advanceUntilIdle()
+        session.emitVideoEvent(
+            VideoRecordHardwareEvent.Finalized(
+                outputFile = stagingFile,
+                elapsedDurationMs = 500L,
+                bytesWritten = 0L,
+                errorCode = 8,
+                errorMessage = "No valid data recorded",
+                hasError = true,
+            ),
+        )
+        advanceUntilIdle()
+
+        val outcome = stopDeferred.await()
+        assertTrue(outcome.isFailure)
+        assertFalse(stagingFile.exists())
+        assertTrue(manager.sessionState.value is CameraSessionState.Previewing)
+        val errorEvent = videoEvents.last()
+        assertEquals(CameraVideoRecordingState.ERROR, errorEvent.state)
+        assertEquals("ERROR_NO_VALID_DATA", errorEvent.errorCode)
+        assertEquals("No valid data recorded", errorEvent.errorMessage)
+      }
+
   private fun createManager(
       backend: FakeCameraSessionBackend,
       dispatcher: TestDispatcher,
@@ -531,6 +817,7 @@ class CameraSessionManagerTest {
       eventThrottleMs: Long = 0L,
       mediaRepository: MediaRepository = FakeMediaRepository(),
       jpegCropper: JpegAspectCropper = FakeJpegAspectCropper(),
+      audioPermissionGranted: Boolean = true,
   ): CameraSessionManager {
     val appContext = mockk<Context>(relaxed = true)
     val cacheDir = File(System.getProperty("java.io.tmpdir"), "shutterly_test_cache")
@@ -551,11 +838,19 @@ class CameraSessionManagerTest {
         jpegCropper = jpegCropper,
         displayRotationProvider = { Surface.ROTATION_0 },
         wallClockMs = { 1_765_539_679_000L },
+        audioPermissionChecker = { audioPermissionGranted },
     )
   }
 
-  private class FakeCameraSessionBackend : CameraSessionBackend {
-    data class BindCall(val cameraId: String?, val lensFacing: String, val aspectRatio: String)
+  private class FakeCameraSessionBackend(
+      var canBindSimultaneously: Boolean = true,
+  ) : CameraSessionBackend {
+    data class BindCall(
+        val cameraId: String?,
+        val lensFacing: String,
+        val aspectRatio: String,
+        val preferVideoOnFallback: Boolean,
+    )
 
     val bindCalls = mutableListOf<BindCall>()
     val activeSessions = mutableListOf<FakeBoundSession>()
@@ -613,23 +908,28 @@ class CameraSessionManagerTest {
         lensFacing: String,
         aspectRatio: String,
         surfaceProvider: Preview.SurfaceProvider?,
+        preferVideoOnFallback: Boolean,
     ): BoundCameraSession {
       if (failNextBinds > 0) {
         failNextBinds -= 1
         throw IllegalStateException("Simulated bind failure")
       }
-      bindCalls.add(BindCall(cameraId, lensFacing, aspectRatio))
+      bindCalls.add(BindCall(cameraId, lensFacing, aspectRatio, preferVideoOnFallback))
       val resolvedId = cameraId ?: if (lensFacing == "FRONT") "1" else "0"
       val zoomRange =
           when (resolvedId) {
             "0" -> FloatRangeInfo(0.6f, 10.0f)
             else -> FloatRangeInfo(1.0f, 8.0f)
           }
+      val hasImage = canBindSimultaneously || !preferVideoOnFallback
+      val hasVideo = canBindSimultaneously || preferVideoOnFallback
       val session =
           FakeBoundSession(
               resolvedCameraId = resolvedId,
               zoomRange = zoomRange,
               hasFlash = resolvedId != "1",
+              hasBoundImageCapture = hasImage,
+              hasBoundVideoCapture = hasVideo,
           )
       activeSessions.add(session)
       return session
@@ -710,6 +1010,8 @@ class CameraSessionManagerTest {
       override val resolvedCameraId: String?,
       private val zoomRange: FloatRangeInfo = FloatRangeInfo(0.6f, 10.0f),
       var hasFlash: Boolean = true,
+      override val hasBoundImageCapture: Boolean = true,
+      override val hasBoundVideoCapture: Boolean = true,
   ) : BoundCameraSession {
     var observerAttachCount = 0
     var observerDetachCount = 0
@@ -719,6 +1021,11 @@ class CameraSessionManagerTest {
     var torchEnabled = false
     var lastImageCaptureFlashMode = ImageCapture.FLASH_MODE_OFF
     var lastTargetRotation = -1
+    var lastVideoTargetRotation = -1
+    var lastVideoOutputFile: File? = null
+    var lastWithAudioEnabled: Boolean? = null
+    var lastVideoRecordingPaused = false
+    var lastVideoRecordingStopped = false
     val focusFlagsHistory = mutableListOf<Int>()
 
     private var currentZoom = 1.0f
@@ -727,6 +1034,7 @@ class CameraSessionManagerTest {
     private var currentExposureIndex = 0
     private var listener: ((CameraHardwareStateEvent) -> Unit)? = null
     private var zoomListener: ((RawZoomState) -> Unit)? = null
+    private var videoEventListener: ((VideoRecordHardwareEvent) -> Unit)? = null
 
     override fun setSurfaceProvider(provider: Preview.SurfaceProvider?) = Unit
 
@@ -810,8 +1118,16 @@ class CameraSessionManagerTest {
       lastTargetRotation = surfaceRotation
     }
 
+    override fun setVideoTargetRotation(surfaceRotation: Int) {
+      lastVideoTargetRotation = surfaceRotation
+    }
+
     fun emitState(event: CameraHardwareStateEvent) {
       listener?.invoke(event)
+    }
+
+    fun emitVideoEvent(event: VideoRecordHardwareEvent) {
+      videoEventListener?.invoke(event)
     }
 
     override suspend fun captureJpegToFile(outputFile: File): SmokeCaptureResult =
@@ -821,6 +1137,9 @@ class CameraSessionManagerTest {
         outputFile: File,
         onShutter: (() -> Unit)?,
     ): SmokeCaptureResult {
+      if (!hasBoundImageCapture) {
+        throw CameraSessionException("ImageCapture is not bound for the active session.")
+      }
       outputFile.parentFile?.mkdirs()
       outputFile.writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()))
       onShutter?.invoke()
@@ -833,10 +1152,40 @@ class CameraSessionManagerTest {
           cameraId = resolvedCameraId ?: "0",
       )
     }
+
+    override fun startVideoRecording(
+        outputFile: File,
+        withAudioEnabled: Boolean,
+        onEvent: (VideoRecordHardwareEvent) -> Unit,
+    ): ActiveVideoRecording {
+      if (!hasBoundVideoCapture) {
+        throw CameraSessionException("VideoCapture is not bound for the active session.")
+      }
+      outputFile.parentFile?.mkdirs()
+      lastVideoOutputFile = outputFile
+      lastWithAudioEnabled = withAudioEnabled
+      lastVideoRecordingPaused = false
+      lastVideoRecordingStopped = false
+      videoEventListener = onEvent
+      return object : ActiveVideoRecording {
+        override fun pause() {
+          lastVideoRecordingPaused = true
+        }
+
+        override fun resume() {
+          lastVideoRecordingPaused = false
+        }
+
+        override fun stop() {
+          lastVideoRecordingStopped = true
+        }
+      }
+    }
   }
 
   private class FakeMediaRepository : MediaRepository {
     val savedRequests = mutableListOf<PhotoSaveRequest>()
+    val savedVideoRequests = mutableListOf<VideoSaveRequest>()
 
     override suspend fun saveCapturedPhoto(request: PhotoSaveRequest): SavedPhotoMedia {
       savedRequests.add(request)
@@ -866,6 +1215,25 @@ class CameraSessionManagerTest {
                   lensModel = request.fallbackExif?.lensModel,
                   software = "Shutterly",
               ),
+      )
+    }
+
+    override suspend fun saveRecordedVideo(request: VideoSaveRequest): SavedVideoMedia {
+      savedVideoRequests.add(request)
+      return SavedVideoMedia(
+          mediaUri = "content://media/external/video/media/202",
+          displayName = "SHT_VID_202.mp4",
+          relativePath = request.relativePath,
+          mimeType = request.mimeType,
+          fileSizeBytes = request.sourceFile.length().coerceAtLeast(4096L),
+          width = 1920,
+          height = 1080,
+          durationMs = request.durationMs,
+          hasAudio = request.hasAudio,
+          recordedAtMs = request.recordedAtMs,
+          thumbnailUri = "file:///cache/thumbnails/SHT_VID_202_thumb.jpg",
+          thumbnailWidth = 360,
+          thumbnailHeight = 202,
       )
     }
   }

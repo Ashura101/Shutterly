@@ -24,6 +24,11 @@ import com.shutterly.camera.FocusStateChangedEvent
 import com.shutterly.camera.PhotoCaptureResult
 import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.SmokeCaptureResult
+import com.shutterly.camera.StartVideoRecordingOptions
+import com.shutterly.camera.VideoRecordingEvent
+import com.shutterly.camera.VideoRecordingResult
+import com.shutterly.camera.VideoRecordingStatus
+import com.shutterly.camera.CameraVideoRecordingState
 import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.media.CameraPreferences
@@ -477,6 +482,119 @@ class NativeCameraModuleTest {
           promise.reject(NativeCameraModule.ERROR_INVALID_ARGUMENT, any<String>())
           promise.reject(NativeCameraModule.ERROR_INVALID_ARGUMENT, any<String>(), any<Throwable>())
         }
+        module.invalidate()
+      }
+
+  @Test
+  fun `video recording methods delegate, validate arguments, and forward VideoRecordingEvent`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val reactContext = mockk<ReactApplicationContext>(relaxed = true)
+        val sessionManager = mockk<CameraSessionManager>()
+        val mapper = mockk<CameraCapabilityMapper>()
+        val eventSink = mockk<CameraBridgeEventSink>(relaxed = true)
+        val listenerSlot = slot<CameraSessionEventListener>()
+        val promise = mockk<Promise>(relaxed = true)
+
+        every { sessionManager.addEventListener(capture(listenerSlot)) } returns {}
+
+        val recordingStatus =
+            VideoRecordingStatus(
+                state = CameraVideoRecordingState.RECORDING,
+                cameraId = "0",
+                lensFacing = "BACK",
+                isRecording = true,
+                isPaused = false,
+                hasAudio = false,
+                audioPermissionGranted = false,
+                mutedFallback = true,
+                elapsedDurationMs = 1200L,
+                bytesWritten = 500_000L,
+            )
+        val recordingResult =
+            VideoRecordingResult(
+                mediaUri = "content://media/external/video/media/99",
+                thumbnailUri = "file:///cache/thumbnails/SHT_99_thumb.jpg",
+                thumbnailWidth = 360,
+                thumbnailHeight = 202,
+                displayName = "SHT_99.mp4",
+                relativePath = "Movies/Shutterly",
+                fileSizeBytes = 1_500_000L,
+                width = 1920,
+                height = 1080,
+                durationMs = 3200L,
+                hasAudio = false,
+                audioPermissionGranted = false,
+                mutedFallback = true,
+                recordedAtMs = 1_765_539_679_000L,
+                cameraId = "0",
+                lensFacing = "BACK",
+            )
+        val videoEvent =
+            VideoRecordingEvent(
+                state = CameraVideoRecordingState.RECORDING,
+                cameraId = "0",
+                lensFacing = "BACK",
+                isRecording = true,
+                isPaused = false,
+                hasAudio = false,
+                audioPermissionGranted = false,
+                mutedFallback = true,
+                elapsedDurationMs = 1200L,
+                bytesWritten = 500_000L,
+                timestampMs = 55L,
+            )
+
+        val statusMap = mockk<WritableMap>()
+        val resultMap = mockk<WritableMap>()
+        val eventMap = mockk<WritableMap>()
+
+        coEvery {
+          sessionManager.startRecording(
+              StartVideoRecordingOptions(enableAudio = false, rotationDegrees = 90),
+          )
+        } returns recordingStatus
+        coEvery { sessionManager.pauseRecording() } returns
+            recordingStatus.copy(state = CameraVideoRecordingState.PAUSED, isPaused = true)
+        coEvery { sessionManager.resumeRecording() } returns recordingStatus
+        coEvery { sessionManager.stopRecording() } returns recordingResult
+        every { sessionManager.getRecordingStatus() } returns recordingStatus
+        every { mapper.toWritableMap(any<VideoRecordingStatus>()) } returns statusMap
+        every { mapper.toWritableMap(recordingResult) } returns resultMap
+        every { mapper.toWritableMap(videoEvent) } returns eventMap
+
+        val module =
+            NativeCameraModule(
+                reactContext = reactContext,
+                sessionManager = sessionManager,
+                mapper = mapper,
+                dispatcher = dispatcher,
+                eventSink = eventSink,
+                preferencesRepository = createPreferencesRepoMock(),
+            )
+
+        val startOptions =
+            mockReadableMap(
+                numbers = mapOf("rotationDegrees" to 90.0),
+                booleans = mapOf("enableAudio" to false),
+            )
+        val invalidOptions = mockReadableMap(numbers = mapOf("rotationDegrees" to Double.NaN))
+
+        module.startRecording(startOptions, promise)
+        module.pauseRecording(promise)
+        module.resumeRecording(promise)
+        module.getRecordingStatus(promise)
+        module.stopRecording(promise)
+        module.startRecording(invalidOptions, promise)
+        listenerSlot.captured.onVideoRecordingEvent(videoEvent)
+        advanceUntilIdle()
+
+        verify(exactly = 4) { promise.resolve(statusMap) }
+        verify(exactly = 1) { promise.resolve(resultMap) }
+        verify(exactly = 1) {
+          promise.reject(NativeCameraModule.ERROR_INVALID_ARGUMENT, any<String>(), any<Throwable>())
+        }
+        verify(exactly = 1) { eventSink.emitVideoRecordingEvent(eventMap) }
         module.invalidate()
       }
 

@@ -23,6 +23,9 @@ import NativeCamera, {
   type ShutterEventPayload,
   type SmokeCaptureResultPayload,
   type Spec as NativeCameraSpec,
+  type VideoRecordingEventPayload,
+  type VideoRecordingResultPayload,
+  type VideoRecordingStatusPayload,
   type ZoomChangedEventPayload,
 } from './specs/NativeCamera';
 import { NativeBridgeUnavailableError } from './diagnostics';
@@ -132,6 +135,43 @@ export type ShutterEvent = Omit<
   lensFacing: CameraLensFacing;
   aspectRatio: CameraAspectRatio;
   flashMode: CameraFlashMode;
+};
+
+export type CameraVideoRecordingState =
+  | 'IDLE'
+  | 'STARTING'
+  | 'RECORDING'
+  | 'PAUSED'
+  | 'FINALIZING'
+  | 'FINALIZED'
+  | 'ERROR';
+
+export type StartVideoRecordingOptions = {
+  enableAudio?: boolean;
+  rotationDegrees?: number;
+};
+
+export type VideoRecordingStatus = Omit<
+  VideoRecordingStatusPayload,
+  'state' | 'lensFacing'
+> & {
+  state: CameraVideoRecordingState;
+  lensFacing?: CameraLensFacing;
+};
+
+export type VideoRecordingResult = Omit<
+  VideoRecordingResultPayload,
+  'lensFacing'
+> & {
+  lensFacing: CameraLensFacing;
+};
+
+export type VideoRecordingEvent = Omit<
+  VideoRecordingEventPayload,
+  'state' | 'lensFacing'
+> & {
+  state: CameraVideoRecordingState;
+  lensFacing?: CameraLensFacing;
 };
 
 export function isNativeCameraAvailable(
@@ -365,6 +405,65 @@ export async function capturePhoto(
   return normalizePhotoCaptureResult(payload);
 }
 
+export async function startVideoRecording(
+  options: StartVideoRecordingOptions = {},
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<VideoRecordingStatus> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.startRecording({
+    ...(options.enableAudio != null
+      ? { enableAudio: Boolean(options.enableAudio) }
+      : {}),
+    ...(options.rotationDegrees != null &&
+    Number.isFinite(options.rotationDegrees)
+      ? { rotationDegrees: Math.round(options.rotationDegrees) }
+      : {}),
+  });
+  return normalizeVideoRecordingStatus(payload);
+}
+
+export async function pauseVideoRecording(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<VideoRecordingStatus> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.pauseRecording();
+  return normalizeVideoRecordingStatus(payload);
+}
+
+export async function resumeVideoRecording(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<VideoRecordingStatus> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.resumeRecording();
+  return normalizeVideoRecordingStatus(payload);
+}
+
+export async function stopVideoRecording(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<VideoRecordingResult> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.stopRecording();
+  return normalizeVideoRecordingResult(payload);
+}
+
+export async function getVideoRecordingStatus(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<VideoRecordingStatus> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.getRecordingStatus();
+  return normalizeVideoRecordingStatus(payload);
+}
+
 export async function getCameraPreferences(
   nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
 ): Promise<CameraPreferences> {
@@ -453,6 +552,18 @@ export function addShutterListener(
   }
   return nativeModule.onShutter(payload => {
     listener(normalizeShutterEvent(payload));
+  });
+}
+
+export function addVideoRecordingListener(
+  listener: (event: VideoRecordingEvent) => void,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): EventSubscription {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  return nativeModule.onVideoRecordingEvent(payload => {
+    listener(normalizeVideoRecordingEvent(payload));
   });
 }
 
@@ -551,6 +662,9 @@ export function normalizeCameraStateChangedEvent(
       : {}),
     hasAttachedSurface: Boolean(payload.hasAttachedSurface),
     hasBoundImageCapture: Boolean(payload.hasBoundImageCapture),
+    ...(payload.hasBoundVideoCapture != null
+      ? { hasBoundVideoCapture: Boolean(payload.hasBoundVideoCapture) }
+      : {}),
     ...(payload.errorCode ? { errorCode: payload.errorCode.trim() } : {}),
     ...(payload.errorMessage ? { errorMessage: payload.errorMessage } : {}),
     ...(payload.recoverable != null
@@ -701,6 +815,115 @@ export function normalizeShutterEvent(
     flashMode: normalizeFlashMode(payload.flashMode),
     timestampMs: Number.isFinite(payload.timestampMs) ? payload.timestampMs : 0,
   };
+}
+
+export function normalizeVideoRecordingStatus(
+  payload: VideoRecordingStatusPayload,
+): VideoRecordingStatus {
+  return {
+    state: normalizeVideoRecordingState(payload.state),
+    ...(payload.cameraId ? { cameraId: normalizeLabel(payload.cameraId) } : {}),
+    ...(payload.lensFacing
+      ? { lensFacing: normalizeLensFacing(payload.lensFacing) }
+      : {}),
+    isRecording: Boolean(payload.isRecording),
+    isPaused: Boolean(payload.isPaused),
+    hasAudio: Boolean(payload.hasAudio),
+    audioPermissionGranted: Boolean(payload.audioPermissionGranted),
+    mutedFallback: Boolean(payload.mutedFallback),
+    elapsedDurationMs: Number.isFinite(payload.elapsedDurationMs)
+      ? Math.max(0, Math.trunc(payload.elapsedDurationMs))
+      : 0,
+    bytesWritten: Number.isFinite(payload.bytesWritten)
+      ? Math.max(0, payload.bytesWritten)
+      : 0,
+    ...(payload.outputUri ? { outputUri: payload.outputUri } : {}),
+    ...(payload.errorCode ? { errorCode: payload.errorCode.trim() } : {}),
+    ...(payload.errorMessage ? { errorMessage: payload.errorMessage } : {}),
+  };
+}
+
+export function normalizeVideoRecordingResult(
+  payload: VideoRecordingResultPayload,
+): VideoRecordingResult {
+  return {
+    mediaUri: payload.mediaUri,
+    ...(payload.thumbnailUri ? { thumbnailUri: payload.thumbnailUri } : {}),
+    thumbnailWidth: Number.isFinite(payload.thumbnailWidth)
+      ? Math.max(0, Math.trunc(payload.thumbnailWidth))
+      : 0,
+    thumbnailHeight: Number.isFinite(payload.thumbnailHeight)
+      ? Math.max(0, Math.trunc(payload.thumbnailHeight))
+      : 0,
+    displayName: normalizeLabel(payload.displayName),
+    relativePath: payload.relativePath?.trim() || 'Movies/Shutterly',
+    fileSizeBytes: Number.isFinite(payload.fileSizeBytes)
+      ? Math.max(0, payload.fileSizeBytes)
+      : 0,
+    width: Number.isFinite(payload.width)
+      ? Math.max(0, Math.trunc(payload.width))
+      : 0,
+    height: Number.isFinite(payload.height)
+      ? Math.max(0, Math.trunc(payload.height))
+      : 0,
+    durationMs: Number.isFinite(payload.durationMs)
+      ? Math.max(0, Math.trunc(payload.durationMs))
+      : 0,
+    hasAudio: Boolean(payload.hasAudio),
+    audioPermissionGranted: Boolean(payload.audioPermissionGranted),
+    mutedFallback: Boolean(payload.mutedFallback),
+    recordedAtMs: Number.isFinite(payload.recordedAtMs)
+      ? payload.recordedAtMs
+      : 0,
+    cameraId: normalizeLabel(payload.cameraId),
+    lensFacing: normalizeLensFacing(payload.lensFacing),
+  };
+}
+
+export function normalizeVideoRecordingEvent(
+  payload: VideoRecordingEventPayload,
+): VideoRecordingEvent {
+  return {
+    state: normalizeVideoRecordingState(payload.state),
+    ...(payload.cameraId ? { cameraId: normalizeLabel(payload.cameraId) } : {}),
+    ...(payload.lensFacing
+      ? { lensFacing: normalizeLensFacing(payload.lensFacing) }
+      : {}),
+    isRecording: Boolean(payload.isRecording),
+    isPaused: Boolean(payload.isPaused),
+    hasAudio: Boolean(payload.hasAudio),
+    audioPermissionGranted: Boolean(payload.audioPermissionGranted),
+    mutedFallback: Boolean(payload.mutedFallback),
+    elapsedDurationMs: Number.isFinite(payload.elapsedDurationMs)
+      ? Math.max(0, Math.trunc(payload.elapsedDurationMs))
+      : 0,
+    bytesWritten: Number.isFinite(payload.bytesWritten)
+      ? Math.max(0, payload.bytesWritten)
+      : 0,
+    ...(payload.outputUri ? { outputUri: payload.outputUri } : {}),
+    ...(payload.thumbnailUri ? { thumbnailUri: payload.thumbnailUri } : {}),
+    ...(payload.errorCode ? { errorCode: payload.errorCode.trim() } : {}),
+    ...(payload.errorMessage ? { errorMessage: payload.errorMessage } : {}),
+    timestampMs: Number.isFinite(payload.timestampMs) ? payload.timestampMs : 0,
+  };
+}
+
+function normalizeVideoRecordingState(
+  value: string | undefined,
+): CameraVideoRecordingState {
+  const upper = value?.trim().toUpperCase();
+  switch (upper) {
+    case 'IDLE':
+    case 'STARTING':
+    case 'RECORDING':
+    case 'PAUSED':
+    case 'FINALIZING':
+    case 'FINALIZED':
+    case 'ERROR':
+      return upper;
+    default:
+      return 'IDLE';
+  }
 }
 
 function normalizeLensFacing(value: string | undefined): CameraLensFacing {
