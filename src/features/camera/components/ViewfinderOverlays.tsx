@@ -196,10 +196,11 @@ function FocusReticleWithEvSlider({
         (exposure.maxIndex - exposure.minIndex)
       : 0.5;
 
-  const sliderHalfWidth = EV_TRACK_WIDTH / 2;
+  const sliderContainerWidth = EV_TRACK_WIDTH + spacing.sm * 2;
+  const sliderHalfWidth = sliderContainerWidth / 2;
   const sliderLeft = Math.min(
     Math.max(centerX - sliderHalfWidth, 12),
-    Math.max(12, frame.width - EV_TRACK_WIDTH - 12),
+    Math.max(12, frame.width - sliderContainerWidth - 12),
   );
   const sliderTop = centerY + RETICLE_SIZE / 2 + 12;
 
@@ -209,6 +210,8 @@ function FocusReticleWithEvSlider({
   onChangeRef.current = onChangeExposureIndex;
   const onInteractingRef = useRef(onSetReticleInteracting);
   onInteractingRef.current = onSetReticleInteracting;
+
+  const grantLocalXRef = useRef(EV_TRACK_WIDTH / 2);
 
   const mapLocalXToEvIndex = (localX: number): number => {
     const exp = exposureRef.current;
@@ -221,24 +224,28 @@ function FocusReticleWithEvSlider({
       PanResponder.create({
         onStartShouldSetPanResponder: () => exposureRef.current.isSupported,
         onMoveShouldSetPanResponder: () => exposureRef.current.isSupported,
+        onPanResponderTerminationRequest: () => false,
         onPanResponderGrant: (evt: GestureResponderEvent) => {
           onInteractingRef.current(true);
+          grantLocalXRef.current = evt.nativeEvent.locationX;
           onChangeRef.current(
             mapLocalXToEvIndex(evt.nativeEvent.locationX),
             false,
           );
         },
-        onPanResponderMove: (evt: GestureResponderEvent) => {
-          onChangeRef.current(
-            mapLocalXToEvIndex(evt.nativeEvent.locationX),
-            false,
-          );
+        onPanResponderMove: (evt: GestureResponderEvent, gestureState) => {
+          const targetX =
+            gestureState.dx !== 0
+              ? grantLocalXRef.current + gestureState.dx
+              : evt.nativeEvent.locationX;
+          onChangeRef.current(mapLocalXToEvIndex(targetX), false);
         },
-        onPanResponderRelease: (evt: GestureResponderEvent) => {
-          onChangeRef.current(
-            mapLocalXToEvIndex(evt.nativeEvent.locationX),
-            true,
-          );
+        onPanResponderRelease: (evt: GestureResponderEvent, gestureState) => {
+          const targetX =
+            gestureState.dx !== 0
+              ? grantLocalXRef.current + gestureState.dx
+              : evt.nativeEvent.locationX;
+          onChangeRef.current(mapLocalXToEvIndex(targetX), true);
           onInteractingRef.current(false);
         },
         onPanResponderTerminate: () => {
@@ -283,7 +290,7 @@ function FocusReticleWithEvSlider({
             testID="inline-ev-track-area"
             style={styles.evTrackTouchArea}
             {...evPanResponder.panHandlers}>
-            <View style={styles.evTrack}>
+            <View pointerEvents="none" style={styles.evTrack}>
               <View
                 style={[
                   styles.evThumb,
@@ -420,12 +427,12 @@ const styles = StyleSheet.create({
   },
   evSliderContainer: {
     position: 'absolute',
-    width: EV_TRACK_WIDTH,
+    width: EV_TRACK_WIDTH + spacing.sm * 2,
     alignItems: 'center',
     backgroundColor: colors.scrimStrong,
     borderRadius: radii.md,
     paddingVertical: spacing.xs,
-    paddingHorizontal: spacing.xs,
+    paddingHorizontal: spacing.sm,
     borderWidth: 1,
     borderColor: colors.glassBorder,
     zIndex: zIndex.reticle,
