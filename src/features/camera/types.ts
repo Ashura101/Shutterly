@@ -5,11 +5,15 @@ import type {
   CameraFocusState,
   CameraIntRange,
   CameraLensFacing,
+  CameraLongRange,
+  CameraVideoCapabilities,
+  CameraWhiteBalanceMode,
   PhotoCaptureResult,
+  StillCaptureFormat,
   VideoRecordingResult,
 } from '../../native';
 
-export type CameraCaptureMode = 'PHOTO' | 'VIDEO';
+export type CameraCaptureMode = 'PHOTO' | 'PRO' | 'VIDEO';
 
 export type PermissionStatus = 'checking' | 'granted' | 'denied' | 'blocked';
 
@@ -22,6 +26,19 @@ export type LensPresetOption = {
   isFixedFocus: boolean;
 };
 
+export type ManualLensOption = {
+  id: string;
+  label: string;
+  subtitle?: string;
+  cameraId: string;
+  lensFacing: CameraLensFacing;
+  zoomRatio: number;
+  isFixedFocus: boolean;
+  focalLengthMm?: number;
+};
+
+export type ProDialKind = 'ISO' | 'SHUTTER' | 'FOCUS' | 'WB' | 'EV' | 'LENS';
+
 export type ActiveCameraCapabilities = {
   cameraId: string;
   lensFacing: CameraLensFacing;
@@ -32,6 +49,23 @@ export type ActiveCameraCapabilities = {
   hasFlashUnit: boolean;
   supportsAutoFocus: boolean;
   isFixedFocus: boolean;
+  supportsManualSensor: boolean;
+  isoRange?: CameraIntRange;
+  exposureTimeRangeNs?: CameraLongRange;
+  minimumFocusDistanceDiopters?: number;
+  hyperfocalDistanceDiopters?: number;
+  supportsManualFocus: boolean;
+  awbModes: ReadonlyArray<CameraWhiteBalanceMode>;
+  supportsManualWhiteBalance: boolean;
+  colorTemperatureRange?: CameraIntRange;
+  supportsAfLock: boolean;
+  supportsAeLock: boolean;
+  supportsRaw: boolean;
+  supportsHeif: boolean;
+  supportsBurstCapture: boolean;
+  supportedStillFormats: StillCaptureFormat[];
+  supportsOpticalStabilization: boolean;
+  videoCapabilities?: CameraVideoCapabilities;
 };
 
 export type FocusReticleState = {
@@ -48,6 +82,8 @@ export type LatestCaptureItem =
   | {
       kind: 'photo';
       capturedAtMs: number;
+      capturedEv?: number;
+      isManualExposure?: boolean;
       result: PhotoCaptureResult;
     }
   | {

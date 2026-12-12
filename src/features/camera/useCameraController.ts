@@ -7,32 +7,65 @@ import {
   type AppStateStatus,
 } from 'react-native';
 import {
+  addAudioInputsListener,
+  addBurstCaptureListener,
   addCameraStateListener,
   addDeviceOrientationListener,
   addFocusStateListener,
+  addHistogramListener,
+  addProTelemetryListener,
   addShutterListener,
   addVideoRecordingListener,
   addZoomChangedListener,
+  applyProPreset,
   capturePhoto,
+  clampColorTemperatureKelvin,
   clampExposureCompensationIndex,
+  clampFocusDistanceDiopters,
+  clampFocusPeakingSensitivity,
+  clampIso,
+  clampShutterSpeedNs,
+  clampZebraThreshold,
   clampZoomRatio,
+  deleteProPreset,
   focusCameraAtPoint,
+  getAudioInputs,
   getCameraCapabilities,
   getCameraPreferences,
+  getMonitoringConfig,
+  getProControlState,
+  getProPresets,
+  getStillCaptureConfig,
+  getSupportedStillResolutions,
+  getVideoConfig,
   isNativeCameraAvailable,
   pauseVideoRecording,
+  renameProPreset,
+  resetProControls,
+  resetVideoConfig,
   resumeVideoRecording,
+  saveCurrentAsProPreset,
+  selectManualLens,
   setCameraAspectRatio,
   setCameraExposureCompensation,
   setCameraFlashMode,
   setCameraZoomRatio,
+  setMonitoringConfig,
+  setPreferredAudioInput,
+  setProControls,
+  setStillCaptureConfig,
+  setVideoConfig,
+  startBurstCapture,
   startCameraPreview,
   startDeviceOrientationUpdates,
   startVideoRecording,
+  stopBurstCapture,
   stopCameraPreview,
   stopDeviceOrientationUpdates,
   stopVideoRecording,
   updateCameraPreferences,
+  type AudioInputsSnapshot,
+  type BurstCaptureStatus,
   type CameraAspectRatio,
   type CameraCapabilityMatrix,
   type CameraFlashMode,
@@ -41,11 +74,26 @@ import {
   type CameraStateChangedEvent,
   type CameraTimerSeconds,
   type DeviceOrientationEvent,
+  type HistogramUpdatedEvent,
+  type MonitoringConfigPatch,
+  type MonitoringStatus,
+  type ProControlState,
+  type ProControlsPatch,
+  type ProShootingPreset,
+  type ProTelemetryEvent,
+  type StillCaptureConfig,
+  type StillCaptureConfigPatch,
+  type StillResolutionOption,
+  type VideoConfig,
+  type VideoConfigPatch,
   type VideoRecordingStatus,
 } from '../../native';
 import {
   deriveLensPresets,
+  deriveManualLensOptions,
+  findActiveCameraDevice,
   resolveActiveCameraCapabilities,
+  selectActiveManualLensId,
   selectActivePresetId,
 } from './cameraCapabilities';
 import {
@@ -60,7 +108,9 @@ import type {
   FocusReticleState,
   LatestCaptureItem,
   LensPresetOption,
+  ManualLensOption,
   PermissionStatus,
+  ProDialKind,
 } from './types';
 
 const RETICLE_AUTO_HIDE_MS = 4000;
@@ -85,6 +135,91 @@ const DEFAULT_RECORDING_STATUS: VideoRecordingStatus = {
   mutedFallback: false,
   elapsedDurationMs: 0,
   bytesWritten: 0,
+};
+
+const DEFAULT_PRO_CONTROL_STATE: ProControlState = {
+  isoMode: 'AUTO',
+  shutterMode: 'AUTO',
+  focusMode: 'AUTO',
+  wbMode: 'AUTO',
+  afLocked: false,
+  aeLocked: false,
+  isFixedFocus: false,
+  isManualSensorSupported: false,
+  isManualFocusSupported: false,
+  isManualWhiteBalanceSupported: false,
+  isAfLockSupported: true,
+  isAeLockSupported: false,
+};
+
+const DEFAULT_STILL_CONFIG: StillCaptureConfig = {
+  format: 'JPEG',
+  proPhotoMode: false,
+  fullResolution: false,
+  aspectRatio: '4:3',
+  requiresFullResStillBinding: false,
+};
+
+const DEFAULT_BURST_STATUS: BurstCaptureStatus = {
+  state: 'IDLE',
+  captureFormat: 'JPEG',
+  isActive: false,
+  framesCaptured: 0,
+  framesSaved: 0,
+  failedFrames: 0,
+  inFlightCaptures: 0,
+  inFlightSaves: 0,
+  maxFrames: 20,
+};
+
+const DEFAULT_MONITORING_STATUS: MonitoringStatus = {
+  histogramEnabled: false,
+  rgbHistogramEnabled: false,
+  focusPeakingEnabled: false,
+  focusPeakingActive: false,
+  focusPeakingColor: 'RED',
+  focusPeakingSensitivity: 0.5,
+  zebraEnabled: false,
+  zebraThreshold: 0.95,
+  isAnalyzerAttached: false,
+  isFixedFocus: false,
+};
+
+const DEFAULT_VIDEO_CONFIG: VideoConfig = {
+  resolution: '4K',
+  fps: 30,
+  stabilizationMode: 'EIS',
+  codec: 'H264',
+  bitrateTier: 'STANDARD',
+  targetBitrateBps: 45_000_000,
+  hdrMode: 'SDR',
+  audioInputId: 'auto',
+  supportedResolutions: ['720P', '1080P', '4K'],
+  supportedFrameRates: [24, 30],
+  supportedStabilizationModes: ['OFF', 'EIS'],
+  supportedCodecs: ['H264', 'HEVC'],
+  supportedHdrModes: ['SDR'],
+};
+
+const DEFAULT_AUDIO_INPUTS: AudioInputsSnapshot = {
+  devices: [
+    {
+      id: 'builtin',
+      name: 'Built-in Microphone',
+      type: 'BUILTIN',
+      isExternal: false,
+      isDefault: true,
+      sampleRates: [48000],
+      channelCounts: [1, 2],
+    },
+  ],
+  selectedInputId: 'auto',
+  activeInputId: 'builtin',
+  activeInputType: 'BUILTIN',
+  activeInputName: 'Built-in Microphone',
+  hasExternalMic: false,
+  fallbackToBuiltin: false,
+  timestampMs: 0,
 };
 
 async function checkAndroidPermission(
@@ -124,6 +259,8 @@ export type CameraControllerState = {
   activeCapabilities: ActiveCameraCapabilities;
   lensPresets: LensPresetOption[];
   activePresetId: string | null;
+  manualLensOptions: ManualLensOption[];
+  activeManualLensId: string | null;
   captureMode: CameraCaptureMode;
   lensFacing: CameraLensFacing;
   activeCameraId: string | undefined;
@@ -146,6 +283,17 @@ export type CameraControllerState = {
   displayRecordingDurationMs: number;
   latestCapture: LatestCaptureItem | null;
   orientation: DeviceOrientationEvent;
+  proControlState: ProControlState;
+  proTelemetry: ProTelemetryEvent | null;
+  activeProDial: ProDialKind | null;
+  stillConfig: StillCaptureConfig;
+  supportedStillResolutions: StillResolutionOption[];
+  burstStatus: BurstCaptureStatus;
+  monitoringStatus: MonitoringStatus;
+  histogram: HistogramUpdatedEvent | null;
+  videoConfig: VideoConfig;
+  audioInputs: AudioInputsSnapshot;
+  presets: ProShootingPreset[];
 };
 
 export type CameraControllerActions = {
@@ -162,13 +310,34 @@ export type CameraControllerActions = {
   toggleLevel: () => Promise<void>;
   flipCamera: () => Promise<void>;
   selectLensPreset: (preset: LensPresetOption) => Promise<void>;
+  selectManualLensOption: (option: ManualLensOption) => Promise<void>;
   handlePinchZoom: (nextZoomRatio: number, isFinal: boolean) => void;
   handleTapToFocus: (normalizedX: number, normalizedY: number) => Promise<void>;
   handleChangeExposureIndex: (index: number, isFinal: boolean) => void;
   setReticleInteracting: (interacting: boolean) => void;
   triggerPrimaryCapture: () => Promise<void>;
+  startBurst: () => Promise<void>;
+  stopBurst: () => Promise<void>;
   cancelCountdown: () => void;
   togglePauseResumeRecording: () => Promise<void>;
+  setActiveProDial: (dial: ProDialKind | null) => void;
+  updateProControls: (patch: ProControlsPatch, isFinal?: boolean) => Promise<void>;
+  resetProControlsToAuto: () => Promise<void>;
+  toggleAfLock: () => Promise<void>;
+  toggleAeLock: () => Promise<void>;
+  updateStillConfig: (patch: StillCaptureConfigPatch) => Promise<void>;
+  updateMonitoringConfig: (patch: MonitoringConfigPatch) => Promise<void>;
+  toggleHistogram: () => Promise<void>;
+  toggleRgbHistogram: () => Promise<void>;
+  toggleFocusPeaking: () => Promise<void>;
+  toggleZebra: () => Promise<void>;
+  updateVideoConfig: (patch: VideoConfigPatch) => Promise<void>;
+  resetVideoSettings: () => Promise<void>;
+  selectAudioInput: (inputId: string) => Promise<void>;
+  saveCurrentPreset: (name: string) => Promise<void>;
+  applyPreset: (presetId: string) => Promise<void>;
+  renamePreset: (presetId: string, newName: string) => Promise<void>;
+  deletePreset: (presetId: string) => Promise<void>;
 };
 
 export function useCameraController(): CameraControllerState &
@@ -221,12 +390,36 @@ export function useCameraController(): CameraControllerState &
   const [orientation, setOrientation] =
     useState<DeviceOrientationEvent>(DEFAULT_ORIENTATION);
 
+  const [proControlState, setProControlState] = useState<ProControlState>(
+    DEFAULT_PRO_CONTROL_STATE,
+  );
+  const [proTelemetry, setProTelemetry] = useState<ProTelemetryEvent | null>(
+    null,
+  );
+  const [activeProDial, setActiveProDial] = useState<ProDialKind | null>(null);
+  const [stillConfig, setStillConfig] =
+    useState<StillCaptureConfig>(DEFAULT_STILL_CONFIG);
+  const [burstStatus, setBurstStatus] =
+    useState<BurstCaptureStatus>(DEFAULT_BURST_STATUS);
+  const [monitoringStatus, setMonitoringStatus] = useState<MonitoringStatus>(
+    DEFAULT_MONITORING_STATUS,
+  );
+  const [histogram, setHistogram] = useState<HistogramUpdatedEvent | null>(
+    null,
+  );
+  const [videoConfig, setVideoConfigState] =
+    useState<VideoConfig>(DEFAULT_VIDEO_CONFIG);
+  const [audioInputs, setAudioInputs] =
+    useState<AudioInputsSnapshot>(DEFAULT_AUDIO_INPUTS);
+  const [presets, setPresets] = useState<ProShootingPreset[]>([]);
+
   const isMountedRef = useRef(true);
   const audioPromptedInVideoRef = useRef(false);
   const isPinchingRef = useRef(false);
   const isEvDraggingRef = useRef(false);
   const lastZoomDispatchMsRef = useRef(0);
   const lastEvDispatchMsRef = useRef(0);
+  const lastProDispatchMsRef = useRef(0);
   const countdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const reticleHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
@@ -264,6 +457,16 @@ export function useCameraController(): CameraControllerState &
   activeCameraIdRef.current = activeCameraId;
   const audioPermissionRef = useRef(audioPermission);
   audioPermissionRef.current = audioPermission;
+  const proControlStateRef = useRef(proControlState);
+  proControlStateRef.current = proControlState;
+  const stillConfigRef = useRef(stillConfig);
+  stillConfigRef.current = stillConfig;
+  const burstStatusRef = useRef(burstStatus);
+  burstStatusRef.current = burstStatus;
+  const monitoringStatusRef = useRef(monitoringStatus);
+  monitoringStatusRef.current = monitoringStatus;
+  const videoConfigRef = useRef(videoConfig);
+  videoConfigRef.current = videoConfig;
 
   const activeCapabilities = useMemo(
     () =>
@@ -288,6 +491,31 @@ export function useCameraController(): CameraControllerState &
     [activeCameraId, lensPresets, zoomRatio],
   );
 
+  const manualLensOptions = useMemo(
+    () => deriveManualLensOptions(capabilityMatrix),
+    [capabilityMatrix],
+  );
+
+  const activeManualLensId = useMemo(
+    () =>
+      selectActiveManualLensId(
+        manualLensOptions,
+        activeCameraId,
+        lensFacing,
+        zoomRatio,
+      ),
+    [activeCameraId, lensFacing, manualLensOptions, zoomRatio],
+  );
+
+  const supportedStillResolutions = useMemo(
+    () =>
+      getSupportedStillResolutions(
+        findActiveCameraDevice(capabilityMatrix, activeCameraId, lensFacing),
+        aspectRatio,
+      ),
+    [activeCameraId, aspectRatio, capabilityMatrix, lensFacing],
+  );
+
   const exposure: ExposureDisplayState = useMemo(
     () => ({
       exposureCompensationIndex: exposureIndex,
@@ -299,6 +527,8 @@ export function useCameraController(): CameraControllerState &
     }),
     [activeCapabilities, exposureIndex],
   );
+  const exposureRef = useRef(exposure);
+  exposureRef.current = exposure;
 
   const clearReticleTimer = useCallback(() => {
     if (reticleHideTimerRef.current != null) {
@@ -334,6 +564,30 @@ export function useCameraController(): CameraControllerState &
         setShutterFlashVisible(false);
       }
     }, SHUTTER_FLASH_DURATION_MS);
+  }, []);
+
+  const syncProAndVideoRuntimeState = useCallback(async () => {
+    if (!isNativeCameraAvailable()) {
+      return;
+    }
+    const [proState, still, monitoring, video, audio, savedPresets] =
+      await Promise.all([
+        getProControlState().catch(() => null),
+        getStillCaptureConfig().catch(() => null),
+        getMonitoringConfig().catch(() => null),
+        getVideoConfig().catch(() => null),
+        getAudioInputs().catch(() => null),
+        getProPresets().catch(() => null),
+      ]);
+    if (!isMountedRef.current) {
+      return;
+    }
+    if (proState) setProControlState(proState);
+    if (still) setStillConfig(still);
+    if (monitoring) setMonitoringStatus(monitoring);
+    if (video) setVideoConfigState(video);
+    if (audio) setAudioInputs(audio);
+    if (savedPresets) setPresets([...savedPresets]);
   }, []);
 
   const startSessionWithPrefs = useCallback(
@@ -391,6 +645,7 @@ export function useCameraController(): CameraControllerState &
         } else if (!caps.hasFlashUnit && targetFlash !== 'OFF') {
           setFlashMode('OFF');
         }
+        await syncProAndVideoRuntimeState();
       } catch (err) {
         if (!isMountedRef.current) {
           return;
@@ -400,7 +655,7 @@ export function useCameraController(): CameraControllerState &
         );
       }
     },
-    [],
+    [syncProAndVideoRuntimeState],
   );
 
   // Initial mount: permissions, preferences, capabilities, event listeners
@@ -456,6 +711,8 @@ export function useCameraController(): CameraControllerState &
           resolvedPrefs.flashMode,
           matrixResult,
         );
+      } else {
+        await syncProAndVideoRuntimeState();
       }
     };
 
@@ -535,6 +792,10 @@ export function useCameraController(): CameraControllerState &
               outputUri: event.outputUri,
               errorCode: event.errorCode,
               errorMessage: event.errorMessage,
+              activeAudioInputId: event.activeAudioInputId,
+              activeAudioInputName: event.activeAudioInputName,
+              activeAudioInputType: event.activeAudioInputType,
+              audioFallbackToBuiltin: event.audioFallbackToBuiltin,
             };
             setRecordingStatus(nextStatus);
             setDisplayRecordingDurationMs(event.elapsedDurationMs);
@@ -566,6 +827,61 @@ export function useCameraController(): CameraControllerState &
           }),
         );
         startDeviceOrientationUpdates().catch(() => undefined);
+
+        if (typeof addProTelemetryListener === 'function') {
+          subscriptions.push(
+            addProTelemetryListener(event => {
+              if (!isMountedRef.current) return;
+              setProTelemetry(event);
+            }),
+          );
+        }
+
+        if (typeof addBurstCaptureListener === 'function') {
+          subscriptions.push(
+            addBurstCaptureListener(event => {
+              if (!isMountedRef.current) return;
+              setBurstStatus({
+                burstId: event.burstId,
+                state: event.state,
+                cameraId: event.cameraId,
+                lensFacing: event.lensFacing,
+                captureFormat: event.captureFormat,
+                isActive: event.isActive,
+                framesCaptured: event.framesCaptured,
+                framesSaved: event.framesSaved,
+                failedFrames: event.failedFrames,
+                inFlightCaptures: event.inFlightCaptures,
+                inFlightSaves: event.inFlightSaves,
+                maxFrames: event.maxFrames,
+                latestMediaUri: event.latestMediaUri,
+                latestThumbnailUri: event.latestThumbnailUri,
+                errorMessage: event.errorMessage,
+              });
+              if (event.state === 'ERROR' && event.errorMessage) {
+                setActionError(event.errorMessage);
+              }
+            }),
+          );
+        }
+
+        if (typeof addHistogramListener === 'function') {
+          subscriptions.push(
+            addHistogramListener(event => {
+              if (!isMountedRef.current) return;
+              setHistogram(event);
+            }),
+          );
+        }
+
+        if (typeof addAudioInputsListener === 'function') {
+          subscriptions.push(
+            addAudioInputsListener(snapshot => {
+              if (!isMountedRef.current) return;
+              setAudioInputs(snapshot);
+            }),
+          );
+        }
       } catch {
         // Native event emitter unavailable in test/mock runtime
       }
@@ -599,6 +915,7 @@ export function useCameraController(): CameraControllerState &
     nativeAvailable,
     scheduleReticleAutoHide,
     startSessionWithPrefs,
+    syncProAndVideoRuntimeState,
     triggerShutterFlash,
   ]);
 
@@ -705,36 +1022,77 @@ export function useCameraController(): CameraControllerState &
     setActionError(null);
   }, []);
 
-  const selectCaptureMode = useCallback(async (mode: CameraCaptureMode) => {
-    if (
-      recordingStatus.isRecording ||
-      isCapturing ||
-      countdownRemaining != null
-    ) {
-      return;
-    }
-    setCaptureMode(mode);
-    setActionError(null);
+  const selectCaptureMode = useCallback(
+    async (mode: CameraCaptureMode) => {
+      if (
+        recordingStatus.isRecording ||
+        isCapturing ||
+        burstStatusRef.current.isActive ||
+        countdownRemaining != null
+      ) {
+        return;
+      }
+      setCaptureMode(mode);
+      setActionError(null);
+      if (mode !== 'PRO') {
+        setActiveProDial(null);
+      }
 
-    if (mode === 'VIDEO') {
-      const curFlash = flashModeRef.current;
-      if (curFlash === 'AUTO' || curFlash === 'ON') {
-        setFlashMode('OFF');
+      if (isNativeCameraAvailable()) {
+        if (mode === 'PRO') {
+          const updated = await setStillCaptureConfig({
+            proPhotoMode: true,
+          }).catch(() => null);
+          if (isMountedRef.current && updated) {
+            setStillConfig(updated);
+          }
+          await syncProAndVideoRuntimeState();
+        } else if (stillConfigRef.current.proPhotoMode) {
+          const updated = await setStillCaptureConfig({
+            proPhotoMode: false,
+          }).catch(() => null);
+          if (isMountedRef.current && updated) {
+            setStillConfig(updated);
+          }
+        }
+      }
+
+      if (mode === 'VIDEO') {
+        const curFlash = flashModeRef.current;
+        if (curFlash === 'AUTO' || curFlash === 'ON') {
+          setFlashMode('OFF');
+          if (isNativeCameraAvailable()) {
+            setCameraFlashMode('OFF').catch(() => undefined);
+          }
+        }
         if (isNativeCameraAvailable()) {
-          setCameraFlashMode('OFF').catch(() => undefined);
+          const [video, audio] = await Promise.all([
+            getVideoConfig().catch(() => null),
+            getAudioInputs().catch(() => null),
+          ]);
+          if (isMountedRef.current) {
+            if (video) setVideoConfigState(video);
+            if (audio) setAudioInputs(audio);
+          }
+        }
+        if (Platform.OS === 'android' && !audioPromptedInVideoRef.current) {
+          audioPromptedInVideoRef.current = true;
+          const status = await requestAndroidPermission(
+            PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
+          );
+          if (isMountedRef.current) {
+            setAudioPermission(status);
+          }
         }
       }
-      if (Platform.OS === 'android' && !audioPromptedInVideoRef.current) {
-        audioPromptedInVideoRef.current = true;
-        const status = await requestAndroidPermission(
-          PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
-        );
-        if (isMountedRef.current) {
-          setAudioPermission(status);
-        }
-      }
-    }
-  }, [countdownRemaining, isCapturing, recordingStatus.isRecording]);
+    },
+    [
+      countdownRemaining,
+      isCapturing,
+      recordingStatus.isRecording,
+      syncProAndVideoRuntimeState,
+    ],
+  );
 
   const cycleFlash = useCallback(async () => {
     const nextFlash = cycleFlashMode(
@@ -854,7 +1212,7 @@ export function useCameraController(): CameraControllerState &
 
   const selectLensPreset = useCallback(
     async (preset: LensPresetOption) => {
-      if (isCapturing || countdownRemaining != null) {
+      if (isCapturing || burstStatusRef.current.isActive || countdownRemaining != null) {
         return;
       }
       setActionError(null);
@@ -886,6 +1244,7 @@ export function useCameraController(): CameraControllerState &
         if (isMountedRef.current) {
           setZoomRatio(zoomState.zoomRatio);
         }
+        await syncProAndVideoRuntimeState();
       } catch (err) {
         if (isMountedRef.current) {
           setActionError(
@@ -894,7 +1253,69 @@ export function useCameraController(): CameraControllerState &
         }
       }
     },
-    [capabilityMatrix, countdownRemaining, isCapturing, startSessionWithPrefs],
+    [
+      capabilityMatrix,
+      countdownRemaining,
+      isCapturing,
+      startSessionWithPrefs,
+      syncProAndVideoRuntimeState,
+    ],
+  );
+
+  const selectManualLensOption = useCallback(
+    async (option: ManualLensOption) => {
+      if (
+        recordingStatus.isRecording ||
+        isCapturing ||
+        burstStatusRef.current.isActive ||
+        countdownRemaining != null
+      ) {
+        return;
+      }
+      setActionError(null);
+      setFocusReticle(null);
+
+      if (!isNativeCameraAvailable()) {
+        setLensFacing(option.lensFacing);
+        setActiveCameraId(option.cameraId);
+        setZoomRatio(option.zoomRatio);
+        return;
+      }
+
+      try {
+        const status = await selectManualLens({
+          cameraId: option.cameraId,
+          zoomRatio: option.zoomRatio,
+        });
+        if (!isMountedRef.current) return;
+        setIsPreviewActive(status.isPreviewActive);
+        setActiveCameraId(status.activeCameraId ?? option.cameraId);
+        setLensFacing(
+          status.lensFacing === 'FRONT' || status.lensFacing === 'BACK'
+            ? status.lensFacing
+            : option.lensFacing,
+        );
+        setZoomRatio(option.zoomRatio);
+        setExposureIndex(0);
+        await updateCameraPreferences({
+          activeCameraId: option.cameraId,
+          lensFacing: option.lensFacing,
+        }).catch(() => undefined);
+        await syncProAndVideoRuntimeState();
+      } catch (err) {
+        if (isMountedRef.current) {
+          setActionError(
+            err instanceof Error ? err.message : 'Failed to switch manual lens',
+          );
+        }
+      }
+    },
+    [
+      countdownRemaining,
+      isCapturing,
+      recordingStatus.isRecording,
+      syncProAndVideoRuntimeState,
+    ],
   );
 
   const handlePinchZoom = useCallback(
@@ -1017,6 +1438,10 @@ export function useCameraController(): CameraControllerState &
     setActionError(null);
     triggerShutterFlash();
     try {
+      const capturedEv = exposureRef.current.exposureCompensationEv;
+      const isManualExposure =
+        proControlStateRef.current.isoMode === 'MANUAL' ||
+        proControlStateRef.current.shutterMode === 'MANUAL';
       const result = await capturePhoto({
         aspectRatio: aspectRatioRef.current,
         flashMode: flashModeRef.current,
@@ -1026,6 +1451,8 @@ export function useCameraController(): CameraControllerState &
       setLatestCapture({
         kind: 'photo',
         capturedAtMs: result.capturedAtMs,
+        capturedEv,
+        isManualExposure,
         result,
       });
     } catch (err) {
@@ -1040,6 +1467,87 @@ export function useCameraController(): CameraControllerState &
       }
     }
   }, [triggerShutterFlash]);
+
+  const startBurst = useCallback(async () => {
+    if (
+      !isPreviewActive ||
+      captureModeRef.current === 'VIDEO' ||
+      !activeCapabilitiesRef.current.supportsBurstCapture ||
+      isCapturing ||
+      countdownRemaining != null ||
+      burstStatusRef.current.isActive
+    ) {
+      return;
+    }
+    if (!isNativeCameraAvailable()) {
+      setActionError('NativeCamera TurboModule unavailable.');
+      return;
+    }
+    setActionError(null);
+    try {
+      const status = await startBurstCapture({
+        aspectRatio: aspectRatioRef.current,
+        flashMode: flashModeRef.current,
+        rotationDegrees: orientationRef.current.orientationDegrees,
+        format: stillConfigRef.current.format,
+        ...(stillConfigRef.current.targetResolution != null
+          ? { targetResolution: stillConfigRef.current.targetResolution }
+          : {}),
+      });
+      if (isMountedRef.current) {
+        setBurstStatus(status);
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to start burst capture',
+        );
+      }
+    }
+  }, [countdownRemaining, isCapturing, isPreviewActive]);
+
+  const stopBurst = useCallback(async () => {
+    if (!isNativeCameraAvailable() || !burstStatusRef.current.isActive) {
+      return;
+    }
+    try {
+      const result = await stopBurstCapture();
+      if (!isMountedRef.current) return;
+      setBurstStatus({
+        burstId: result.burstId,
+        state: result.state,
+        cameraId: result.cameraId,
+        lensFacing: result.lensFacing,
+        captureFormat: result.captureFormat,
+        isActive: false,
+        framesCaptured: result.framesCaptured,
+        framesSaved: result.framesSaved,
+        failedFrames: result.failedFrames,
+        inFlightCaptures: 0,
+        inFlightSaves: 0,
+        maxFrames: result.framesRequested || 20,
+      });
+      const lastItem = result.items[result.items.length - 1];
+      if (lastItem) {
+        setLatestCapture({
+          kind: 'photo',
+          capturedAtMs: lastItem.capturedAtMs,
+          capturedEv: exposureRef.current.exposureCompensationEv,
+          isManualExposure:
+            proControlStateRef.current.isoMode === 'MANUAL' ||
+            proControlStateRef.current.shutterMode === 'MANUAL',
+          result: lastItem,
+        });
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setBurstStatus(prev => ({ ...prev, isActive: false, state: 'ERROR' }));
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to stop burst capture',
+        );
+      }
+    }
+  }, []);
 
   const cancelCountdown = useCallback(() => {
     clearCountdownTimer();
@@ -1077,9 +1585,13 @@ export function useCameraController(): CameraControllerState &
 
     try {
       const enableAudio = audioPermissionRef.current === 'granted';
+      const selectedAudioId = videoConfigRef.current.audioInputId;
       const status = await startVideoRecording({
         enableAudio,
         rotationDegrees: orientationRef.current.orientationDegrees,
+        ...(selectedAudioId && selectedAudioId !== 'auto'
+          ? { audioInputId: selectedAudioId }
+          : {}),
       });
       if (!isMountedRef.current) return;
       setRecordingStatus(status);
@@ -1173,6 +1685,432 @@ export function useCameraController(): CameraControllerState &
     }
   }, [recordingStatus.isPaused, recordingStatus.isRecording]);
 
+  const updateProControls = useCallback(
+    async (patch: ProControlsPatch, isFinal = true) => {
+      const caps = activeCapabilitiesRef.current;
+      const safePatch: ProControlsPatch = {};
+
+      if (caps.supportsManualSensor) {
+        if (patch.isoMode !== undefined) safePatch.isoMode = patch.isoMode;
+        if (patch.manualIso !== undefined) {
+          safePatch.manualIso = clampIso(patch.manualIso, caps.isoRange);
+          safePatch.isoMode = patch.isoMode ?? 'MANUAL';
+        }
+        if (patch.shutterMode !== undefined) {
+          safePatch.shutterMode = patch.shutterMode;
+        }
+        if (patch.manualShutterSpeedNs !== undefined) {
+          safePatch.manualShutterSpeedNs = clampShutterSpeedNs(
+            patch.manualShutterSpeedNs,
+            caps.exposureTimeRangeNs,
+          );
+          safePatch.shutterMode = patch.shutterMode ?? 'MANUAL';
+        }
+      }
+
+      if (caps.supportsManualFocus) {
+        if (patch.focusMode !== undefined) safePatch.focusMode = patch.focusMode;
+        if (patch.manualFocusDistanceDiopters !== undefined) {
+          safePatch.manualFocusDistanceDiopters = clampFocusDistanceDiopters(
+            patch.manualFocusDistanceDiopters,
+            caps.minimumFocusDistanceDiopters,
+          );
+          safePatch.focusMode = patch.focusMode ?? 'MANUAL';
+        }
+      } else if (patch.focusMode === 'AUTO') {
+        safePatch.focusMode = 'AUTO';
+      }
+
+      if (patch.wbMode !== undefined) {
+        if (patch.wbMode === 'MANUAL' && !caps.supportsManualWhiteBalance) {
+          safePatch.wbMode = 'AUTO';
+        } else {
+          safePatch.wbMode = patch.wbMode;
+        }
+      }
+      if (
+        patch.colorTemperatureKelvin !== undefined &&
+        caps.supportsManualWhiteBalance
+      ) {
+        safePatch.colorTemperatureKelvin = clampColorTemperatureKelvin(
+          patch.colorTemperatureKelvin,
+          caps.colorTemperatureRange,
+        );
+        safePatch.wbMode = patch.wbMode ?? 'MANUAL';
+      }
+
+      if (patch.afLocked !== undefined && caps.supportsAfLock) {
+        safePatch.afLocked = patch.afLocked;
+      }
+      if (patch.aeLocked !== undefined && caps.supportsAeLock) {
+        safePatch.aeLocked = patch.aeLocked;
+      }
+
+      setProControlState(prev => ({
+        ...prev,
+        ...safePatch,
+      }));
+
+      if (!isNativeCameraAvailable() || !isPreviewActive) {
+        return;
+      }
+
+      const now = Date.now();
+      if (!isFinal && now - lastProDispatchMsRef.current < GESTURE_THROTTLE_MS) {
+        return;
+      }
+      lastProDispatchMsRef.current = now;
+
+      try {
+        const next = await setProControls(safePatch);
+        if (isMountedRef.current && isFinal) {
+          setProControlState(next);
+        }
+      } catch (err) {
+        if (isMountedRef.current && isFinal) {
+          setActionError(
+            err instanceof Error ? err.message : 'Failed to update Pro controls',
+          );
+        }
+      }
+    },
+    [isPreviewActive],
+  );
+
+  const resetProControlsToAuto = useCallback(async () => {
+    setActionError(null);
+    if (!isNativeCameraAvailable()) {
+      setProControlState(prev => ({
+        ...prev,
+        isoMode: 'AUTO',
+        manualIso: undefined,
+        shutterMode: 'AUTO',
+        manualShutterSpeedNs: undefined,
+        focusMode: 'AUTO',
+        manualFocusDistanceDiopters: undefined,
+        wbMode: 'AUTO',
+        colorTemperatureKelvin: undefined,
+        afLocked: false,
+        aeLocked: false,
+      }));
+      return;
+    }
+    try {
+      const next = await resetProControls();
+      if (isMountedRef.current) {
+        setProControlState(next);
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to reset Pro controls',
+        );
+      }
+    }
+  }, []);
+
+  const toggleAfLock = useCallback(async () => {
+    if (!activeCapabilitiesRef.current.supportsAfLock) {
+      return;
+    }
+    await updateProControls({ afLocked: !proControlStateRef.current.afLocked });
+  }, [updateProControls]);
+
+  const toggleAeLock = useCallback(async () => {
+    if (!activeCapabilitiesRef.current.supportsAeLock) {
+      return;
+    }
+    await updateProControls({ aeLocked: !proControlStateRef.current.aeLocked });
+  }, [updateProControls]);
+
+  const updateStillConfig = useCallback(
+    async (patch: StillCaptureConfigPatch) => {
+      setActionError(null);
+      if (patch.aspectRatio != null) {
+        setAspectRatio(patch.aspectRatio);
+      }
+      if (!isNativeCameraAvailable()) {
+        setStillConfig(prev => ({
+          ...prev,
+          ...(patch.format !== undefined ? { format: patch.format } : {}),
+          ...(patch.proPhotoMode !== undefined
+            ? { proPhotoMode: patch.proPhotoMode }
+            : {}),
+          ...(patch.fullResolution !== undefined
+            ? { fullResolution: patch.fullResolution }
+            : {}),
+          ...(patch.clearTargetResolution
+            ? { targetResolution: undefined }
+            : patch.targetResolution !== undefined
+              ? { targetResolution: patch.targetResolution }
+              : {}),
+          ...(patch.aspectRatio !== undefined
+            ? { aspectRatio: patch.aspectRatio }
+            : {}),
+        }));
+        return;
+      }
+      try {
+        const next = await setStillCaptureConfig(patch);
+        if (isMountedRef.current) {
+          setStillConfig(next);
+          setAspectRatio(next.aspectRatio);
+        }
+      } catch (err) {
+        if (isMountedRef.current) {
+          setActionError(
+            err instanceof Error
+              ? err.message
+              : 'Failed to update still capture configuration',
+          );
+        }
+      }
+    },
+    [],
+  );
+
+  const updateMonitoringConfig = useCallback(
+    async (patch: MonitoringConfigPatch) => {
+      setActionError(null);
+      const clampedPatch: MonitoringConfigPatch = {
+        ...patch,
+        ...(patch.focusPeakingSensitivity !== undefined
+          ? {
+              focusPeakingSensitivity: clampFocusPeakingSensitivity(
+                patch.focusPeakingSensitivity,
+              ),
+            }
+          : {}),
+        ...(patch.zebraThreshold !== undefined
+          ? { zebraThreshold: clampZebraThreshold(patch.zebraThreshold) }
+          : {}),
+      };
+      if (clampedPatch.histogramEnabled === false) {
+        setHistogram(null);
+      }
+      if (!isNativeCameraAvailable()) {
+        setMonitoringStatus(prev => ({
+          ...prev,
+          ...clampedPatch,
+          focusPeakingActive:
+            (clampedPatch.focusPeakingEnabled ?? prev.focusPeakingEnabled) &&
+            !prev.isFixedFocus,
+        }));
+        return;
+      }
+      try {
+        const next = await setMonitoringConfig(clampedPatch);
+        if (isMountedRef.current) {
+          setMonitoringStatus(next);
+          if (!next.histogramEnabled) {
+            setHistogram(null);
+          }
+        }
+      } catch (err) {
+        if (isMountedRef.current) {
+          setActionError(
+            err instanceof Error
+              ? err.message
+              : 'Failed to update monitoring configuration',
+          );
+        }
+      }
+    },
+    [],
+  );
+
+  const toggleHistogram = useCallback(async () => {
+    await updateMonitoringConfig({
+      histogramEnabled: !monitoringStatusRef.current.histogramEnabled,
+    });
+  }, [updateMonitoringConfig]);
+
+  const toggleRgbHistogram = useCallback(async () => {
+    await updateMonitoringConfig({
+      histogramEnabled: true,
+      rgbHistogramEnabled: !monitoringStatusRef.current.rgbHistogramEnabled,
+    });
+  }, [updateMonitoringConfig]);
+
+  const toggleFocusPeaking = useCallback(async () => {
+    if (activeCapabilitiesRef.current.isFixedFocus) {
+      return;
+    }
+    await updateMonitoringConfig({
+      focusPeakingEnabled: !monitoringStatusRef.current.focusPeakingEnabled,
+    });
+  }, [updateMonitoringConfig]);
+
+  const toggleZebra = useCallback(async () => {
+    await updateMonitoringConfig({
+      zebraEnabled: !monitoringStatusRef.current.zebraEnabled,
+    });
+  }, [updateMonitoringConfig]);
+
+  const updateVideoConfig = useCallback(async (patch: VideoConfigPatch) => {
+    setActionError(null);
+    if (!isNativeCameraAvailable()) {
+      setVideoConfigState(prev => ({ ...prev, ...patch }));
+      return;
+    }
+    try {
+      const next = await setVideoConfig(patch);
+      if (isMountedRef.current) {
+        setVideoConfigState(next);
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to update video settings',
+        );
+      }
+    }
+  }, []);
+
+  const resetVideoSettings = useCallback(async () => {
+    setActionError(null);
+    if (!isNativeCameraAvailable()) {
+      setVideoConfigState(DEFAULT_VIDEO_CONFIG);
+      return;
+    }
+    try {
+      const next = await resetVideoConfig();
+      if (isMountedRef.current) {
+        setVideoConfigState(next);
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to reset video settings',
+        );
+      }
+    }
+  }, []);
+
+  const selectAudioInput = useCallback(async (inputId: string) => {
+    setActionError(null);
+    if (!isNativeCameraAvailable()) {
+      setVideoConfigState(prev => ({ ...prev, audioInputId: inputId }));
+      return;
+    }
+    try {
+      const [snapshot, nextVideo] = await Promise.all([
+        setPreferredAudioInput(inputId),
+        setVideoConfig({ audioInputId: inputId }),
+      ]);
+      if (isMountedRef.current) {
+        setAudioInputs(snapshot);
+        setVideoConfigState(nextVideo);
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to select audio input',
+        );
+      }
+    }
+  }, []);
+
+  const saveCurrentPreset = useCallback(async (name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      return;
+    }
+    setActionError(null);
+    if (!isNativeCameraAvailable()) {
+      return;
+    }
+    try {
+      const created = await saveCurrentAsProPreset(trimmed);
+      if (isMountedRef.current) {
+        setPresets(prev => {
+          const filtered = prev.filter(p => p.id !== created.id);
+          return [created, ...filtered];
+        });
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to save preset',
+        );
+      }
+    }
+  }, []);
+
+  const applyPreset = useCallback(async (presetId: string) => {
+    setActionError(null);
+    if (!isNativeCameraAvailable()) {
+      return;
+    }
+    try {
+      const result = await applyProPreset(presetId);
+      if (!isMountedRef.current) return;
+      setProControlState(result.proControls);
+      setStillConfig(result.stillConfig);
+      setVideoConfigState(result.videoConfig);
+      setAspectRatio(result.stillConfig.aspectRatio);
+      const cam = result.preset.cameraSettings;
+      if (cam.cameraId) {
+        setActiveCameraId(cam.cameraId);
+      }
+      if (cam.lensFacing === 'FRONT' || cam.lensFacing === 'BACK') {
+        setLensFacing(cam.lensFacing);
+      }
+      if (cam.zoomRatio != null) {
+        setZoomRatio(cam.zoomRatio);
+      }
+      setExposureIndex(cam.exposureCompensationIndex);
+      if (cam.proPhotoMode && captureModeRef.current === 'PHOTO') {
+        setCaptureMode('PRO');
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to apply preset',
+        );
+      }
+    }
+  }, []);
+
+  const renamePreset = useCallback(async (presetId: string, newName: string) => {
+    const trimmed = newName.trim();
+    if (!trimmed || !isNativeCameraAvailable()) {
+      return;
+    }
+    setActionError(null);
+    try {
+      const updated = await renameProPreset(presetId, trimmed);
+      if (isMountedRef.current) {
+        setPresets(prev => prev.map(p => (p.id === updated.id ? updated : p)));
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to rename preset',
+        );
+      }
+    }
+  }, []);
+
+  const deletePreset = useCallback(async (presetId: string) => {
+    if (!isNativeCameraAvailable()) {
+      return;
+    }
+    setActionError(null);
+    try {
+      const removed = await deleteProPreset(presetId);
+      if (isMountedRef.current && removed) {
+        setPresets(prev => prev.filter(p => p.id !== presetId));
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setActionError(
+          err instanceof Error ? err.message : 'Failed to delete preset',
+        );
+      }
+    }
+  }, []);
+
   return {
     nativeAvailable,
     cameraPermission,
@@ -1181,6 +2119,8 @@ export function useCameraController(): CameraControllerState &
     activeCapabilities,
     lensPresets,
     activePresetId,
+    manualLensOptions,
+    activeManualLensId,
     captureMode,
     lensFacing,
     activeCameraId,
@@ -1203,6 +2143,17 @@ export function useCameraController(): CameraControllerState &
     displayRecordingDurationMs,
     latestCapture,
     orientation,
+    proControlState,
+    proTelemetry,
+    activeProDial,
+    stillConfig,
+    supportedStillResolutions,
+    burstStatus,
+    monitoringStatus,
+    histogram,
+    videoConfig,
+    audioInputs,
+    presets,
     requestCameraPermission,
     requestAudioPermission,
     openAppSettings,
@@ -1216,12 +2167,33 @@ export function useCameraController(): CameraControllerState &
     toggleLevel,
     flipCamera,
     selectLensPreset,
+    selectManualLensOption,
     handlePinchZoom,
     handleTapToFocus,
     handleChangeExposureIndex,
     setReticleInteracting,
     triggerPrimaryCapture,
+    startBurst,
+    stopBurst,
     cancelCountdown,
     togglePauseResumeRecording,
+    setActiveProDial,
+    updateProControls,
+    resetProControlsToAuto,
+    toggleAfLock,
+    toggleAeLock,
+    updateStillConfig,
+    updateMonitoringConfig,
+    toggleHistogram,
+    toggleRgbHistogram,
+    toggleFocusPeaking,
+    toggleZebra,
+    updateVideoConfig,
+    resetVideoSettings,
+    selectAudioInput,
+    saveCurrentPreset,
+    applyPreset,
+    renamePreset,
+    deletePreset,
   };
 }

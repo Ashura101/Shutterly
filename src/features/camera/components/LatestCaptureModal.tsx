@@ -1,19 +1,12 @@
 import React from 'react';
+import { Image, StyleSheet, Text, View } from 'react-native';
 import {
-  Image,
-  Modal,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-} from 'react-native';
-import {
-  CloseIcon,
+  BottomSheetModal,
   colors,
   formatDurationMs,
+  formatExposureEv,
   formatFileSize,
-  IconButton,
+  formatShutterSpeedSec,
   radii,
   spacing,
   toFileUri,
@@ -27,116 +20,229 @@ export type LatestCaptureModalProps = {
   onClose: () => void;
 };
 
+/**
+ * Latest capture preview & EXIF/DNG Capture Metadata Inspector modal.
+ */
 export function LatestCaptureModal({
   visible,
   capture,
   onClose,
 }: LatestCaptureModalProps): React.JSX.Element {
+  const title =
+    capture?.kind === 'video'
+      ? 'Video Metadata Inspector'
+      : 'Capture Metadata Inspector';
+
   return (
-    <Modal
+    <BottomSheetModal
       visible={visible && capture != null}
-      animationType="slide"
-      transparent
-      onRequestClose={onClose}>
-      <View testID="latest-capture-modal" style={styles.backdrop}>
-        <View style={styles.sheet}>
-          <View style={styles.header}>
-            <Text style={styles.title}>
-              {capture?.kind === 'video' ? 'Latest Video' : 'Latest Photo'}
-            </Text>
-            <IconButton
-              testID="close-latest-capture-button"
-              size="sm"
-              accessibilityLabel="Close capture preview"
-              icon={<CloseIcon />}
-              onPress={onClose}
-            />
-          </View>
+      testID="latest-capture-modal"
+      closeTestID="close-latest-capture-button"
+      title={title}
+      subtitle={capture?.result.displayName}
+      onClose={onClose}>
+      {capture && (
+        <View testID="capture-metadata-inspector" style={styles.container}>
+          {(capture.result.thumbnailUri ?? capture.result.mediaUri) != null && (
+            <View style={styles.previewFrame}>
+              <Image
+                testID="latest-capture-modal-image"
+                source={{
+                  uri: toFileUri(
+                    capture.result.thumbnailUri ?? capture.result.mediaUri,
+                  ),
+                }}
+                style={styles.previewImage}
+                resizeMode="contain"
+              />
+            </View>
+          )}
 
-          {capture && (
-            <ScrollView contentContainerStyle={styles.body}>
-              {(capture.result.thumbnailUri ?? capture.result.mediaUri) != null && (
-                <View style={styles.previewFrame}>
-                  <Image
-                    testID="latest-capture-modal-image"
-                    source={{
-                      uri: toFileUri(
-                        capture.result.thumbnailUri ?? capture.result.mediaUri,
-                      ),
-                    }}
-                    style={styles.previewImage}
-                    resizeMode="contain"
-                  />
-                </View>
-              )}
-
-              <View style={styles.metaCard}>
-                <MetaRow label="File" value={capture.result.displayName} />
-                <MetaRow label="Folder" value={capture.result.relativePath} />
+          {capture.kind === 'photo' ? (
+            <>
+              <View testID="metadata-format-card" style={styles.metaCard}>
+                <Text style={styles.sectionTitle}>Format & Resolution</Text>
+                <MetaRow
+                  label="Format"
+                  value={formatCaptureFormatLabel(
+                    capture.result.captureFormat,
+                    capture.result.mimeType,
+                  )}
+                />
                 <MetaRow
                   label="Resolution"
                   value={`${capture.result.width}×${capture.result.height}`}
                 />
                 <MetaRow
-                  label="Size"
+                  label="File Size"
                   value={formatFileSize(capture.result.fileSizeBytes)}
                 />
+                <MetaRow label="File" value={capture.result.displayName} />
+                <MetaRow label="Folder" value={capture.result.relativePath} />
+                {capture.result.captureGroupId != null && (
+                  <MetaRow
+                    label="Group ID"
+                    value={capture.result.captureGroupId}
+                  />
+                )}
+              </View>
+
+              {capture.result.rawMediaUri != null && (
+                <View testID="metadata-raw-pair-card" style={styles.metaCard}>
+                  <Text style={styles.sectionTitle}>Paired RAW / DNG</Text>
+                  <MetaRow
+                    label="RAW File"
+                    value={capture.result.rawDisplayName ?? 'Capture.dng'}
+                  />
+                  {capture.result.rawWidth != null &&
+                    capture.result.rawHeight != null && (
+                      <MetaRow
+                        label="RAW Resolution"
+                        value={`${capture.result.rawWidth}×${capture.result.rawHeight}`}
+                      />
+                    )}
+                  {capture.result.rawFileSizeBytes != null && (
+                    <MetaRow
+                      label="RAW Size"
+                      value={formatFileSize(capture.result.rawFileSizeBytes)}
+                    />
+                  )}
+                  <MetaRow label="RAW URI" value={capture.result.rawMediaUri} />
+                </View>
+              )}
+
+              <View testID="metadata-exif-card" style={styles.metaCard}>
+                <Text style={styles.sectionTitle}>EXIF / DNG Optics & Exposure</Text>
                 <MetaRow
-                  label="Camera"
+                  label="Lens"
+                  value={
+                    capture.result.exif.lensModel ??
+                    `Camera ${capture.result.cameraId} (${capture.result.lensFacing})`
+                  }
+                />
+                <MetaRow
+                  label="Camera ID"
                   value={`${capture.result.cameraId} (${capture.result.lensFacing})`}
                 />
-
-                {capture.kind === 'photo' ? (
-                  <>
-                    <MetaRow
-                      label="Aspect / Flash"
-                      value={`${capture.result.aspectRatio} • ${capture.result.flashMode}`}
-                    />
-                    <MetaRow
-                      label="EXIF Orientation"
-                      value={`${capture.result.exif.orientation} (${capture.result.exif.rotationDegrees}°)`}
-                    />
-                    {(capture.result.exif.focalLengthMm != null ||
-                      capture.result.exif.apertureFNumber != null) && (
-                      <MetaRow
-                        label="Optics"
-                        value={`${capture.result.exif.focalLengthMm ?? 'n/a'}mm • f/${capture.result.exif.apertureFNumber ?? 'n/a'}`}
-                      />
-                    )}
-                    {(capture.result.exif.iso != null ||
-                      capture.result.exif.exposureTimeSec != null) && (
-                      <MetaRow
-                        label="Exposure"
-                        value={`ISO ${capture.result.exif.iso ?? 'n/a'} • ${capture.result.exif.exposureTimeSec != null ? `${capture.result.exif.exposureTimeSec}s` : 'n/a'}`}
-                      />
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <MetaRow
-                      label="Duration"
-                      value={formatDurationMs(capture.result.durationMs)}
-                    />
-                    <MetaRow
-                      label="Audio"
-                      value={
-                        capture.result.hasAudio
-                          ? 'Recorded with microphone'
-                          : capture.result.mutedFallback
-                            ? 'Silent (microphone permission denied)'
-                            : 'Muted'
-                      }
-                    />
-                  </>
+                <MetaRow
+                  label="Focal Length"
+                  value={
+                    capture.result.exif.focalLengthMm != null
+                      ? `${capture.result.exif.focalLengthMm.toFixed(2)} mm`
+                      : 'n/a'
+                  }
+                />
+                <MetaRow
+                  label="Aperture"
+                  value={
+                    capture.result.exif.apertureFNumber != null
+                      ? `f/${capture.result.exif.apertureFNumber.toFixed(1)}`
+                      : 'n/a'
+                  }
+                />
+                <MetaRow
+                  label="ISO"
+                  value={
+                    capture.result.exif.iso != null
+                      ? `${capture.result.exif.iso}`
+                      : 'n/a'
+                  }
+                />
+                <MetaRow
+                  label="Shutter"
+                  value={formatShutterSpeedSec(
+                    capture.result.exif.exposureTimeSec,
+                  )}
+                />
+                <MetaRow
+                  label="EV"
+                  value={
+                    capture.isManualExposure
+                      ? 'Manual'
+                      : formatExposureEv(capture.capturedEv ?? 0)
+                  }
+                />
+                <MetaRow
+                  label="Aspect / Flash"
+                  value={`${capture.result.aspectRatio} • ${capture.result.flashMode}`}
+                />
+                <MetaRow
+                  label="Orientation"
+                  value={`${capture.result.exif.orientation} (${capture.result.exif.rotationDegrees}°)`}
+                />
+                {capture.result.exif.dateTimeOriginal != null && (
+                  <MetaRow
+                    label="Captured At"
+                    value={capture.result.exif.dateTimeOriginal}
+                  />
+                )}
+                {(capture.result.exif.make != null ||
+                  capture.result.exif.model != null) && (
+                  <MetaRow
+                    label="Device"
+                    value={`${capture.result.exif.make ?? ''} ${capture.result.exif.model ?? ''}`.trim()}
+                  />
+                )}
+                {capture.result.exif.software != null && (
+                  <MetaRow
+                    label="Software"
+                    value={capture.result.exif.software}
+                  />
                 )}
                 <MetaRow label="URI" value={capture.result.mediaUri} />
               </View>
-            </ScrollView>
+            </>
+          ) : (
+            <View testID="metadata-video-card" style={styles.metaCard}>
+              <Text style={styles.sectionTitle}>Video Metadata</Text>
+              <MetaRow label="File" value={capture.result.displayName} />
+              <MetaRow label="Folder" value={capture.result.relativePath} />
+              <MetaRow
+                label="Resolution"
+                value={`${capture.result.width}×${capture.result.height}`}
+              />
+              <MetaRow
+                label="Duration"
+                value={formatDurationMs(capture.result.durationMs)}
+              />
+              <MetaRow
+                label="File Size"
+                value={formatFileSize(capture.result.fileSizeBytes)}
+              />
+              <MetaRow
+                label="Camera"
+                value={`${capture.result.cameraId} (${capture.result.lensFacing})`}
+              />
+              <MetaRow
+                label="Audio"
+                value={
+                  capture.result.hasAudio
+                    ? `${capture.result.activeAudioInputName ?? 'Microphone'} (${capture.result.activeAudioInputType ?? 'BUILTIN'})`
+                    : capture.result.mutedFallback
+                      ? 'Silent (microphone permission denied)'
+                      : 'Muted'
+                }
+              />
+              <MetaRow label="URI" value={capture.result.mediaUri} />
+            </View>
           )}
         </View>
-      </View>
-    </Modal>
+      )}
+    </BottomSheetModal>
   );
+}
+
+function formatCaptureFormatLabel(
+  captureFormat: string | undefined,
+  mimeType: string | undefined,
+): string {
+  const fmt =
+    captureFormat === 'JPEG_RAW'
+      ? 'JPEG + RAW (DNG)'
+      : captureFormat === 'RAW'
+        ? 'RAW (DNG)'
+        : captureFormat ?? 'JPEG';
+  return mimeType ? `${fmt} (${mimeType})` : fmt;
 }
 
 function MetaRow({
@@ -149,44 +255,19 @@ function MetaRow({
   return (
     <View style={styles.row}>
       <Text style={styles.rowLabel}>{label}</Text>
-      <Pressable style={styles.rowValueWrap}>
+      <View style={styles.rowValueWrap}>
         <Text style={styles.rowValue}>{value}</Text>
-      </Pressable>
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  backdrop: {
-    flex: 1,
-    backgroundColor: colors.scrimStrong,
-    justifyContent: 'flex-end',
-  },
-  sheet: {
-    maxHeight: '88%',
-    backgroundColor: colors.surface,
-    borderTopLeftRadius: radii.lg,
-    borderTopRightRadius: radii.lg,
-    borderTopWidth: 1,
-    borderColor: colors.borderSubtle,
-    padding: spacing.lg,
+  container: {
     gap: spacing.md,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  title: {
-    ...typography.title,
-    color: colors.textPrimary,
-  },
-  body: {
-    gap: spacing.md,
-    paddingBottom: spacing.lg,
   },
   previewFrame: {
-    height: 260,
+    height: 240,
     backgroundColor: colors.canvas,
     borderRadius: radii.md,
     borderWidth: 1,
@@ -205,6 +286,10 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     gap: spacing.sm,
   },
+  sectionTitle: {
+    ...typography.subtitle,
+    color: colors.accentBright,
+  },
   row: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -222,5 +307,6 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: colors.textPrimary,
     textAlign: 'right',
+    fontVariant: ['tabular-nums'],
   },
 });

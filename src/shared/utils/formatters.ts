@@ -34,3 +34,52 @@ export function toFileUri(pathOrUri: string): string {
   }
   return `file://${pathOrUri}`;
 }
+
+/** Formats shutter speed in nanoseconds into classic camera notation (`1/2000s`, `1/60s`, `0.5s`). */
+export function formatShutterSpeedNs(shutterNs: number | undefined): string {
+  if (shutterNs == null || !Number.isFinite(shutterNs) || shutterNs <= 0) {
+    return 'AUTO';
+  }
+  return formatShutterSpeedSec(shutterNs / 1_000_000_000);
+}
+
+/** Formats shutter speed in seconds into classic camera notation (`1/250s`, `0.3s`, `1.5s`). */
+export function formatShutterSpeedSec(sec: number | undefined): string {
+  if (sec == null || !Number.isFinite(sec) || sec <= 0) {
+    return 'n/a';
+  }
+  if (sec >= 0.25) {
+    const rounded = sec >= 10 ? sec.toFixed(0) : sec.toFixed(2).replace(/\.?0+$/, '');
+    return `${rounded}s`;
+  }
+  const denom = Math.max(1, Math.round(1 / sec));
+  return `1/${denom}s`;
+}
+
+/** Formats lens focus distance in diopters (`∞` near 0, else `2.5 D`). */
+export function formatFocusDiopters(diopters: number | undefined): string {
+  if (diopters == null || !Number.isFinite(diopters)) {
+    return 'AUTO';
+  }
+  if (diopters <= 0.05) {
+    return '∞';
+  }
+  return `${diopters.toFixed(1)} D`;
+}
+
+/** Formats correlated color temperature in Kelvin (`5500K`). */
+export function formatKelvin(kelvin: number | undefined): string {
+  if (kelvin == null || !Number.isFinite(kelvin) || kelvin <= 0) {
+    return 'AUTO';
+  }
+  return `${Math.round(kelvin)}K`;
+}
+
+/** Formats video bitrate in bps into Mbps (`45 Mbps`). */
+export function formatBitrateBps(bps: number | undefined): string {
+  if (bps == null || !Number.isFinite(bps) || bps <= 0) {
+    return '0 Mbps';
+  }
+  const mbps = bps / 1_000_000;
+  return mbps >= 10 ? `${Math.round(mbps)} Mbps` : `${mbps.toFixed(1)} Mbps`;
+}

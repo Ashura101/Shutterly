@@ -18,9 +18,14 @@ import {
 } from './cameraGeometry';
 import { BottomCaptureDock } from './components/BottomCaptureDock';
 import { DiagnosticsSettingsModal } from './components/DiagnosticsSettingsModal';
+import { FormatResolutionModal } from './components/FormatResolutionModal';
 import { LatestCaptureModal } from './components/LatestCaptureModal';
+import { LiveHistogramOverlay } from './components/LiveHistogramOverlay';
 import { PermissionFallbackView } from './components/PermissionFallbackView';
+import { ProControlsBar } from './components/ProControlsBar';
+import { ProPresetsModal } from './components/ProPresetsModal';
 import { TopUtilityBar } from './components/TopUtilityBar';
+import { VideoSettingsModal } from './components/VideoSettingsModal';
 import { ViewfinderOverlays } from './components/ViewfinderOverlays';
 import { useCameraController } from './useCameraController';
 
@@ -32,6 +37,9 @@ export function CameraScreen(): React.JSX.Element {
 
   const [diagnosticsVisible, setDiagnosticsVisible] = useState(false);
   const [latestCaptureVisible, setLatestCaptureVisible] = useState(false);
+  const [formatSheetVisible, setFormatSheetVisible] = useState(false);
+  const [presetsVisible, setPresetsVisible] = useState(false);
+  const [videoSettingsVisible, setVideoSettingsVisible] = useState(false);
   const [containerSize, setContainerSize] = useState({ width: 0, height: 0 });
 
   const viewfinderFrame = useMemo(
@@ -227,10 +235,16 @@ export function CameraScreen(): React.JSX.Element {
             aspectRatio={controller.aspectRatio}
             gridEnabled={controller.gridEnabled}
             levelEnabled={controller.levelEnabled}
+            isFixedFocus={controller.activeCapabilities.isFixedFocus}
             isRecording={controller.recordingStatus.isRecording}
             recordingStatus={controller.recordingStatus}
             displayRecordingDurationMs={controller.displayRecordingDurationMs}
             orientationDegrees={controller.orientation.orientationDegrees}
+            stillConfig={controller.stillConfig}
+            monitoringStatus={controller.monitoringStatus}
+            videoConfig={controller.videoConfig}
+            audioInputs={controller.audioInputs}
+            audioPermissionGranted={controller.audioPermission === 'granted'}
             onCycleFlash={controller.cycleFlash}
             onCycleTimer={controller.cycleTimer}
             onCycleAspect={controller.cycleAspect}
@@ -239,10 +253,34 @@ export function CameraScreen(): React.JSX.Element {
             onOpenDiagnostics={() => {
               setDiagnosticsVisible(true);
             }}
+            onOpenFormatSheet={() => {
+              setFormatSheetVisible(true);
+            }}
+            onToggleHistogram={controller.toggleHistogram}
+            onToggleFocusPeaking={controller.toggleFocusPeaking}
+            onToggleZebra={controller.toggleZebra}
+            onOpenPresets={() => {
+              setPresetsVisible(true);
+            }}
+            onOpenVideoSettings={() => {
+              setVideoSettingsVisible(true);
+            }}
+          />
+
+          <LiveHistogramOverlay
+            topOffset={safeAreaInsets.top + 104}
+            monitoringStatus={controller.monitoringStatus}
+            histogram={controller.histogram}
+            onToggleRgb={controller.toggleRgbHistogram}
           />
 
           {/* Status & Capability Banners */}
-          <View pointerEvents="box-none" style={styles.bannerStack}>
+          <View
+            pointerEvents="box-none"
+            style={[
+              styles.bannerStack,
+              controller.captureMode === 'PRO' && styles.bannerStackPro,
+            ]}>
             {controller.sessionState === 'RECOVERING' && (
               <View testID="camera-recovering-banner" style={styles.infoBanner}>
                 <Text style={styles.bannerText}>Reconnecting camera...</Text>
@@ -300,6 +338,31 @@ export function CameraScreen(): React.JSX.Element {
               )}
           </View>
 
+          {controller.captureMode === 'PRO' && (
+            <ProControlsBar
+              bottomInset={safeAreaInsets.bottom}
+              capabilities={controller.activeCapabilities}
+              proControlState={controller.proControlState}
+              proTelemetry={controller.proTelemetry}
+              exposure={controller.exposure}
+              activeDial={controller.activeProDial}
+              manualLensOptions={controller.manualLensOptions}
+              activeManualLensId={controller.activeManualLensId}
+              disabled={
+                controller.isCapturing ||
+                controller.burstStatus.isActive ||
+                controller.countdownRemaining != null
+              }
+              onSelectDial={controller.setActiveProDial}
+              onUpdateProControls={controller.updateProControls}
+              onResetProControls={controller.resetProControlsToAuto}
+              onToggleAfLock={controller.toggleAfLock}
+              onToggleAeLock={controller.toggleAeLock}
+              onChangeExposureIndex={controller.handleChangeExposureIndex}
+              onSelectManualLens={controller.selectManualLensOption}
+            />
+          )}
+
           <BottomCaptureDock
             bottomInset={safeAreaInsets.bottom}
             captureMode={controller.captureMode}
@@ -310,12 +373,20 @@ export function CameraScreen(): React.JSX.Element {
             isPreviewActive={controller.isPreviewActive}
             isCapturing={controller.isCapturing}
             countdownRemaining={controller.countdownRemaining}
+            timerSeconds={controller.timerSeconds}
+            supportsBurstCapture={
+              controller.activeCapabilities.supportsBurstCapture
+            }
+            stillFormat={controller.stillConfig.format}
+            burstStatus={controller.burstStatus}
             recordingStatus={controller.recordingStatus}
             latestCapture={controller.latestCapture}
             orientationDegrees={controller.orientation.orientationDegrees}
             onSelectPreset={controller.selectLensPreset}
             onSelectMode={controller.selectCaptureMode}
             onPressCapture={controller.triggerPrimaryCapture}
+            onStartBurst={controller.startBurst}
+            onStopBurst={controller.stopBurst}
             onTogglePauseResume={controller.togglePauseResumeRecording}
             onFlipCamera={controller.flipCamera}
             onOpenLatestCapture={() => {
@@ -346,6 +417,44 @@ export function CameraScreen(): React.JSX.Element {
         audioPermission={controller.audioPermission}
       />
 
+      <FormatResolutionModal
+        visible={formatSheetVisible}
+        onClose={() => {
+          setFormatSheetVisible(false);
+        }}
+        capabilities={controller.activeCapabilities}
+        stillConfig={controller.stillConfig}
+        supportedResolutions={controller.supportedStillResolutions}
+        monitoringStatus={controller.monitoringStatus}
+        onUpdateStillConfig={controller.updateStillConfig}
+        onUpdateMonitoringConfig={controller.updateMonitoringConfig}
+      />
+
+      <ProPresetsModal
+        visible={presetsVisible}
+        onClose={() => {
+          setPresetsVisible(false);
+        }}
+        presets={controller.presets}
+        onSaveCurrentPreset={controller.saveCurrentPreset}
+        onApplyPreset={controller.applyPreset}
+        onRenamePreset={controller.renamePreset}
+        onDeletePreset={controller.deletePreset}
+      />
+
+      <VideoSettingsModal
+        visible={videoSettingsVisible}
+        onClose={() => {
+          setVideoSettingsVisible(false);
+        }}
+        videoConfig={controller.videoConfig}
+        audioInputs={controller.audioInputs}
+        isRecording={controller.recordingStatus.isRecording}
+        onUpdateVideoConfig={controller.updateVideoConfig}
+        onResetVideoConfig={controller.resetVideoSettings}
+        onSelectAudioInput={controller.selectAudioInput}
+      />
+
       <LatestCaptureModal
         visible={latestCaptureVisible}
         capture={controller.latestCapture}
@@ -374,6 +483,9 @@ const styles = StyleSheet.create({
     gap: spacing.xs,
     alignItems: 'center',
     zIndex: zIndex.hud,
+  },
+  bannerStackPro: {
+    bottom: 276,
   },
   infoBanner: {
     flexDirection: 'row',

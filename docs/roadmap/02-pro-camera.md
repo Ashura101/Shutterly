@@ -56,11 +56,11 @@ Extend the Milestone 1 camera engine (`com.shutterly.camera`), storage layer (`c
 - [x] Add unit tests for video profile capability filtering, HDR/stabilization compatibility guards, audio device mapping, and preset serialization/persistence
 
 ### Phase E — Pro Mode & Advanced Video UI + Metadata Inspector (`src/features/camera`, `src/shared`)
-- [ ] Add `Photo` / `Pro` / `Video` mode selector and Pro HUD layout in `src/features/camera/` built from `src/shared/` tokens and primitives
-- [ ] Implement Pro manual control bar & precision dial/slider drawer: ISO, Shutter Speed, Manual Focus (`AF`/`MF`, `AF-L`, `AE-L`), White Balance (presets + Kelvin), EV, and Manual Lens selector (`0.6×`, `1×`, `3×`, Front) with automatic hiding/disabling for unsupported or fixed-focus capabilities
-- [ ] Implement Format & Resolution selector (`JPEG`, `RAW`, `JPEG+RAW`, `HEIF`), Burst shutter behavior with live frame count badge, Live Histogram overlay widget, Peaking & Zebra toggles, and Custom Shooting Presets drawer
-- [ ] Implement Advanced Video settings sheet (Resolution, FPS, Stabilization, Codec, Bitrate, HDR, Audio input selector) and Capture Metadata Inspector modal (EXIF/DNG tags: resolution, format, lens, focal length, aperture, ISO, shutter, EV, file size) accessible from the latest-capture preview
-- [ ] Add Jest component and `useCameraController` hook tests covering capability gating, Pro dial clamping/locks, preset apply/save, and metadata inspection
+- [x] Add `Photo` / `Pro` / `Video` mode selector and Pro HUD layout in `src/features/camera/` built from `src/shared/` tokens and primitives
+- [x] Implement Pro manual control bar & precision dial/slider drawer: ISO, Shutter Speed, Manual Focus (`AF`/`MF`, `AF-L`, `AE-L`), White Balance (presets + Kelvin), EV, and Manual Lens selector (`0.6×`, `1×`, `3×`, Front) with automatic hiding/disabling for unsupported or fixed-focus capabilities
+- [x] Implement Format & Resolution selector (`JPEG`, `RAW`, `JPEG+RAW`, `HEIF`), Burst shutter behavior with live frame count badge, Live Histogram overlay widget, Peaking & Zebra toggles, and Custom Shooting Presets drawer
+- [x] Implement Advanced Video settings sheet (Resolution, FPS, Stabilization, Codec, Bitrate, HDR, Audio input selector) and Capture Metadata Inspector modal (EXIF/DNG tags: resolution, format, lens, focal length, aperture, ISO, shutter, EV, file size) accessible from the latest-capture preview
+- [x] Add Jest component and `useCameraController` hook tests covering capability gating, Pro dial clamping/locks, preset apply/save, and metadata inspection
 
 ### Phase F — S25 Hardware Endurance & Acceptance Verification
 *(Living device test log: [02-pro-camera-manual-qa.md](./02-pro-camera-manual-qa.md))*
