@@ -80,6 +80,8 @@ export function ProPresetsModal({
             placeholderTextColor={colors.textMuted}
             value={newPresetName}
             onChangeText={setNewPresetName}
+            returnKeyType="done"
+            onSubmitEditing={handleSaveNew}
             maxLength={40}
           />
           <PillControl
@@ -127,6 +129,8 @@ export function ProPresetsModal({
                     style={styles.input}
                     value={editingName}
                     onChangeText={setEditingName}
+                    returnKeyType="done"
+                    onSubmitEditing={commitRename}
                     maxLength={40}
                   />
                   <PillControl
