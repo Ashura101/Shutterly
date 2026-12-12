@@ -1,5 +1,9 @@
 import type { EventSubscription } from 'react-native';
 import NativeCamera, {
+  type BurstCaptureEventPayload,
+  type BurstCaptureOptionsPayload,
+  type BurstCaptureResultPayload,
+  type BurstCaptureStatusPayload,
   type CameraCapabilityMatrixPayload,
   type CameraDeviceCapabilityPayload,
   type CameraExposureStatePayload,
@@ -29,6 +33,8 @@ import NativeCamera, {
   type ShutterEventPayload,
   type SmokeCaptureResultPayload,
   type Spec as NativeCameraSpec,
+  type StillCaptureConfigPatchPayload,
+  type StillCaptureConfigPayload,
   type VideoCapabilitiesSummaryPayload,
   type VideoRecordingEventPayload,
   type VideoRecordingResultPayload,
@@ -88,9 +94,10 @@ export type CameraFlashState = Omit<
 
 export type CameraStateChangedEvent = Omit<
   CameraStateChangedEventPayload,
-  'sessionState'
+  'sessionState' | 'activeCaptureFormat'
 > & {
   sessionState: CameraSessionLifecycleState;
+  activeCaptureFormat?: StillCaptureFormat;
 };
 
 export type FocusStateChangedEvent = Omit<
@@ -100,19 +107,96 @@ export type FocusStateChangedEvent = Omit<
   state: CameraFocusState;
 };
 
+export type StillCaptureFormat = 'JPEG' | 'RAW' | 'JPEG_RAW' | 'HEIF';
+
+export type StillResolutionOption = {
+  width: number;
+  height: number;
+  megapixels: number;
+  aspectRatio: CameraAspectRatio;
+  captureWidth: number;
+  captureHeight: number;
+};
+
+export type StillCaptureConfig = Omit<
+  StillCaptureConfigPayload,
+  'format' | 'aspectRatio'
+> & {
+  format: StillCaptureFormat;
+  aspectRatio: CameraAspectRatio;
+};
+
+export type StillCaptureConfigPatch = {
+  format?: StillCaptureFormat;
+  proPhotoMode?: boolean;
+  fullResolution?: boolean;
+  targetResolution?: CameraSize;
+  clearTargetResolution?: boolean;
+  aspectRatio?: CameraAspectRatio;
+};
+
+export type BurstCaptureState =
+  | 'IDLE'
+  | 'STARTING'
+  | 'CAPTURING'
+  | 'FINISHING'
+  | 'COMPLETED'
+  | 'CANCELLED'
+  | 'ERROR';
+
+export type BurstCaptureOptions = {
+  aspectRatio?: CameraAspectRatio;
+  flashMode?: CameraFlashMode;
+  rotationDegrees?: number;
+  maxFrames?: number;
+  format?: StillCaptureFormat;
+  targetResolution?: CameraSize;
+};
+
+export type BurstCaptureStatus = Omit<
+  BurstCaptureStatusPayload,
+  'state' | 'lensFacing' | 'captureFormat'
+> & {
+  state: BurstCaptureState;
+  lensFacing?: CameraLensFacing;
+  captureFormat: StillCaptureFormat;
+};
+
+export type BurstCaptureEvent = Omit<
+  BurstCaptureEventPayload,
+  'state' | 'lensFacing' | 'captureFormat'
+> & {
+  state: BurstCaptureState;
+  lensFacing: CameraLensFacing;
+  captureFormat: StillCaptureFormat;
+};
+
+export type BurstCaptureResult = Omit<
+  BurstCaptureResultPayload,
+  'state' | 'lensFacing' | 'captureFormat' | 'items'
+> & {
+  state: BurstCaptureState;
+  lensFacing: CameraLensFacing;
+  captureFormat: StillCaptureFormat;
+  items: ReadonlyArray<PhotoCaptureResult>;
+};
+
 export type CapturePhotoOptions = {
   aspectRatio?: CameraAspectRatio;
   flashMode?: CameraFlashMode;
   rotationDegrees?: number;
+  format?: StillCaptureFormat;
+  targetResolution?: CameraSize;
 };
 
 export type PhotoCaptureResult = Omit<
   PhotoCaptureResultPayload,
-  'lensFacing' | 'aspectRatio' | 'flashMode'
+  'lensFacing' | 'aspectRatio' | 'flashMode' | 'captureFormat'
 > & {
   lensFacing: CameraLensFacing;
   aspectRatio: CameraAspectRatio;
   flashMode: CameraFlashMode;
+  captureFormat?: StillCaptureFormat;
 };
 
 export type CameraPreferences = Omit<
@@ -529,8 +613,212 @@ export async function capturePhoto(
     Number.isFinite(options.rotationDegrees)
       ? { rotationDegrees: Math.round(options.rotationDegrees) }
       : {}),
+    ...(options.format != null ? { format: options.format } : {}),
+    ...(options.targetResolution != null
+      ? { targetResolution: normalizeSize(options.targetResolution) }
+      : {}),
   });
   return normalizePhotoCaptureResult(payload);
+}
+
+export function getSupportedStillResolutions(
+  device: CameraDeviceCapability | undefined,
+  aspectRatio: CameraAspectRatio,
+): StillResolutionOption[] {
+  const jpegStream = device?.streamCapabilities?.find(
+    stream => stream.formatName === 'JPEG',
+  );
+  const rawSizes = jpegStream?.resolutions ?? jpegStream?.sampleResolutions ?? [];
+  const validSizes = rawSizes.filter(
+    size =>
+      Number.isFinite(size.width) &&
+      Number.isFinite(size.height) &&
+      size.width > 0 &&
+      size.height > 0,
+  );
+  if (validSizes.length === 0) {
+    return [];
+  }
+
+  const ratioTolerance = 0.04;
+  const filterByTargetRatio = (
+    targetRatio: number,
+    label: CameraAspectRatio,
+  ): StillResolutionOption[] => {
+    const seen = new Set<string>();
+    const filtered: StillResolutionOption[] = [];
+    for (const size of validSizes) {
+      const longSide = Math.max(size.width, size.height);
+      const shortSide = Math.min(size.width, size.height);
+      if (shortSide <= 0) continue;
+      const ratio = longSide / shortSide;
+      if (Math.abs(ratio - targetRatio) / targetRatio > ratioTolerance) continue;
+      const key = `${size.width}x${size.height}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      filtered.push({
+        width: size.width,
+        height: size.height,
+        megapixels: size.megapixels,
+        aspectRatio: label,
+        captureWidth: size.width,
+        captureHeight: size.height,
+      });
+    }
+    return filtered.sort((a, b) => b.width * b.height - a.width * a.height);
+  };
+
+  if (aspectRatio === '16:9') {
+    return filterByTargetRatio(16 / 9, '16:9');
+  }
+  if (aspectRatio === 'full') {
+    const seen = new Set<string>();
+    const all: StillResolutionOption[] = [];
+    for (const size of validSizes) {
+      const key = `${size.width}x${size.height}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      all.push({
+        width: size.width,
+        height: size.height,
+        megapixels: size.megapixels,
+        aspectRatio: 'full',
+        captureWidth: size.width,
+        captureHeight: size.height,
+      });
+    }
+    return all.sort((a, b) => b.width * b.height - a.width * a.height);
+  }
+  if (aspectRatio === '1:1') {
+    const map = new Map<string, StillResolutionOption>();
+    for (const sq of filterByTargetRatio(1, '1:1')) {
+      const side = Math.min(sq.width, sq.height);
+      const key = `${side}x${side}`;
+      map.set(key, {
+        width: side,
+        height: side,
+        megapixels: Math.round(((side * side) / 1_000_000) * 100) / 100,
+        aspectRatio: '1:1',
+        captureWidth: sq.captureWidth,
+        captureHeight: sq.captureHeight,
+      });
+    }
+    for (const opt of filterByTargetRatio(4 / 3, '4:3')) {
+      const side = Math.min(opt.width, opt.height);
+      const key = `${side}x${side}`;
+      if (!map.has(key)) {
+        map.set(key, {
+          width: side,
+          height: side,
+          megapixels: Math.round(((side * side) / 1_000_000) * 100) / 100,
+          aspectRatio: '1:1',
+          captureWidth: opt.captureWidth,
+          captureHeight: opt.captureHeight,
+        });
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => b.width * b.height - a.width * a.height,
+    );
+  }
+  return filterByTargetRatio(4 / 3, '4:3');
+}
+
+export async function getStillCaptureConfig(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<StillCaptureConfig> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.getStillCaptureConfig();
+  return normalizeStillCaptureConfig(payload);
+}
+
+export async function setStillCaptureConfig(
+  patch: StillCaptureConfigPatch,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<StillCaptureConfig> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payloadPatch: StillCaptureConfigPatchPayload = {
+    ...(patch.format !== undefined ? { format: patch.format } : {}),
+    ...(patch.proPhotoMode !== undefined
+      ? { proPhotoMode: Boolean(patch.proPhotoMode) }
+      : {}),
+    ...(patch.fullResolution !== undefined
+      ? { fullResolution: Boolean(patch.fullResolution) }
+      : {}),
+    ...(patch.targetResolution !== undefined
+      ? { targetResolution: normalizeSize(patch.targetResolution) }
+      : {}),
+    ...(patch.clearTargetResolution !== undefined
+      ? { clearTargetResolution: Boolean(patch.clearTargetResolution) }
+      : {}),
+    ...(patch.aspectRatio !== undefined ? { aspectRatio: patch.aspectRatio } : {}),
+  };
+  const payload = await nativeModule.setStillCaptureConfig(payloadPatch);
+  return normalizeStillCaptureConfig(payload);
+}
+
+export async function startBurstCapture(
+  options: BurstCaptureOptions = {},
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<BurstCaptureStatus> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payloadOptions: BurstCaptureOptionsPayload = {
+    ...(options.aspectRatio !== undefined
+      ? { aspectRatio: options.aspectRatio }
+      : {}),
+    ...(options.flashMode !== undefined ? { flashMode: options.flashMode } : {}),
+    ...(options.rotationDegrees !== undefined &&
+    Number.isFinite(options.rotationDegrees)
+      ? { rotationDegrees: Math.round(options.rotationDegrees) }
+      : {}),
+    ...(options.maxFrames !== undefined && Number.isFinite(options.maxFrames)
+      ? { maxFrames: Math.max(1, Math.round(options.maxFrames)) }
+      : {}),
+    ...(options.format !== undefined ? { format: options.format } : {}),
+    ...(options.targetResolution !== undefined
+      ? { targetResolution: normalizeSize(options.targetResolution) }
+      : {}),
+  };
+  const payload = await nativeModule.startBurstCapture(payloadOptions);
+  return normalizeBurstCaptureStatus(payload);
+}
+
+export async function stopBurstCapture(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<BurstCaptureResult> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.stopBurstCapture();
+  return normalizeBurstCaptureResult(payload);
+}
+
+export async function getBurstCaptureStatus(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<BurstCaptureStatus> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.getBurstCaptureStatus();
+  return normalizeBurstCaptureStatus(payload);
+}
+
+export function addBurstCaptureListener(
+  listener: (event: BurstCaptureEvent) => void,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): EventSubscription {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  return nativeModule.onBurstCaptureEvent(payload => {
+    listener(normalizeBurstCaptureEvent(payload));
+  });
 }
 
 export async function startVideoRecording(
@@ -921,6 +1209,12 @@ export function normalizeCameraStateChangedEvent(
     ...(payload.hasBoundVideoCapture != null
       ? { hasBoundVideoCapture: Boolean(payload.hasBoundVideoCapture) }
       : {}),
+    ...(payload.activeCaptureFormat
+      ? { activeCaptureFormat: normalizeStillCaptureFormat(payload.activeCaptureFormat) }
+      : {}),
+    ...(payload.isFullResStillMode != null
+      ? { isFullResStillMode: Boolean(payload.isFullResStillMode) }
+      : {}),
     ...(payload.errorCode ? { errorCode: payload.errorCode.trim() } : {}),
     ...(payload.errorMessage ? { errorMessage: payload.errorMessage } : {}),
     ...(payload.recoverable != null
@@ -1014,6 +1308,25 @@ export function normalizePhotoCaptureResult(
     lensFacing: normalizeLensFacing(payload.lensFacing),
     aspectRatio: normalizeAspectRatio(payload.aspectRatio),
     flashMode: normalizeFlashMode(payload.flashMode),
+    ...(payload.mimeType ? { mimeType: payload.mimeType.trim() } : {}),
+    ...(payload.captureFormat
+      ? { captureFormat: normalizeStillCaptureFormat(payload.captureFormat) }
+      : {}),
+    ...(payload.captureGroupId ? { captureGroupId: payload.captureGroupId.trim() } : {}),
+    ...(payload.rawMediaUri ? { rawMediaUri: payload.rawMediaUri } : {}),
+    ...(payload.rawDisplayName
+      ? { rawDisplayName: normalizeLabel(payload.rawDisplayName) }
+      : {}),
+    ...(payload.rawFileSizeBytes != null &&
+    Number.isFinite(payload.rawFileSizeBytes)
+      ? { rawFileSizeBytes: Math.max(0, payload.rawFileSizeBytes) }
+      : {}),
+    ...(payload.rawWidth != null && Number.isFinite(payload.rawWidth)
+      ? { rawWidth: Math.max(0, Math.trunc(payload.rawWidth)) }
+      : {}),
+    ...(payload.rawHeight != null && Number.isFinite(payload.rawHeight)
+      ? { rawHeight: Math.max(0, Math.trunc(payload.rawHeight)) }
+      : {}),
     exif: {
       orientation: Number.isFinite(exif.orientation)
         ? Math.trunc(exif.orientation)
@@ -1447,7 +1760,176 @@ function normalizeDeviceCapability(
     ...(device.supportedStillFormats
       ? { supportedStillFormats: device.supportedStillFormats }
       : {}),
+    ...(device.supportsHeif != null
+      ? { supportsHeif: Boolean(device.supportsHeif) }
+      : {}),
   };
+}
+
+export function normalizeStillCaptureConfig(
+  payload: StillCaptureConfigPayload,
+): StillCaptureConfig {
+  return {
+    format: normalizeStillCaptureFormat(payload.format),
+    proPhotoMode: Boolean(payload.proPhotoMode),
+    fullResolution: Boolean(payload.fullResolution),
+    ...(payload.targetResolution
+      ? { targetResolution: normalizeSize(payload.targetResolution) }
+      : {}),
+    aspectRatio: normalizeAspectRatio(payload.aspectRatio),
+    requiresFullResStillBinding: Boolean(payload.requiresFullResStillBinding),
+  };
+}
+
+export function normalizeBurstCaptureStatus(
+  payload: BurstCaptureStatusPayload,
+): BurstCaptureStatus {
+  return {
+    ...(payload.burstId ? { burstId: payload.burstId } : {}),
+    state: normalizeBurstCaptureState(payload.state),
+    ...(payload.cameraId ? { cameraId: normalizeLabel(payload.cameraId) } : {}),
+    ...(payload.lensFacing
+      ? { lensFacing: normalizeLensFacing(payload.lensFacing) }
+      : {}),
+    captureFormat: normalizeStillCaptureFormat(payload.captureFormat),
+    isActive: Boolean(payload.isActive),
+    framesCaptured: Number.isFinite(payload.framesCaptured)
+      ? Math.max(0, Math.trunc(payload.framesCaptured))
+      : 0,
+    framesSaved: Number.isFinite(payload.framesSaved)
+      ? Math.max(0, Math.trunc(payload.framesSaved))
+      : 0,
+    failedFrames: Number.isFinite(payload.failedFrames)
+      ? Math.max(0, Math.trunc(payload.failedFrames))
+      : 0,
+    inFlightCaptures: Number.isFinite(payload.inFlightCaptures)
+      ? Math.max(0, Math.trunc(payload.inFlightCaptures))
+      : 0,
+    inFlightSaves: Number.isFinite(payload.inFlightSaves)
+      ? Math.max(0, Math.trunc(payload.inFlightSaves))
+      : 0,
+    maxFrames: Number.isFinite(payload.maxFrames)
+      ? Math.max(1, Math.trunc(payload.maxFrames))
+      : 20,
+    ...(payload.latestMediaUri ? { latestMediaUri: payload.latestMediaUri } : {}),
+    ...(payload.latestThumbnailUri
+      ? { latestThumbnailUri: payload.latestThumbnailUri }
+      : {}),
+    ...(payload.errorMessage ? { errorMessage: payload.errorMessage } : {}),
+  };
+}
+
+export function normalizeBurstCaptureEvent(
+  payload: BurstCaptureEventPayload,
+): BurstCaptureEvent {
+  return {
+    burstId: payload.burstId,
+    state: normalizeBurstCaptureState(payload.state),
+    cameraId: normalizeLabel(payload.cameraId),
+    lensFacing: normalizeLensFacing(payload.lensFacing),
+    captureFormat: normalizeStillCaptureFormat(payload.captureFormat),
+    isActive: Boolean(payload.isActive),
+    framesCaptured: Number.isFinite(payload.framesCaptured)
+      ? Math.max(0, Math.trunc(payload.framesCaptured))
+      : 0,
+    framesSaved: Number.isFinite(payload.framesSaved)
+      ? Math.max(0, Math.trunc(payload.framesSaved))
+      : 0,
+    failedFrames: Number.isFinite(payload.failedFrames)
+      ? Math.max(0, Math.trunc(payload.failedFrames))
+      : 0,
+    inFlightCaptures: Number.isFinite(payload.inFlightCaptures)
+      ? Math.max(0, Math.trunc(payload.inFlightCaptures))
+      : 0,
+    inFlightSaves: Number.isFinite(payload.inFlightSaves)
+      ? Math.max(0, Math.trunc(payload.inFlightSaves))
+      : 0,
+    maxFrames: Number.isFinite(payload.maxFrames)
+      ? Math.max(1, Math.trunc(payload.maxFrames))
+      : 20,
+    ...(payload.latestMediaUri ? { latestMediaUri: payload.latestMediaUri } : {}),
+    ...(payload.latestThumbnailUri
+      ? { latestThumbnailUri: payload.latestThumbnailUri }
+      : {}),
+    ...(payload.errorMessage ? { errorMessage: payload.errorMessage } : {}),
+    timestampMs: Number.isFinite(payload.timestampMs) ? payload.timestampMs : 0,
+  };
+}
+
+export function normalizeBurstCaptureResult(
+  payload: BurstCaptureResultPayload,
+): BurstCaptureResult {
+  return {
+    burstId: payload.burstId,
+    state: normalizeBurstCaptureState(payload.state),
+    cameraId: normalizeLabel(payload.cameraId),
+    lensFacing: normalizeLensFacing(payload.lensFacing),
+    captureFormat: normalizeStillCaptureFormat(payload.captureFormat),
+    framesRequested: Number.isFinite(payload.framesRequested)
+      ? Math.max(0, Math.trunc(payload.framesRequested))
+      : 0,
+    framesCaptured: Number.isFinite(payload.framesCaptured)
+      ? Math.max(0, Math.trunc(payload.framesCaptured))
+      : 0,
+    framesSaved: Number.isFinite(payload.framesSaved)
+      ? Math.max(0, Math.trunc(payload.framesSaved))
+      : 0,
+    failedFrames: Number.isFinite(payload.failedFrames)
+      ? Math.max(0, Math.trunc(payload.failedFrames))
+      : 0,
+    durationMs: Number.isFinite(payload.durationMs)
+      ? Math.max(0, payload.durationMs)
+      : 0,
+    items: Array.isArray(payload.items)
+      ? payload.items.map(normalizePhotoCaptureResult)
+      : [],
+  };
+}
+
+function normalizeSize(size: CameraSize): CameraSizePayload {
+  const width = Number.isFinite(size.width) ? Math.max(1, Math.round(size.width)) : 1;
+  const height = Number.isFinite(size.height) ? Math.max(1, Math.round(size.height)) : 1;
+  const megapixels = Number.isFinite(size.megapixels)
+    ? size.megapixels
+    : Math.round(((width * height) / 1_000_000) * 100) / 100;
+  return { width, height, megapixels };
+}
+
+function normalizeStillCaptureFormat(
+  value: string | undefined,
+): StillCaptureFormat {
+  const upper = value?.trim().toUpperCase();
+  switch (upper) {
+    case 'RAW':
+    case 'DNG':
+      return 'RAW';
+    case 'JPEG_RAW':
+    case 'RAW_JPEG':
+    case 'JPEG+RAW':
+      return 'JPEG_RAW';
+    case 'HEIF':
+    case 'HEIC':
+      return 'HEIF';
+    default:
+      return 'JPEG';
+  }
+}
+
+function normalizeBurstCaptureState(
+  value: string | undefined,
+): BurstCaptureState {
+  const upper = value?.trim().toUpperCase();
+  switch (upper) {
+    case 'STARTING':
+    case 'CAPTURING':
+    case 'FINISHING':
+    case 'COMPLETED':
+    case 'CANCELLED':
+    case 'ERROR':
+      return upper;
+    default:
+      return 'IDLE';
+  }
 }
 
 function normalizeLabel(value: string | undefined): string {

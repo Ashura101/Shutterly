@@ -1,4 +1,5 @@
 import {
+  addBurstCaptureListener,
   addCameraStateListener,
   addDeviceOrientationListener,
   addFocusStateListener,
@@ -18,9 +19,12 @@ import {
   clampShutterSpeedNs,
   clampZoomRatio,
   focusCameraAtPoint,
+  getBurstCaptureStatus,
   getCameraCapabilities,
   getCameraPreferences,
   getProControlState,
+  getStillCaptureConfig,
+  getSupportedStillResolutions,
   getVideoRecordingStatus,
   isNativeCameraAvailable,
   normalizeCameraCapabilityMatrix,
@@ -34,9 +38,12 @@ import {
   setCameraLinearZoom,
   setCameraZoomRatio,
   setProControls,
+  setStillCaptureConfig,
+  startBurstCapture,
   startCameraPreview,
   startDeviceOrientationUpdates,
   startVideoRecording,
+  stopBurstCapture,
   stopCameraPreview,
   stopDeviceOrientationUpdates,
   stopVideoRecording,
@@ -44,6 +51,7 @@ import {
 } from '../camera';
 import { NativeBridgeUnavailableError } from '../diagnostics';
 import type {
+  BurstCaptureEventPayload,
   CameraCapabilityMatrixPayload,
   CameraStateChangedEventPayload,
   DeviceOrientationEventPayload,
@@ -367,6 +375,60 @@ function createFakeSpec(
       sessionState: 'PREVIEWING',
     }),
     onProTelemetryChanged: jest.fn().mockReturnValue({ remove: jest.fn() }),
+    getStillCaptureConfig: jest.fn().mockResolvedValue({
+      format: 'JPEG',
+      proPhotoMode: false,
+      fullResolution: false,
+      aspectRatio: '4:3',
+      requiresFullResStillBinding: false,
+    }),
+    setStillCaptureConfig: jest.fn().mockResolvedValue({
+      format: 'JPEG_RAW',
+      proPhotoMode: true,
+      fullResolution: true,
+      targetResolution: { width: 4080, height: 3060, megapixels: 12.48 },
+      aspectRatio: '4:3',
+      requiresFullResStillBinding: true,
+    }),
+    startBurstCapture: jest.fn().mockResolvedValue({
+      burstId: 'burst_1',
+      state: 'CAPTURING',
+      cameraId: '0',
+      lensFacing: 'BACK',
+      captureFormat: 'JPEG',
+      isActive: true,
+      framesCaptured: 0,
+      framesSaved: 0,
+      failedFrames: 0,
+      inFlightCaptures: 0,
+      inFlightSaves: 0,
+      maxFrames: 10,
+    }),
+    stopBurstCapture: jest.fn().mockResolvedValue({
+      burstId: 'burst_1',
+      state: 'COMPLETED',
+      cameraId: '0',
+      lensFacing: 'BACK',
+      captureFormat: 'JPEG',
+      framesRequested: 10,
+      framesCaptured: 5,
+      framesSaved: 5,
+      failedFrames: 0,
+      durationMs: 420,
+      items: [],
+    }),
+    getBurstCaptureStatus: jest.fn().mockResolvedValue({
+      state: 'IDLE',
+      captureFormat: 'JPEG',
+      isActive: false,
+      framesCaptured: 0,
+      framesSaved: 0,
+      failedFrames: 0,
+      inFlightCaptures: 0,
+      inFlightSaves: 0,
+      maxFrames: 20,
+    }),
+    onBurstCaptureEvent: jest.fn().mockReturnValue({ remove: jest.fn() }),
     getConstants: () => ({}),
     ...overrides,
   };
@@ -968,5 +1030,168 @@ describe('NativeCamera TS wrapper', () => {
     });
     sub.remove();
     expect(removeTelemetryListener).toHaveBeenCalledTimes(1);
+  });
+
+  it('computes aspect-ratio still resolutions and delegates still config, JPEG+RAW capture, and burst APIs', async () => {
+    const matrix = normalizeCameraCapabilityMatrix({
+      ...createSampleMatrixPayload(),
+      cameras: [
+        {
+          ...createSampleMatrixPayload().cameras[0],
+          supportsHeif: true,
+          supportedStillFormats: ['JPEG', 'RAW_SENSOR', 'HEIC'],
+          streamCapabilities: [
+            {
+              formatCode: 256,
+              formatName: 'JPEG',
+              outputCount: 4,
+              highResolutionCount: 0,
+              sampleResolutions: [
+                { width: 4080, height: 3060, megapixels: 12.48 },
+                { width: 3840, height: 2160, megapixels: 8.29 },
+              ],
+              resolutions: [
+                { width: 4080, height: 3060, megapixels: 12.48 },
+                { width: 3840, height: 2160, megapixels: 8.29 },
+                { width: 1920, height: 1440, megapixels: 2.76 },
+                { width: 1920, height: 1080, megapixels: 2.07 },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(matrix.cameras[0].supportsHeif).toBe(true);
+    const fourThree = getSupportedStillResolutions(matrix.cameras[0], '4:3');
+    expect(fourThree.map(r => `${r.width}x${r.height}`)).toEqual([
+      '4080x3060',
+      '1920x1440',
+    ]);
+    const sixteenNine = getSupportedStillResolutions(matrix.cameras[0], '16:9');
+    expect(sixteenNine.map(r => `${r.width}x${r.height}`)).toEqual([
+      '3840x2160',
+      '1920x1080',
+    ]);
+    const oneOne = getSupportedStillResolutions(matrix.cameras[0], '1:1');
+    expect(oneOne[0]).toEqual({
+      width: 3060,
+      height: 3060,
+      megapixels: 9.36,
+      aspectRatio: '1:1',
+      captureWidth: 4080,
+      captureHeight: 3060,
+    });
+
+    let burstHandler: ((payload: BurstCaptureEventPayload) => void) | undefined;
+    const removeBurstListener = jest.fn();
+    const fakeSpec = createFakeSpec({
+      capturePhoto: jest.fn().mockResolvedValue({
+        mediaUri: 'content://media/external/images/media/500',
+        thumbnailUri: 'file:///cache/thumbnails/SHT_500_thumb.jpg',
+        thumbnailWidth: 360,
+        thumbnailHeight: 270,
+        displayName: 'SHT_500.jpg',
+        relativePath: 'Pictures/Shutterly',
+        fileSizeBytes: 3000000,
+        width: 4080,
+        height: 3060,
+        captureDurationMs: 250,
+        capturedAtMs: 1765539679000,
+        cameraId: '0',
+        lensFacing: 'BACK',
+        aspectRatio: '4:3',
+        flashMode: 'OFF',
+        mimeType: 'image/jpeg',
+        captureFormat: 'JPEG_RAW',
+        captureGroupId: 'cap_500',
+        rawMediaUri: 'content://media/external/images/media/501',
+        rawDisplayName: ' SHT_500.dng ',
+        rawFileSizeBytes: 24000000,
+        rawWidth: 4080,
+        rawHeight: 3060,
+        exif: { orientation: 1, rotationDegrees: 0 },
+      }),
+      onBurstCaptureEvent: jest.fn().mockImplementation(handler => {
+        burstHandler = handler;
+        return { remove: removeBurstListener };
+      }),
+    });
+
+    const initialCfg = await getStillCaptureConfig(fakeSpec);
+    expect(initialCfg.format).toBe('JPEG');
+
+    const updatedCfg = await setStillCaptureConfig(
+      {
+        format: 'JPEG_RAW',
+        proPhotoMode: true,
+        targetResolution: { width: 4080, height: 3060, megapixels: 12.48 },
+      },
+      fakeSpec,
+    );
+    expect(updatedCfg.format).toBe('JPEG_RAW');
+    expect(updatedCfg.requiresFullResStillBinding).toBe(true);
+
+    const pairPhoto = await capturePhoto(
+      {
+        format: 'JPEG_RAW',
+        targetResolution: { width: 4080, height: 3060, megapixels: 12.48 },
+      },
+      fakeSpec,
+    );
+    expect(pairPhoto.captureFormat).toBe('JPEG_RAW');
+    expect(pairPhoto.captureGroupId).toBe('cap_500');
+    expect(pairPhoto.rawMediaUri).toBe(
+      'content://media/external/images/media/501',
+    );
+    expect(pairPhoto.rawDisplayName).toBe('SHT_500.dng');
+
+    const burstStart = await startBurstCapture(
+      { maxFrames: 10.2, format: 'JPEG' },
+      fakeSpec,
+    );
+    expect(fakeSpec.startBurstCapture).toHaveBeenCalledWith({
+      maxFrames: 10,
+      format: 'JPEG',
+    });
+    expect(burstStart.isActive).toBe(true);
+
+    const burstStatus = await getBurstCaptureStatus(fakeSpec);
+    expect(burstStatus.state).toBe('IDLE');
+
+    const burstResult = await stopBurstCapture(fakeSpec);
+    expect(burstResult.state).toBe('COMPLETED');
+    expect(burstResult.framesSaved).toBe(5);
+
+    const burstListener = jest.fn();
+    const burstSub = addBurstCaptureListener(burstListener, fakeSpec);
+    burstHandler?.({
+      burstId: 'burst_1',
+      state: 'capturing',
+      cameraId: ' 0 ',
+      lensFacing: 'back',
+      captureFormat: 'jpeg',
+      isActive: true,
+      framesCaptured: 3,
+      framesSaved: 2,
+      failedFrames: 0,
+      inFlightCaptures: 1,
+      inFlightSaves: 1,
+      maxFrames: 10,
+      timestampMs: 1234,
+    });
+    expect(burstListener).toHaveBeenCalledWith(
+      expect.objectContaining({
+        burstId: 'burst_1',
+        state: 'CAPTURING',
+        cameraId: '0',
+        lensFacing: 'BACK',
+        captureFormat: 'JPEG',
+        framesCaptured: 3,
+        framesSaved: 2,
+      }),
+    );
+    burstSub.remove();
+    expect(removeBurstListener).toHaveBeenCalledTimes(1);
   });
 });

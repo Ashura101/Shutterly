@@ -18,6 +18,7 @@ import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.CameraCapabilityRegistry
 import com.shutterly.camera.capabilities.FloatRangeInfo
 import com.shutterly.camera.capabilities.IntRangeInfo
+import com.shutterly.camera.capabilities.SizeInfo
 import com.shutterly.media.CapturedPhotoExifMetadata
 import com.shutterly.media.ExifMetadataPreserver
 import com.shutterly.media.MediaRepository
@@ -26,10 +27,15 @@ import com.shutterly.media.PhotoSaveRequest
 import com.shutterly.media.VideoSaveRequest
 import java.io.File
 import java.lang.ref.WeakReference
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -40,8 +46,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
@@ -54,6 +62,8 @@ data class CameraPreviewStatus(
     val hasBoundImageCapture: Boolean,
     val sessionState: String = if (isPreviewActive) "PREVIEWING" else "IDLE",
     val hasBoundVideoCapture: Boolean = false,
+    val activeCaptureFormat: String = StillCaptureFormat.JPEG.name,
+    val isFullResStillMode: Boolean = false,
 )
 
 /** Metadata returned after a single JPEG smoke-test capture succeeds. */
@@ -101,6 +111,8 @@ class CameraSessionManager internal constructor(
       ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
           PackageManager.PERMISSION_GRANTED
     },
+    private val heifEncoder: HeifStillEncoder = AndroidHeifStillEncoder(),
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
 
   private data class DesiredPreviewConfig(
@@ -109,7 +121,38 @@ class CameraSessionManager internal constructor(
       val lensFacing: String,
       val aspectRatio: String,
       val preferVideoOnFallback: Boolean = false,
+      val streamBindingMode: StreamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
+      val stillOutputFormat: StillCaptureFormat = StillCaptureFormat.JPEG,
+      val targetStillSize: SizeInfo? = null,
   )
+
+  private class ActiveBurstTracker(
+      val burstId: String,
+      val cameraId: String,
+      val lensFacing: String,
+      val captureFormat: StillCaptureFormat,
+      val aspectRatio: String,
+      val rotationDegrees: Int,
+      val flashMode: CameraFlashMode,
+      val maxFrames: Int,
+      val maxInFlightCaptures: Int,
+      val maxInFlightSaves: Int,
+      val startedAtMs: Long,
+      val completionDeferred: CompletableDeferred<BurstCaptureResult> = CompletableDeferred(),
+  ) {
+    @Volatile var state: BurstCaptureState = BurstCaptureState.STARTING
+    @Volatile var latestMediaUri: String? = null
+    @Volatile var latestThumbnailUri: String? = null
+    @Volatile var errorMessage: String? = null
+    val stopRequested = AtomicBoolean(false)
+    val framesCaptured = AtomicInteger(0)
+    val framesSaved = AtomicInteger(0)
+    val failedFrames = AtomicInteger(0)
+    val inFlightCaptures = AtomicInteger(0)
+    val inFlightSaves = AtomicInteger(0)
+    val savedItems = ConcurrentHashMap<Int, PhotoCaptureResult>()
+    var burstJob: Job? = null
+  }
 
   private class ActiveRecordingTracker(
       val recordingId: Long,
@@ -138,6 +181,8 @@ class CameraSessionManager internal constructor(
   private val latestFocusRequestId = AtomicLong(0L)
   private val latestRecordingId = AtomicLong(0L)
   private val latestProRequestId = AtomicLong(0L)
+  private val latestCaptureGroupSeq = AtomicLong(0L)
+  private val latestBurstSeq = AtomicLong(0L)
   private val eventListeners = CopyOnWriteArraySet<CameraSessionEventListener>()
 
   private val cameraStateThrottler =
@@ -241,6 +286,24 @@ class CameraSessionManager internal constructor(
         eventListeners.forEach { it.onProTelemetryChanged(event) }
       }
 
+  private val burstEventThrottler =
+      EventThrottler<BurstCaptureEvent>(
+          scope = scope,
+          minIntervalMs = eventThrottleMs,
+          clockMs = clockMs,
+          areEquivalent = { a, b ->
+            a.burstId == b.burstId &&
+                a.state == b.state &&
+                a.framesCaptured == b.framesCaptured &&
+                a.framesSaved == b.framesSaved &&
+                a.failedFrames == b.failedFrames &&
+                a.inFlightCaptures == b.inFlightCaptures &&
+                a.inFlightSaves == b.inFlightSaves
+          },
+      ) { event ->
+        eventListeners.forEach { it.onBurstCaptureEvent(event) }
+      }
+
   private val stateMachine =
       CameraSessionStateMachine(
           onStateChanged = { state -> submitCameraStateEvent(state) },
@@ -251,6 +314,9 @@ class CameraSessionManager internal constructor(
   @Volatile private var activeSession: BoundCameraSession? = null
   @Volatile private var activeRecording: ActiveRecordingTracker? = null
   @Volatile private var lastVideoRecordingStatus: VideoRecordingStatus? = null
+  @Volatile private var activeBurst: ActiveBurstTracker? = null
+  @Volatile private var lastBurstStatus: BurstCaptureStatus? = null
+  @Volatile private var currentStillConfig: StillCaptureConfig = StillCaptureConfig()
   @Volatile private var surfaceProvider: Preview.SurfaceProvider? = null
   @Volatile private var meteringPointSource: PreviewMeteringPointSource? = null
   @Volatile private var activeCameraId: String? = null
@@ -345,6 +411,8 @@ class CameraSessionManager internal constructor(
         hasBoundImageCapture = session?.hasBoundImageCapture == true,
         sessionState = state.stateName,
         hasBoundVideoCapture = session?.hasBoundVideoCapture == true,
+        activeCaptureFormat = (session?.boundOutputFormat ?: currentStillConfig.format).name,
+        isFullResStillMode = currentStillConfig.requiresFullResStillBinding,
     )
   }
 
@@ -375,10 +443,12 @@ class CameraSessionManager internal constructor(
     }
 
     stopActiveRecordingIfAny()
+    stopBurstCaptureIfAny()
 
     val normalizedFacing = if (lensFacing.equals("FRONT", ignoreCase = true)) "FRONT" else "BACK"
     val normalizedRatio = normalizeAspectRatio(aspectRatio)
-    val config =
+    currentStillConfig = currentStillConfig.copy(aspectRatio = normalizedRatio)
+    val baseConfig =
         DesiredPreviewConfig(
             lifecycleOwnerRef = WeakReference(lifecycleOwner),
             cameraId = cameraId?.trim()?.takeIf(String::isNotEmpty),
@@ -386,6 +456,7 @@ class CameraSessionManager internal constructor(
             aspectRatio = normalizedRatio,
             preferVideoOnFallback = preferVideo,
         )
+    val config = applyStillPolicyToDesiredConfig(baseConfig, cameraIdOverride = baseConfig.cameraId)
 
     val requestId = latestRequestId.incrementAndGet()
     cancelRecoveryJob()
@@ -410,6 +481,7 @@ class CameraSessionManager internal constructor(
     latestRequestId.incrementAndGet()
     cancelRecoveryJob()
     stopActiveRecordingIfAny()
+    stopBurstCaptureIfAny()
     desiredConfig = null
     wasStoppedInBackground = false
     lastClosedInBackground = false
@@ -426,14 +498,18 @@ class CameraSessionManager internal constructor(
         activeSession = null
         activeRecording = null
         lastVideoRecordingStatus = null
+        activeBurst = null
+        lastBurstStatus = null
         videoEventThrottler.reset()
         proTelemetryThrottler.reset()
+        burstEventThrottler.reset()
         activeCameraId = null
         activeLensFacing = null
         currentZoomRatio = 1.0f
         currentExposureIndex = 0
         currentFlashMode = CameraFlashMode.OFF
         currentAspectRatio = ASPECT_RATIO_4_3
+        currentStillConfig = StillCaptureConfig()
         currentProControls = ProControlState()
         latestLiveTelemetry = null
         lockedFocusDistanceFallback = null
@@ -925,19 +1001,33 @@ class CameraSessionManager internal constructor(
       if (activeRecording != null || stateMachine.current is CameraSessionState.Recording) {
         throw CameraSessionException("Cannot change aspect ratio while video recording is active.")
       }
+      if (activeBurst != null) {
+        throw CameraSessionException("Cannot change aspect ratio while burst capture is active.")
+      }
       val previousRatio = currentAspectRatio
+      val bucketChanged = useCaseAspectRatioBucket(previousRatio) != useCaseAspectRatioBucket(normalizedRatio)
       currentAspectRatio = normalizedRatio
+      currentStillConfig =
+          currentStillConfig.copy(
+              aspectRatio = normalizedRatio,
+              targetResolution = if (bucketChanged) null else currentStillConfig.targetResolution,
+          )
       val existingConfig = desiredConfig
       if (existingConfig == null) {
         return@withLock getStatus()
       }
 
-      val updatedConfig = existingConfig.copy(aspectRatio = normalizedRatio)
+      val updatedConfig =
+          applyStillPolicyToDesiredConfig(
+              existingConfig.copy(aspectRatio = normalizedRatio),
+              cameraIdOverride = activeCameraId ?: existingConfig.cameraId,
+          )
       desiredConfig = updatedConfig
 
       val needsHardwareRebind =
           activeSession == null ||
-              useCaseAspectRatioBucket(previousRatio) != useCaseAspectRatioBucket(normalizedRatio)
+              bucketChanged ||
+              updatedConfig.targetStillSize != existingConfig.targetStillSize
       if (!needsHardwareRebind) {
         return@withLock getStatus()
       }
@@ -946,187 +1036,468 @@ class CameraSessionManager internal constructor(
     }
   }
 
+  /** Returns the active still capture configuration (format, full-res mode, resolution, aspect ratio). */
+  fun getStillCaptureConfig(): StillCaptureConfig = currentStillConfig
+
+  /** Returns selectable capture resolutions for [aspectRatio] on [cameraId] (or active camera). */
+  fun getSupportedStillResolutions(
+      cameraId: String? = activeCameraId,
+      aspectRatio: String = currentAspectRatio,
+  ): List<StillResolutionOption> {
+    val resolvedId = cameraId ?: activeCameraId ?: return emptyList()
+    val rawDevice =
+        capabilityRegistry.getCachedSnapshot()?.cameras?.firstOrNull { it.cameraId == resolvedId }
+    return StillResolutionSelector.getSupportedResolutions(rawDevice, normalizeAspectRatio(aspectRatio))
+  }
+
   /**
-   * Captures a full-resolution JPEG photo with rotation, aspect ratio (`4:3`, `16:9`, `1:1`),
-   * flash mode, shutter feedback callback, EXIF metadata preservation, and MediaStore persistence
-   * under `Pictures/Shutterly`.
+   * Updates still capture format (`JPEG`, `RAW`, `JPEG_RAW`, `HEIF`), Pro Photo / full-res stream
+   * policy (unbinding `VideoCapture` when needed), aspect ratio, and target resolution.
+   */
+  suspend fun setStillCaptureConfig(patch: StillCaptureConfigPatch): StillCaptureConfig {
+    val targetFormat = patch.format ?: currentStillConfig.format
+    val cameraIdForCheck = activeCameraId ?: desiredConfig?.cameraId
+    if (targetFormat != StillCaptureFormat.JPEG &&
+        cameraIdForCheck != null &&
+        capabilityRegistry.getLensProfile(cameraIdForCheck) == null) {
+      runCatching { ensureCapabilitiesCached() }
+    }
+
+    return sessionMutex.withLock {
+      if (activeRecording != null || stateMachine.current is CameraSessionState.Recording) {
+        throw CameraSessionException("Cannot change capture configuration while video recording is active.")
+      }
+      if (activeBurst != null) {
+        throw CameraSessionException("Cannot change capture configuration while burst capture is active.")
+      }
+
+      val cameraId = activeCameraId ?: desiredConfig?.cameraId
+      val normalizedRatio = normalizeAspectRatio(patch.aspectRatio ?: currentStillConfig.aspectRatio)
+      val bucketChanged =
+          useCaseAspectRatioBucket(currentStillConfig.aspectRatio) !=
+              useCaseAspectRatioBucket(normalizedRatio)
+      val resolvedTarget =
+          when {
+            patch.clearTargetResolution -> null
+            patch.targetResolution != null -> {
+              require(patch.targetResolution.width > 0 && patch.targetResolution.height > 0) {
+                "targetResolution dimensions must be positive."
+              }
+              val rawDevice =
+                  cameraId?.let { id ->
+                    capabilityRegistry.getCachedSnapshot()?.cameras?.firstOrNull { it.cameraId == id }
+                  }
+              val resolvedOption =
+                  StillResolutionSelector.resolveHardwareCaptureSize(
+                      rawDevice,
+                      normalizedRatio,
+                      patch.targetResolution,
+                  )
+              if (resolvedOption != null) {
+                SizeInfo(resolvedOption.width, resolvedOption.height, resolvedOption.megapixels)
+              } else {
+                patch.targetResolution
+              }
+            }
+            bucketChanged -> null
+            else -> currentStillConfig.targetResolution
+          }
+
+      validateStillFormatCapabilityLocked(cameraId, targetFormat, activeSession)
+
+      val nextConfig =
+          StillCaptureConfig(
+              format = targetFormat,
+              proPhotoMode = patch.proPhotoMode ?: currentStillConfig.proPhotoMode,
+              fullResolution = patch.fullResolution ?: currentStillConfig.fullResolution,
+              targetResolution = resolvedTarget,
+              aspectRatio = normalizedRatio,
+          )
+      val previousConfig = currentStillConfig
+      currentStillConfig = nextConfig
+      currentAspectRatio = normalizedRatio
+
+      val existingDesired = desiredConfig
+      if (existingDesired == null) {
+        return@withLock nextConfig
+      }
+
+      val updatedDesired =
+          applyStillPolicyToDesiredConfig(
+              existingDesired.copy(
+                  aspectRatio = normalizedRatio,
+                  preferVideoOnFallback = false,
+              ),
+              cameraIdOverride = cameraId,
+          )
+      desiredConfig = updatedDesired
+
+      val needsHardwareRebind =
+          activeSession == null ||
+              updatedDesired.streamBindingMode != existingDesired.streamBindingMode ||
+              backendEffectiveFormat(updatedDesired.stillOutputFormat) !=
+                  backendEffectiveFormat(existingDesired.stillOutputFormat) ||
+              updatedDesired.targetStillSize != existingDesired.targetStillSize ||
+              useCaseAspectRatioBucket(previousConfig.aspectRatio) !=
+                  useCaseAspectRatioBucket(nextConfig.aspectRatio)
+      if (needsHardwareRebind) {
+        rebindPreservingControlsLocked(updatedDesired)
+      } else {
+        submitCameraStateEvent(stateMachine.current)
+      }
+      nextConfig
+    }
+  }
+
+  /**
+   * Captures a still photo (`JPEG`, `RAW`, `JPEG+RAW`, or `HEIF`) with rotation, aspect ratio,
+   * flash mode, shutter feedback callback, EXIF/DNG metadata preservation, and MediaStore
+   * persistence under `Pictures/Shutterly`. Automatically ensures `VideoCapture` is unbound when
+   * Pro Photo / RAW / Full-Res capture is active.
    */
   suspend fun capturePhoto(
       options: CapturePhotoOptions = CapturePhotoOptions(),
       onShutter: (() -> Unit)? = null,
-  ): PhotoCaptureResult =
-      sessionMutex.withLock {
-        if (!hasCameraPermission()) {
-          throw CameraPermissionException(
-              "CAMERA permission must be granted before capturing a photo.",
-          )
-        }
-        if (activeRecording != null || stateMachine.current is CameraSessionState.Recording) {
-          throw CameraSessionException("Cannot capture photo while video recording is active.")
-        }
-        var session =
-            activeSession
+  ): PhotoCaptureResult {
+    val requestedFormat = options.format ?: currentStillConfig.format
+    val preCheckCameraId = activeCameraId ?: desiredConfig?.cameraId
+    if (requestedFormat != StillCaptureFormat.JPEG &&
+        preCheckCameraId != null &&
+        capabilityRegistry.getLensProfile(preCheckCameraId) == null) {
+      runCatching { ensureCapabilitiesCached() }
+    }
+
+    return sessionMutex.withLock {
+      if (!hasCameraPermission()) {
+        throw CameraPermissionException(
+            "CAMERA permission must be granted before capturing a photo.",
+        )
+      }
+      if (activeRecording != null || stateMachine.current is CameraSessionState.Recording) {
+        throw CameraSessionException("Cannot capture photo while video recording is active.")
+      }
+      if (activeBurst != null) {
+        throw CameraSessionException("Cannot capture single photo while burst capture is active.")
+      }
+      var session =
+          activeSession
+              ?: throw CameraSessionException(
+                  "Camera preview must be active before capturing a photo.",
+              )
+
+      val cameraIdForCap = activeCameraId ?: session.resolvedCameraId ?: "unknown"
+      validateStillFormatCapabilityLocked(cameraIdForCap, requestedFormat, session = null)
+
+      val effectiveAspectRatio = normalizeAspectRatio(options.aspectRatio ?: currentAspectRatio)
+      val effectiveTargetRes = options.targetResolution ?: currentStillConfig.targetResolution
+      val needsFullRes =
+          currentStillConfig.requiresFullResStillBinding ||
+              requestedFormat != StillCaptureFormat.JPEG ||
+              effectiveTargetRes != null
+      val requiredBindingMode =
+          if (needsFullRes) StreamBindingMode.STILL_FULL_RES else StreamBindingMode.PHOTO_AND_VIDEO
+      val requiredBackendFormat = backendEffectiveFormat(requestedFormat)
+      val resolvedHardwareSize =
+          resolveHardwareTargetSize(cameraIdForCap, effectiveAspectRatio, effectiveTargetRes)
+
+      val currentDesired = desiredConfig
+      val needsRebind =
+          !session.hasBoundImageCapture ||
+              (needsFullRes && session.hasBoundVideoCapture) ||
+              backendEffectiveFormat(session.boundOutputFormat) != requiredBackendFormat ||
+              (currentDesired != null && currentDesired.targetStillSize != resolvedHardwareSize)
+
+      if (needsRebind) {
+        val config =
+            currentDesired
+                ?: throw CameraSessionException("Camera configuration is unavailable for rebind.")
+        val captureConfig =
+            config.copy(
+                aspectRatio = effectiveAspectRatio,
+                preferVideoOnFallback = false,
+                streamBindingMode = requiredBindingMode,
+                stillOutputFormat = requestedFormat,
+                targetStillSize = resolvedHardwareSize,
+            )
+        desiredConfig = captureConfig
+        rebindPreservingControlsLocked(captureConfig)
+        session =
+            activeSession?.takeIf { it.hasBoundImageCapture }
                 ?: throw CameraSessionException(
-                    "Camera preview must be active before capturing a photo.",
+                    "ImageCapture is not supported on the active camera.",
                 )
-        if (!session.hasBoundImageCapture) {
-          val config =
-              desiredConfig
-                  ?: throw CameraSessionException("Camera configuration is unavailable for rebind.")
-          val photoConfig = config.copy(preferVideoOnFallback = false)
-          desiredConfig = photoConfig
-          rebindPreservingControlsLocked(photoConfig)
-          session =
-              activeSession?.takeIf { it.hasBoundImageCapture }
-                  ?: throw CameraSessionException(
-                      "ImageCapture is not supported on the active camera.",
-                  )
-        }
-        val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
-        val lensFacing = activeLensFacing ?: "BACK"
-        val effectiveAspectRatio = normalizeAspectRatio(options.aspectRatio ?: currentAspectRatio)
+      }
 
-        val surfaceRotation =
-            if (options.rotationDegrees != null) {
-              degreesToSurfaceRotation(options.rotationDegrees)
-            } else {
-              displayRotationProvider()
-            }
-        val rotationDegrees =
-            if (options.rotationDegrees != null) {
-              normalizeQuarterTurnDegrees(options.rotationDegrees)
-            } else {
-              surfaceRotationToDegrees(surfaceRotation)
-            }
-        session.setTargetRotation(surfaceRotation)
+      validateStillFormatCapabilityLocked(cameraIdForCap, requestedFormat, session = session)
 
-        val effectiveFlash =
-            if (options.flashMode != null && options.flashMode != currentFlashMode) {
-              applyFlashMode(session, cameraId, options.flashMode).activeMode
-            } else if (options.flashMode != null) {
-              if (hasFlashUnit(session, cameraId)) options.flashMode else CameraFlashMode.OFF
-            } else {
-              currentFlashMode
-            }
+      val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
+      val lensFacing = activeLensFacing ?: "BACK"
+      val surfaceRotation =
+          if (options.rotationDegrees != null) {
+            degreesToSurfaceRotation(options.rotationDegrees)
+          } else {
+            displayRotationProvider()
+          }
+      val rotationDegrees =
+          if (options.rotationDegrees != null) {
+            normalizeQuarterTurnDegrees(options.rotationDegrees)
+          } else {
+            surfaceRotationToDegrees(surfaceRotation)
+          }
+      session.setTargetRotation(surfaceRotation)
 
-        val stagingDir = File(appContext.cacheDir, STAGING_CAPTURE_DIR).apply { mkdirs() }
-        val capturedAtMs = wallClockMs()
-        val rawTempFile = File(stagingDir, "shutterly_capture_${capturedAtMs}.jpg")
-        var croppedTempFile: File? = null
-
-        if (stateMachine.current is CameraSessionState.Previewing) {
-          stateMachine.tryTransitionTo(CameraSessionState.Capturing(cameraId, lensFacing))
-        }
-
-        try {
-          val rawCapture =
-              session.captureJpegToFile(rawTempFile) {
-                onShutter?.invoke()
-                val shutterEvent =
-                    ShutterEvent(
-                        cameraId = cameraId,
-                        lensFacing = lensFacing,
-                        aspectRatio = effectiveAspectRatio,
-                        flashMode = effectiveFlash.name,
-                        timestampMs = clockMs(),
-                    )
-                eventListeners.forEach { listener -> listener.onShutter(shutterEvent) }
-              }
-
-          val cropped =
-              jpegCropper.cropToAspectRatioIfNeeded(
-                  sourceFile = rawTempFile,
-                  targetAspectRatio = effectiveAspectRatio,
-                  fallbackWidth = rawCapture.width,
-                  fallbackHeight = rawCapture.height,
-              )
-          if (cropped.file != rawTempFile) {
-            croppedTempFile = cropped.file
+      val effectiveFlash =
+          if (options.flashMode != null && options.flashMode != currentFlashMode) {
+            applyFlashMode(session, cameraId, options.flashMode).activeMode
+          } else if (options.flashMode != null) {
+            if (hasFlashUnit(session, cameraId)) options.flashMode else CameraFlashMode.OFF
+          } else {
+            currentFlashMode
           }
 
-          val physicalId = resolveActivePhysicalCameraId(cameraId, currentZoomRatio)
-          val effectiveLensProfile = resolveEffectiveLensProfile(cameraId, currentZoomRatio, physicalId)
-          val effectiveIso = latestLiveTelemetry?.iso ?: currentProControls.manualIso
-          val effectiveShutterNs =
-              latestLiveTelemetry?.shutterSpeedNs ?: currentProControls.manualShutterSpeedNs
-          val fallbackExif =
-              CapturedPhotoExifMetadata(
-                  orientation =
-                      ExifMetadataPreserver.exifOrientationFromRotationDegrees(rotationDegrees),
-                  timestampMs = capturedAtMs,
-                  focalLengthMm = effectiveLensProfile?.focalLengthsMm?.firstOrNull(),
-                  apertureFNumber = effectiveLensProfile?.aperturesFNumber?.firstOrNull(),
-                  iso = effectiveIso,
-                  exposureTimeNs = effectiveShutterNs,
-                  make = Build.MANUFACTURER?.takeIf(String::isNotBlank),
-                  model = Build.MODEL?.takeIf(String::isNotBlank),
-                  lensModel =
-                      effectiveLensProfile?.let {
-                        buildLensModelLabel(cameraId, it.focalLengthsMm, physicalId)
-                      },
-                  software = ExifMetadataPreserver.DEFAULT_SOFTWARE,
-              )
+      if (stateMachine.current is CameraSessionState.Previewing) {
+        stateMachine.tryTransitionTo(CameraSessionState.Capturing(cameraId, lensFacing))
+      }
 
-          val saved =
-              mediaRepository.saveCapturedPhoto(
-                  PhotoSaveRequest(
-                      sourceFile = cropped.file,
-                      capturedAtMs = capturedAtMs,
-                      width = cropped.width,
-                      height = cropped.height,
-                      fallbackExif = fallbackExif,
-                  ),
-              )
+      val groupId = nextCaptureGroupId(wallClockMs())
+      try {
+        val captured =
+            executeStillCaptureToStagingAndPersist(
+                session = session,
+                cameraId = cameraId,
+                lensFacing = lensFacing,
+                format = requestedFormat,
+                aspectRatio = effectiveAspectRatio,
+                rotationDegrees = rotationDegrees,
+                flashMode = effectiveFlash,
+                captureGroupId = groupId,
+                generateThumbnail = true,
+                onShutter = {
+                  onShutter?.invoke()
+                  val shutterEvent =
+                      ShutterEvent(
+                          cameraId = cameraId,
+                          lensFacing = lensFacing,
+                          aspectRatio = effectiveAspectRatio,
+                          flashMode = effectiveFlash.name,
+                          timestampMs = clockMs(),
+                      )
+                  eventListeners.forEach { listener -> listener.onShutter(shutterEvent) }
+                },
+            )
 
-          if (stateMachine.current is CameraSessionState.Capturing && activeSession === session) {
+        if (stateMachine.current is CameraSessionState.Capturing && activeSession === session) {
+          stateMachine.tryTransitionTo(CameraSessionState.Previewing(cameraId, lensFacing))
+        }
+
+        Log.i(
+            TAG,
+            "Photo saved to MediaStore: format=${captured.captureFormat} uri=${captured.mediaUri} " +
+                "rawUri=${captured.rawMediaUri} ${captured.width}x${captured.height} " +
+                "ratio=$effectiveAspectRatio flash=$effectiveFlash durationMs=${captured.captureDurationMs}",
+        )
+        captured
+      } catch (t: Throwable) {
+        if (stateMachine.current is CameraSessionState.Capturing) {
+          if (activeSession === session) {
             stateMachine.tryTransitionTo(CameraSessionState.Previewing(cameraId, lensFacing))
+          } else {
+            stateMachine.tryTransitionTo(
+                CameraSessionState.Error(
+                    code = CameraErrorCode.RECOVERABLE_ERROR,
+                    message = t.message ?: "Capture aborted by session change",
+                    recoverable = true,
+                    cameraId = cameraId,
+                ),
+            )
+          }
+        }
+        throw t
+      }
+    }
+  }
+
+  /** Returns the current or most recent bounded burst capture status. */
+  fun getBurstCaptureStatus(): BurstCaptureStatus {
+    val tracker = activeBurst
+    if (tracker != null) {
+      return buildBurstStatus(tracker)
+    }
+    return lastBurstStatus ?: BurstCaptureStatus()
+  }
+
+  /**
+   * Starts a bounded burst capture sequence with an explicit in-flight frame budget and
+   * non-blocking `MediaStore` persistence. Call [stopBurstCapture] to halt early and await all
+   * pending saves.
+   */
+  suspend fun startBurstCapture(
+      options: BurstCaptureOptions = BurstCaptureOptions(),
+  ): BurstCaptureStatus {
+    val requestedFormat = options.format ?: currentStillConfig.format
+    val preCheckCameraId = activeCameraId ?: desiredConfig?.cameraId
+    if (requestedFormat != StillCaptureFormat.JPEG &&
+        preCheckCameraId != null &&
+        capabilityRegistry.getLensProfile(preCheckCameraId) == null) {
+      runCatching { ensureCapabilitiesCached() }
+    }
+
+    return sessionMutex.withLock {
+      if (!hasCameraPermission()) {
+        throw CameraPermissionException(
+            "CAMERA permission must be granted before starting burst capture.",
+        )
+      }
+      if (activeRecording != null || stateMachine.current is CameraSessionState.Recording) {
+        throw CameraSessionException("Cannot start burst capture while video recording is active.")
+      }
+      if (activeBurst != null || stateMachine.current is CameraSessionState.Capturing) {
+        throw CameraSessionException("A photo or burst capture is already in progress.")
+      }
+      var session =
+          activeSession
+              ?: throw CameraSessionException(
+                  "Camera preview must be active before starting burst capture.",
+              )
+
+      val cameraIdForCap = activeCameraId ?: session.resolvedCameraId ?: "unknown"
+      validateStillFormatCapabilityLocked(cameraIdForCap, requestedFormat, session = null)
+
+      val effectiveAspectRatio = normalizeAspectRatio(options.aspectRatio ?: currentAspectRatio)
+      val effectiveTargetRes = options.targetResolution ?: currentStillConfig.targetResolution
+      val needsFullRes =
+          currentStillConfig.requiresFullResStillBinding ||
+              requestedFormat != StillCaptureFormat.JPEG ||
+              effectiveTargetRes != null
+      val requiredBindingMode =
+          if (needsFullRes) StreamBindingMode.STILL_FULL_RES else StreamBindingMode.PHOTO_AND_VIDEO
+      val requiredBackendFormat = backendEffectiveFormat(requestedFormat)
+      val resolvedHardwareSize =
+          resolveHardwareTargetSize(cameraIdForCap, effectiveAspectRatio, effectiveTargetRes)
+
+      val currentDesired = desiredConfig
+      val needsRebind =
+          !session.hasBoundImageCapture ||
+              (needsFullRes && session.hasBoundVideoCapture) ||
+              backendEffectiveFormat(session.boundOutputFormat) != requiredBackendFormat ||
+              (currentDesired != null && currentDesired.targetStillSize != resolvedHardwareSize)
+
+      if (needsRebind) {
+        val config =
+            currentDesired
+                ?: throw CameraSessionException("Camera configuration is unavailable for rebind.")
+        val burstDesired =
+            config.copy(
+                aspectRatio = effectiveAspectRatio,
+                preferVideoOnFallback = false,
+                streamBindingMode = requiredBindingMode,
+                stillOutputFormat = requestedFormat,
+                targetStillSize = resolvedHardwareSize,
+            )
+        desiredConfig = burstDesired
+        rebindPreservingControlsLocked(burstDesired)
+        session =
+            activeSession?.takeIf { it.hasBoundImageCapture }
+                ?: throw CameraSessionException(
+                    "ImageCapture is not supported on the active camera.",
+                )
+      }
+
+      validateStillFormatCapabilityLocked(cameraIdForCap, requestedFormat, session = session)
+
+      val cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown"
+      val lensFacing = activeLensFacing ?: "BACK"
+      val surfaceRotation =
+          if (options.rotationDegrees != null) {
+            degreesToSurfaceRotation(options.rotationDegrees)
+          } else {
+            displayRotationProvider()
+          }
+      val rotationDegrees =
+          if (options.rotationDegrees != null) {
+            normalizeQuarterTurnDegrees(options.rotationDegrees)
+          } else {
+            surfaceRotationToDegrees(surfaceRotation)
+          }
+      session.setTargetRotation(surfaceRotation)
+
+      val effectiveFlash =
+          if (options.flashMode != null && options.flashMode != currentFlashMode) {
+            applyFlashMode(session, cameraId, options.flashMode).activeMode
+          } else if (options.flashMode != null) {
+            if (hasFlashUnit(session, cameraId)) options.flashMode else CameraFlashMode.OFF
+          } else {
+            currentFlashMode
           }
 
-          Log.i(
-              TAG,
-              "Photo saved to MediaStore: uri=${saved.mediaUri} ${saved.width}x${saved.height} " +
-                  "ratio=$effectiveAspectRatio flash=$effectiveFlash durationMs=${rawCapture.captureDurationMs}",
-          )
+      val maxAllowedForFormat =
+          if (requestedFormat == StillCaptureFormat.RAW ||
+              requestedFormat == StillCaptureFormat.JPEG_RAW) {
+            BurstCaptureOptions.MAX_ALLOWED_RAW_FRAMES
+          } else {
+            BurstCaptureOptions.MAX_ALLOWED_FRAMES
+          }
+      val boundedMaxFrames = options.maxFrames.coerceIn(1, maxAllowedForFormat)
+      val boundedInFlightCaptures =
+          if (requestedFormat == StillCaptureFormat.RAW ||
+              requestedFormat == StillCaptureFormat.JPEG_RAW) {
+            1
+          } else {
+            options.maxInFlightCaptures.coerceIn(1, 2)
+          }
+      val boundedInFlightSaves = options.maxInFlightSaves.coerceIn(1, 4)
 
-          PhotoCaptureResult(
-              mediaUri = saved.mediaUri,
-              thumbnailUri = saved.thumbnailUri,
-              thumbnailWidth = saved.thumbnailWidth,
-              thumbnailHeight = saved.thumbnailHeight,
-              displayName = saved.displayName,
-              relativePath = saved.relativePath,
-              fileSizeBytes = saved.fileSizeBytes,
-              width = saved.width,
-              height = saved.height,
-              captureDurationMs = rawCapture.captureDurationMs,
-              capturedAtMs = saved.capturedAtMs,
+      val burstId = "burst_${wallClockMs()}_${latestBurstSeq.incrementAndGet()}"
+      val tracker =
+          ActiveBurstTracker(
+              burstId = burstId,
               cameraId = cameraId,
               lensFacing = lensFacing,
+              captureFormat = requestedFormat,
               aspectRatio = effectiveAspectRatio,
+              rotationDegrees = rotationDegrees,
               flashMode = effectiveFlash,
-              exif = saved.exif,
+              maxFrames = boundedMaxFrames,
+              maxInFlightCaptures = boundedInFlightCaptures,
+              maxInFlightSaves = boundedInFlightSaves,
+              startedAtMs = clockMs(),
           )
-        } catch (t: Throwable) {
-          if (stateMachine.current is CameraSessionState.Capturing) {
-            if (activeSession === session) {
-              stateMachine.tryTransitionTo(CameraSessionState.Previewing(cameraId, lensFacing))
-            } else {
-              stateMachine.tryTransitionTo(
-                  CameraSessionState.Error(
-                      code = CameraErrorCode.RECOVERABLE_ERROR,
-                      message = t.message ?: "Capture aborted by session change",
-                      recoverable = true,
-                      cameraId = cameraId,
-                  ),
-              )
-            }
-          }
-          throw t
-        } finally {
-          rawTempFile.delete()
-          croppedTempFile?.delete()
-        }
+
+      burstEventThrottler.reset()
+      activeBurst = tracker
+      lastBurstStatus = buildBurstStatus(tracker)
+      if (stateMachine.current is CameraSessionState.Previewing) {
+        stateMachine.tryTransitionTo(CameraSessionState.Capturing(cameraId, lensFacing))
       }
+      emitImmediateBurstEvent(buildBurstEvent(tracker))
+
+      tracker.burstJob =
+          scope.launch {
+            runBurstCaptureLoop(session = session, tracker = tracker)
+          }
+
+      buildBurstStatus(tracker)
+    }
+  }
+
+  /**
+   * Requests an active burst sequence to stop scheduling new shutter captures, awaits all
+   * in-flight captures and `MediaStore` writes to drain cleanly, and returns [BurstCaptureResult].
+   */
+  suspend fun stopBurstCapture(): BurstCaptureResult {
+    val tracker =
+        activeBurst
+            ?: throw CameraSessionException("No active burst capture to stop.")
+    if (tracker.stopRequested.compareAndSet(false, true)) {
+      if (tracker.state == BurstCaptureState.STARTING ||
+          tracker.state == BurstCaptureState.CAPTURING) {
+        tracker.state = BurstCaptureState.FINISHING
+        lastBurstStatus = buildBurstStatus(tracker)
+        emitImmediateBurstEvent(buildBurstEvent(tracker))
+      }
+    }
+    return tracker.completionDeferred.await()
+  }
 
   /** Captures a single JPEG photo using the currently bound session. */
   suspend fun captureSmokeJpeg(): SmokeCaptureResult =
@@ -1219,7 +1590,7 @@ class CameraSessionManager internal constructor(
         if (activeRecording != null || stateMachine.current is CameraSessionState.Recording) {
           throw CameraSessionException("Video recording is already in progress.")
         }
-        if (stateMachine.current is CameraSessionState.Capturing) {
+        if (activeBurst != null || stateMachine.current is CameraSessionState.Capturing) {
           throw CameraSessionException("Cannot start video recording while capturing a photo.")
         }
         var session =
@@ -1231,7 +1602,13 @@ class CameraSessionManager internal constructor(
           val config =
               desiredConfig
                   ?: throw CameraSessionException("Camera configuration is unavailable for video bind.")
-          val videoConfig = config.copy(preferVideoOnFallback = true)
+          val videoConfig =
+              config.copy(
+                  preferVideoOnFallback = true,
+                  streamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
+                  stillOutputFormat = StillCaptureFormat.JPEG,
+                  targetStillSize = null,
+              )
           desiredConfig = videoConfig
           rebindPreservingControlsLocked(videoConfig)
           session =
@@ -1835,6 +2212,9 @@ class CameraSessionManager internal constructor(
                 aspectRatio = config.aspectRatio,
                 surfaceProvider = surfaceProvider,
                 preferVideoOnFallback = config.preferVideoOnFallback,
+                streamBindingMode = config.streamBindingMode,
+                stillOutputFormat = config.stillOutputFormat,
+                targetStillSize = config.targetStillSize,
             )
           } catch (t: Throwable) {
             if (requestId != latestRequestId.get()) {
@@ -2152,8 +2532,18 @@ class CameraSessionManager internal constructor(
     }
     activeRecording = null
     lastVideoRecordingStatus = null
+    activeBurst?.let { tracker ->
+      tracker.stopRequested.set(true)
+      tracker.burstJob?.cancel()
+      tracker.completionDeferred.completeExceptionally(
+          CameraSessionException("Camera lifecycle destroyed during burst capture."),
+      )
+    }
+    activeBurst = null
+    lastBurstStatus = null
     videoEventThrottler.reset()
     proTelemetryThrottler.reset()
+    burstEventThrottler.reset()
     activeSession = null
     activeCameraId = null
     activeLensFacing = null
@@ -2161,6 +2551,7 @@ class CameraSessionManager internal constructor(
     currentExposureIndex = 0
     currentFlashMode = CameraFlashMode.OFF
     currentAspectRatio = ASPECT_RATIO_4_3
+    currentStillConfig = StillCaptureConfig()
     currentProControls = ProControlState()
     latestLiveTelemetry = null
     lockedFocusDistanceFallback = null
@@ -2275,6 +2666,8 @@ class CameraSessionManager internal constructor(
             hasAttachedSurface = surfaceProvider != null,
             hasBoundImageCapture = session?.hasBoundImageCapture == true,
             hasBoundVideoCapture = session?.hasBoundVideoCapture == true,
+            activeCaptureFormat = (session?.boundOutputFormat ?: currentStillConfig.format).name,
+            isFullResStillMode = currentStillConfig.requiresFullResStillBinding,
             errorCode = (state as? CameraSessionState.Error)?.code?.name,
             errorMessage =
                 when (state) {
@@ -2557,6 +2950,775 @@ class CameraSessionManager internal constructor(
       }
     }
     return 1.0f.coerceIn(parentMin, parentMax)
+  }
+
+  private data class StagedStillCapture(
+      val cameraId: String,
+      val lensFacing: String,
+      val format: StillCaptureFormat,
+      val aspectRatio: String,
+      val flashMode: CameraFlashMode,
+      val captureGroupId: String,
+      val baseDisplayName: String,
+      val capturedAtMs: Long,
+      val captureDurationMs: Long,
+      val fallbackExif: CapturedPhotoExifMetadata,
+      val generateThumbnail: Boolean,
+      val primaryFile: File,
+      val primaryWidth: Int,
+      val primaryHeight: Int,
+      val rawFile: File? = null,
+      val rawWidth: Int = 0,
+      val rawHeight: Int = 0,
+      val tempFiles: MutableList<File> = mutableListOf(),
+  )
+
+  private fun applyStillPolicyToDesiredConfig(
+      config: DesiredPreviewConfig,
+      cameraIdOverride: String?,
+  ): DesiredPreviewConfig {
+    if (config.preferVideoOnFallback) {
+      return config.copy(
+          streamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
+          stillOutputFormat = StillCaptureFormat.JPEG,
+          targetStillSize = null,
+      )
+    }
+    val stillCfg = currentStillConfig
+    val streamMode =
+        if (stillCfg.requiresFullResStillBinding) {
+          StreamBindingMode.STILL_FULL_RES
+        } else {
+          StreamBindingMode.PHOTO_AND_VIDEO
+        }
+    val resolvedSize =
+        resolveHardwareTargetSize(
+            cameraId = cameraIdOverride,
+            aspectRatio = config.aspectRatio,
+            requested = stillCfg.targetResolution,
+        )
+    return config.copy(
+        streamBindingMode = streamMode,
+        stillOutputFormat = stillCfg.format,
+        targetStillSize = resolvedSize,
+    )
+  }
+
+  private fun resolveHardwareTargetSize(
+      cameraId: String?,
+      aspectRatio: String,
+      requested: SizeInfo?,
+  ): SizeInfo? {
+    if (requested == null) return null
+    val rawDevice =
+        cameraId?.let { id ->
+          capabilityRegistry.getCachedSnapshot()?.cameras?.firstOrNull { it.cameraId == id }
+        }
+    val resolved =
+        StillResolutionSelector.resolveHardwareCaptureSize(rawDevice, aspectRatio, requested)
+            ?: return requested
+    return SizeInfo(
+        width = resolved.captureWidth,
+        height = resolved.captureHeight,
+        megapixels = resolved.megapixels,
+    )
+  }
+
+  private fun backendEffectiveFormat(format: StillCaptureFormat): StillCaptureFormat =
+      when (format) {
+        StillCaptureFormat.HEIF -> StillCaptureFormat.JPEG
+        else -> format
+      }
+
+  private fun validateStillFormatCapabilityLocked(
+      cameraId: String?,
+      format: StillCaptureFormat,
+      session: BoundCameraSession?,
+  ) {
+    val profile = cameraId?.let { capabilityRegistry.getLensProfile(it) }
+    when (format) {
+      StillCaptureFormat.JPEG -> Unit
+      StillCaptureFormat.RAW -> {
+        if (profile != null && !profile.supportsRaw) {
+          throw CameraSessionException("RAW capture is not supported on cameraId=$cameraId.")
+        }
+        if (session != null && profile == null && !session.supportsRawOutput()) {
+          throw CameraSessionException("RAW capture is not supported on the active camera session.")
+        }
+      }
+      StillCaptureFormat.JPEG_RAW -> {
+        if (profile != null && !profile.supportsRaw) {
+          throw CameraSessionException("JPEG+RAW capture is not supported on cameraId=$cameraId.")
+        }
+        if (session != null && profile == null && !session.supportsSimultaneousRawJpeg()) {
+          throw CameraSessionException(
+              "Simultaneous JPEG+RAW capture is not supported on the active camera session.",
+          )
+        }
+      }
+      StillCaptureFormat.HEIF -> {
+        if (profile == null || !profile.supportsHeif) {
+          throw CameraSessionException("HEIF capture is not supported on cameraId=$cameraId.")
+        }
+      }
+    }
+  }
+
+  private suspend fun executeStillCaptureToStagingAndPersist(
+      session: BoundCameraSession,
+      cameraId: String,
+      lensFacing: String,
+      format: StillCaptureFormat,
+      aspectRatio: String,
+      rotationDegrees: Int,
+      flashMode: CameraFlashMode,
+      captureGroupId: String,
+      generateThumbnail: Boolean,
+      fileSuffix: String = "",
+      onShutter: (() -> Unit)? = null,
+  ): PhotoCaptureResult {
+    val staged =
+        captureStillToStaging(
+            session = session,
+            cameraId = cameraId,
+            lensFacing = lensFacing,
+            format = format,
+            aspectRatio = aspectRatio,
+            rotationDegrees = rotationDegrees,
+            flashMode = flashMode,
+            captureGroupId = captureGroupId,
+            generateThumbnail = generateThumbnail,
+            fileSuffix = fileSuffix,
+            onShutter = onShutter,
+        )
+    return persistStagedStillCapture(staged)
+  }
+
+  private suspend fun captureStillToStaging(
+      session: BoundCameraSession,
+      cameraId: String,
+      lensFacing: String,
+      format: StillCaptureFormat,
+      aspectRatio: String,
+      rotationDegrees: Int,
+      flashMode: CameraFlashMode,
+      captureGroupId: String,
+      generateThumbnail: Boolean,
+      fileSuffix: String = "",
+      onShutter: (() -> Unit)? = null,
+  ): StagedStillCapture {
+    val stagingDir = File(appContext.cacheDir, STAGING_CAPTURE_DIR).apply { mkdirs() }
+    val capturedAtMs = wallClockMs()
+    val baseDisplayName = formatBaseDisplayName(capturedAtMs, fileSuffix)
+    val tempFiles = mutableListOf<File>()
+
+    val physicalId = resolveActivePhysicalCameraId(cameraId, currentZoomRatio)
+    val effectiveLensProfile = resolveEffectiveLensProfile(cameraId, currentZoomRatio, physicalId)
+    val fallbackExif =
+        buildFallbackExif(
+            cameraId = cameraId,
+            physicalId = physicalId,
+            effectiveLensProfile = effectiveLensProfile,
+            rotationDegrees = rotationDegrees,
+            capturedAtMs = capturedAtMs,
+        )
+
+    return try {
+      when (format) {
+        StillCaptureFormat.JPEG,
+        StillCaptureFormat.HEIF -> {
+          val jpegTempFile =
+              File(stagingDir, "shutterly_capture_${capturedAtMs}${fileSuffix}.jpg").also {
+                tempFiles.add(it)
+              }
+          val rawCapture = session.captureJpegToFile(jpegTempFile, onShutter)
+          StagedStillCapture(
+              cameraId = cameraId,
+              lensFacing = lensFacing,
+              format = format,
+              aspectRatio = aspectRatio,
+              flashMode = flashMode,
+              captureGroupId = captureGroupId,
+              baseDisplayName = baseDisplayName,
+              capturedAtMs = capturedAtMs,
+              captureDurationMs = rawCapture.captureDurationMs,
+              fallbackExif = fallbackExif,
+              generateThumbnail = generateThumbnail,
+              primaryFile = jpegTempFile,
+              primaryWidth = rawCapture.width,
+              primaryHeight = rawCapture.height,
+              tempFiles = tempFiles,
+          )
+        }
+        StillCaptureFormat.RAW -> {
+          val dngTempFile =
+              File(stagingDir, "shutterly_capture_${capturedAtMs}${fileSuffix}.dng").also {
+                tempFiles.add(it)
+              }
+          val description =
+              DngMetadataFormatter.buildDescription(
+                  cameraId = cameraId,
+                  physicalCameraId = physicalId,
+                  focalLengthMm = effectiveLensProfile?.focalLengthsMm?.firstOrNull(),
+                  apertureFNumber = effectiveLensProfile?.aperturesFNumber?.firstOrNull(),
+                  capturedAtMs = capturedAtMs,
+              )
+          val rawCapture =
+              session.captureRawToFile(
+                  outputFile = dngTempFile,
+                  rotationDegrees = rotationDegrees,
+                  description = description,
+                  onShutter = onShutter,
+              )
+          StagedStillCapture(
+              cameraId = cameraId,
+              lensFacing = lensFacing,
+              format = format,
+              aspectRatio = aspectRatio,
+              flashMode = flashMode,
+              captureGroupId = captureGroupId,
+              baseDisplayName = baseDisplayName,
+              capturedAtMs = capturedAtMs,
+              captureDurationMs = rawCapture.captureDurationMs,
+              fallbackExif = fallbackExif,
+              generateThumbnail = generateThumbnail,
+              primaryFile = dngTempFile,
+              primaryWidth = rawCapture.width,
+              primaryHeight = rawCapture.height,
+              tempFiles = tempFiles,
+          )
+        }
+        StillCaptureFormat.JPEG_RAW -> {
+          val dngTempFile =
+              File(stagingDir, "shutterly_capture_${capturedAtMs}${fileSuffix}.dng").also {
+                tempFiles.add(it)
+              }
+          val jpegTempFile =
+              File(stagingDir, "shutterly_capture_${capturedAtMs}${fileSuffix}.jpg").also {
+                tempFiles.add(it)
+              }
+          val pairCapture =
+              session.captureRawAndJpegToFiles(
+                  rawOutputFile = dngTempFile,
+                  jpegOutputFile = jpegTempFile,
+                  onShutter = onShutter,
+              )
+          StagedStillCapture(
+              cameraId = cameraId,
+              lensFacing = lensFacing,
+              format = format,
+              aspectRatio = aspectRatio,
+              flashMode = flashMode,
+              captureGroupId = captureGroupId,
+              baseDisplayName = baseDisplayName,
+              capturedAtMs = capturedAtMs,
+              captureDurationMs = pairCapture.captureDurationMs,
+              fallbackExif = fallbackExif,
+              generateThumbnail = generateThumbnail,
+              primaryFile = jpegTempFile,
+              primaryWidth = pairCapture.jpegWidth,
+              primaryHeight = pairCapture.jpegHeight,
+              rawFile = dngTempFile,
+              rawWidth = pairCapture.rawWidth,
+              rawHeight = pairCapture.rawHeight,
+              tempFiles = tempFiles,
+          )
+        }
+      }
+    } catch (t: Throwable) {
+      tempFiles.forEach { runCatching { it.delete() } }
+      throw t
+    }
+  }
+
+  private suspend fun persistStagedStillCapture(staged: StagedStillCapture): PhotoCaptureResult {
+    return try {
+      withContext(ioDispatcher) {
+        when (staged.format) {
+          StillCaptureFormat.JPEG -> {
+            val cropped =
+                jpegCropper.cropToAspectRatioIfNeeded(
+                    sourceFile = staged.primaryFile,
+                    targetAspectRatio = staged.aspectRatio,
+                    fallbackWidth = staged.primaryWidth,
+                    fallbackHeight = staged.primaryHeight,
+                )
+            if (cropped.file != staged.primaryFile) {
+              staged.tempFiles.add(cropped.file)
+            }
+            val saved =
+                mediaRepository.saveCapturedPhoto(
+                    PhotoSaveRequest(
+                        sourceFile = cropped.file,
+                        displayName = "${staged.baseDisplayName}.jpg",
+                        capturedAtMs = staged.capturedAtMs,
+                        mimeType = PhotoSaveRequest.MIME_TYPE_JPEG,
+                        width = cropped.width,
+                        height = cropped.height,
+                        fallbackExif = staged.fallbackExif,
+                        generateThumbnail = staged.generateThumbnail,
+                        captureGroupId = staged.captureGroupId,
+                    ),
+                )
+            PhotoCaptureResult(
+                mediaUri = saved.mediaUri,
+                thumbnailUri = saved.thumbnailUri,
+                thumbnailWidth = saved.thumbnailWidth,
+                thumbnailHeight = saved.thumbnailHeight,
+                displayName = saved.displayName,
+                relativePath = saved.relativePath,
+                fileSizeBytes = saved.fileSizeBytes,
+                width = saved.width,
+                height = saved.height,
+                captureDurationMs = staged.captureDurationMs,
+                capturedAtMs = saved.capturedAtMs,
+                cameraId = staged.cameraId,
+                lensFacing = staged.lensFacing,
+                aspectRatio = staged.aspectRatio,
+                flashMode = staged.flashMode,
+                exif = saved.exif,
+                mimeType = PhotoSaveRequest.MIME_TYPE_JPEG,
+                captureFormat = StillCaptureFormat.JPEG,
+                captureGroupId = staged.captureGroupId,
+            )
+          }
+          StillCaptureFormat.HEIF -> {
+            val cropped =
+                jpegCropper.cropToAspectRatioIfNeeded(
+                    sourceFile = staged.primaryFile,
+                    targetAspectRatio = staged.aspectRatio,
+                    fallbackWidth = staged.primaryWidth,
+                    fallbackHeight = staged.primaryHeight,
+                )
+            if (cropped.file != staged.primaryFile) {
+              staged.tempFiles.add(cropped.file)
+            }
+            val heifFile =
+                File(
+                        staged.primaryFile.parentFile,
+                        "${staged.primaryFile.nameWithoutExtension}.heic",
+                    )
+                    .also { staged.tempFiles.add(it) }
+            val encoded = heifEncoder.encodeJpegToHeif(cropped.file, heifFile)
+            val saved =
+                mediaRepository.saveCapturedPhoto(
+                    PhotoSaveRequest(
+                        sourceFile = encoded.file,
+                        displayName = "${staged.baseDisplayName}.heic",
+                        capturedAtMs = staged.capturedAtMs,
+                        mimeType = PhotoSaveRequest.MIME_TYPE_HEIC,
+                        width = encoded.width,
+                        height = encoded.height,
+                        fallbackExif = staged.fallbackExif,
+                        generateThumbnail = staged.generateThumbnail,
+                        captureGroupId = staged.captureGroupId,
+                    ),
+                )
+            PhotoCaptureResult(
+                mediaUri = saved.mediaUri,
+                thumbnailUri = saved.thumbnailUri,
+                thumbnailWidth = saved.thumbnailWidth,
+                thumbnailHeight = saved.thumbnailHeight,
+                displayName = saved.displayName,
+                relativePath = saved.relativePath,
+                fileSizeBytes = saved.fileSizeBytes,
+                width = saved.width,
+                height = saved.height,
+                captureDurationMs = staged.captureDurationMs,
+                capturedAtMs = saved.capturedAtMs,
+                cameraId = staged.cameraId,
+                lensFacing = staged.lensFacing,
+                aspectRatio = staged.aspectRatio,
+                flashMode = staged.flashMode,
+                exif = saved.exif,
+                mimeType = PhotoSaveRequest.MIME_TYPE_HEIC,
+                captureFormat = StillCaptureFormat.HEIF,
+                captureGroupId = staged.captureGroupId,
+            )
+          }
+          StillCaptureFormat.RAW -> {
+            val saved =
+                mediaRepository.saveCapturedPhoto(
+                    PhotoSaveRequest(
+                        sourceFile = staged.primaryFile,
+                        displayName = "${staged.baseDisplayName}.dng",
+                        capturedAtMs = staged.capturedAtMs,
+                        mimeType = PhotoSaveRequest.MIME_TYPE_DNG,
+                        width = staged.primaryWidth,
+                        height = staged.primaryHeight,
+                        fallbackExif = staged.fallbackExif,
+                        generateThumbnail = staged.generateThumbnail,
+                        captureGroupId = staged.captureGroupId,
+                    ),
+                )
+            PhotoCaptureResult(
+                mediaUri = saved.mediaUri,
+                thumbnailUri = saved.thumbnailUri,
+                thumbnailWidth = saved.thumbnailWidth,
+                thumbnailHeight = saved.thumbnailHeight,
+                displayName = saved.displayName,
+                relativePath = saved.relativePath,
+                fileSizeBytes = saved.fileSizeBytes,
+                width = saved.width,
+                height = saved.height,
+                captureDurationMs = staged.captureDurationMs,
+                capturedAtMs = saved.capturedAtMs,
+                cameraId = staged.cameraId,
+                lensFacing = staged.lensFacing,
+                aspectRatio = staged.aspectRatio,
+                flashMode = staged.flashMode,
+                exif = saved.exif,
+                mimeType = PhotoSaveRequest.MIME_TYPE_DNG,
+                captureFormat = StillCaptureFormat.RAW,
+                captureGroupId = staged.captureGroupId,
+                rawMediaUri = saved.mediaUri,
+                rawDisplayName = saved.displayName,
+                rawFileSizeBytes = saved.fileSizeBytes,
+                rawWidth = saved.width,
+                rawHeight = saved.height,
+            )
+          }
+          StillCaptureFormat.JPEG_RAW -> {
+            val rawFile =
+                staged.rawFile
+                    ?: throw CameraSessionException("Missing RAW staging file for JPEG+RAW pair.")
+            val cropped =
+                jpegCropper.cropToAspectRatioIfNeeded(
+                    sourceFile = staged.primaryFile,
+                    targetAspectRatio = staged.aspectRatio,
+                    fallbackWidth = staged.primaryWidth,
+                    fallbackHeight = staged.primaryHeight,
+                )
+            if (cropped.file != staged.primaryFile) {
+              staged.tempFiles.add(cropped.file)
+            }
+            val (savedJpeg, savedRaw) =
+                mediaRepository.savePhotoPair(
+                    primaryRequest =
+                        PhotoSaveRequest(
+                            sourceFile = cropped.file,
+                            displayName = "${staged.baseDisplayName}.jpg",
+                            capturedAtMs = staged.capturedAtMs,
+                            mimeType = PhotoSaveRequest.MIME_TYPE_JPEG,
+                            width = cropped.width,
+                            height = cropped.height,
+                            fallbackExif = staged.fallbackExif,
+                            generateThumbnail = staged.generateThumbnail,
+                            captureGroupId = staged.captureGroupId,
+                        ),
+                    rawRequest =
+                        PhotoSaveRequest(
+                            sourceFile = rawFile,
+                            displayName = "${staged.baseDisplayName}.dng",
+                            capturedAtMs = staged.capturedAtMs,
+                            mimeType = PhotoSaveRequest.MIME_TYPE_DNG,
+                            width = staged.rawWidth,
+                            height = staged.rawHeight,
+                            fallbackExif = staged.fallbackExif,
+                            generateThumbnail = false,
+                            captureGroupId = staged.captureGroupId,
+                        ),
+                )
+            PhotoCaptureResult(
+                mediaUri = savedJpeg.mediaUri,
+                thumbnailUri = savedJpeg.thumbnailUri,
+                thumbnailWidth = savedJpeg.thumbnailWidth,
+                thumbnailHeight = savedJpeg.thumbnailHeight,
+                displayName = savedJpeg.displayName,
+                relativePath = savedJpeg.relativePath,
+                fileSizeBytes = savedJpeg.fileSizeBytes,
+                width = savedJpeg.width,
+                height = savedJpeg.height,
+                captureDurationMs = staged.captureDurationMs,
+                capturedAtMs = savedJpeg.capturedAtMs,
+                cameraId = staged.cameraId,
+                lensFacing = staged.lensFacing,
+                aspectRatio = staged.aspectRatio,
+                flashMode = staged.flashMode,
+                exif = savedJpeg.exif,
+                mimeType = PhotoSaveRequest.MIME_TYPE_JPEG,
+                captureFormat = StillCaptureFormat.JPEG_RAW,
+                captureGroupId = staged.captureGroupId,
+                rawMediaUri = savedRaw.mediaUri,
+                rawDisplayName = savedRaw.displayName,
+                rawFileSizeBytes = savedRaw.fileSizeBytes,
+                rawWidth = savedRaw.width,
+                rawHeight = savedRaw.height,
+            )
+          }
+        }
+      }
+    } finally {
+      staged.tempFiles.forEach { runCatching { it.delete() } }
+    }
+  }
+
+  private fun buildFallbackExif(
+      cameraId: String,
+      physicalId: String?,
+      effectiveLensProfile: com.shutterly.camera.capabilities.LensCapabilityProfile?,
+      rotationDegrees: Int,
+      capturedAtMs: Long,
+  ): CapturedPhotoExifMetadata {
+    val effectiveIso = latestLiveTelemetry?.iso ?: currentProControls.manualIso
+    val effectiveShutterNs =
+        latestLiveTelemetry?.shutterSpeedNs ?: currentProControls.manualShutterSpeedNs
+    return CapturedPhotoExifMetadata(
+        orientation = ExifMetadataPreserver.exifOrientationFromRotationDegrees(rotationDegrees),
+        timestampMs = capturedAtMs,
+        focalLengthMm = effectiveLensProfile?.focalLengthsMm?.firstOrNull(),
+        apertureFNumber = effectiveLensProfile?.aperturesFNumber?.firstOrNull(),
+        iso = effectiveIso,
+        exposureTimeNs = effectiveShutterNs,
+        make = Build.MANUFACTURER?.takeIf(String::isNotBlank),
+        model = Build.MODEL?.takeIf(String::isNotBlank),
+        lensModel =
+            effectiveLensProfile?.let {
+              buildLensModelLabel(cameraId, it.focalLengthsMm, physicalId)
+            },
+        software = ExifMetadataPreserver.DEFAULT_SOFTWARE,
+    )
+  }
+
+  private fun nextCaptureGroupId(timestampMs: Long): String =
+      "cap_${timestampMs}_${latestCaptureGroupSeq.incrementAndGet()}"
+
+  private fun formatBaseDisplayName(timestampMs: Long, suffix: String = ""): String {
+    val formatter = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
+    return "SHT_${formatter.format(Date(timestampMs))}${suffix}"
+  }
+
+  private suspend fun runBurstCaptureLoop(
+      session: BoundCameraSession,
+      tracker: ActiveBurstTracker,
+  ) {
+    val captureSlots = Semaphore(tracker.maxInFlightCaptures)
+    val saveSlots = Semaphore(tracker.maxInFlightSaves)
+    val saveJobs = mutableListOf<Job>()
+
+    try {
+      tracker.state = BurstCaptureState.CAPTURING
+      lastBurstStatus = buildBurstStatus(tracker)
+      emitImmediateBurstEvent(buildBurstEvent(tracker))
+
+      var frameIndex = 0
+      while (!tracker.stopRequested.get() &&
+          frameIndex < tracker.maxFrames &&
+          activeSession === session) {
+        // Backpressure: suspend hardware capture if persistence queue reached its in-flight budget.
+        saveSlots.acquire()
+        if (tracker.stopRequested.get() || activeSession !== session) {
+          saveSlots.release()
+          break
+        }
+        captureSlots.acquire()
+        if (tracker.stopRequested.get() || activeSession !== session) {
+          captureSlots.release()
+          saveSlots.release()
+          break
+        }
+
+        val currentIndex = frameIndex++
+        tracker.inFlightCaptures.incrementAndGet()
+        val staged =
+            try {
+              captureStillToStaging(
+                  session = session,
+                  cameraId = tracker.cameraId,
+                  lensFacing = tracker.lensFacing,
+                  format = tracker.captureFormat,
+                  aspectRatio = tracker.aspectRatio,
+                  rotationDegrees = tracker.rotationDegrees,
+                  flashMode = tracker.flashMode,
+                  captureGroupId = tracker.burstId,
+                  generateThumbnail = true,
+                  fileSuffix = "_B${String.format(Locale.US, "%02d", currentIndex + 1)}",
+                  onShutter = {
+                    val shutterEvent =
+                        ShutterEvent(
+                            cameraId = tracker.cameraId,
+                            lensFacing = tracker.lensFacing,
+                            aspectRatio = tracker.aspectRatio,
+                            flashMode = tracker.flashMode.name,
+                            timestampMs = clockMs(),
+                        )
+                    eventListeners.forEach { listener -> listener.onShutter(shutterEvent) }
+                  },
+              )
+            } catch (t: Throwable) {
+              tracker.inFlightCaptures.decrementAndGet()
+              captureSlots.release()
+              saveSlots.release()
+              tracker.failedFrames.incrementAndGet()
+              tracker.errorMessage = t.message
+              lastBurstStatus = buildBurstStatus(tracker)
+              burstEventThrottler.submit(buildBurstEvent(tracker))
+              if (activeSession !== session || t is CancellationException) {
+                break
+              }
+              continue
+            }
+
+        tracker.inFlightCaptures.decrementAndGet()
+        captureSlots.release()
+        tracker.framesCaptured.incrementAndGet()
+        tracker.inFlightSaves.incrementAndGet()
+        lastBurstStatus = buildBurstStatus(tracker)
+        burstEventThrottler.submit(buildBurstEvent(tracker))
+
+        val saveJob =
+            scope.launch(ioDispatcher) {
+              try {
+                val saved = persistStagedStillCapture(staged)
+                tracker.savedItems[currentIndex] = saved
+                tracker.framesSaved.incrementAndGet()
+                tracker.latestMediaUri = saved.mediaUri
+                if (saved.thumbnailUri != null) {
+                  tracker.latestThumbnailUri = saved.thumbnailUri
+                }
+              } catch (t: Throwable) {
+                tracker.failedFrames.incrementAndGet()
+                tracker.errorMessage = t.message
+              } finally {
+                tracker.inFlightSaves.decrementAndGet()
+                saveSlots.release()
+                lastBurstStatus = buildBurstStatus(tracker)
+                burstEventThrottler.submit(buildBurstEvent(tracker))
+              }
+            }
+        saveJobs.add(saveJob)
+      }
+
+      if (tracker.state == BurstCaptureState.CAPTURING) {
+        tracker.state = BurstCaptureState.FINISHING
+        lastBurstStatus = buildBurstStatus(tracker)
+        emitImmediateBurstEvent(buildBurstEvent(tracker))
+      }
+
+      saveJobs.joinAll()
+
+      val finalState =
+          if (tracker.stopRequested.get() && tracker.framesCaptured.get() < tracker.maxFrames) {
+            BurstCaptureState.CANCELLED
+          } else if (tracker.framesSaved.get() == 0 && tracker.failedFrames.get() > 0) {
+            BurstCaptureState.ERROR
+          } else {
+            BurstCaptureState.COMPLETED
+          }
+      tracker.state = finalState
+      val finalStatus = buildBurstStatus(tracker)
+      if (activeBurst === tracker) {
+        activeBurst = null
+      }
+      lastBurstStatus = finalStatus
+      if (stateMachine.current is CameraSessionState.Capturing) {
+        if (activeSession === session) {
+          stateMachine.tryTransitionTo(CameraSessionState.Previewing(tracker.cameraId, tracker.lensFacing))
+        }
+      }
+      emitImmediateBurstEvent(buildBurstEvent(tracker))
+
+      val orderedItems =
+          tracker.savedItems.entries.sortedBy { it.key }.map { it.value }
+      val result =
+          BurstCaptureResult(
+              burstId = tracker.burstId,
+              state = finalState,
+              cameraId = tracker.cameraId,
+              lensFacing = tracker.lensFacing,
+              captureFormat = tracker.captureFormat,
+              framesRequested = tracker.maxFrames,
+              framesCaptured = tracker.framesCaptured.get(),
+              framesSaved = tracker.framesSaved.get(),
+              failedFrames = tracker.failedFrames.get(),
+              durationMs = (clockMs() - tracker.startedAtMs).coerceAtLeast(0L),
+              items = orderedItems,
+          )
+      tracker.completionDeferred.complete(result)
+    } catch (ce: CancellationException) {
+      saveJobs.forEach { it.cancel() }
+      if (activeBurst === tracker) {
+        activeBurst = null
+      }
+      tracker.state = BurstCaptureState.CANCELLED
+      lastBurstStatus = buildBurstStatus(tracker)
+      if (stateMachine.current is CameraSessionState.Capturing && activeSession === session) {
+        stateMachine.tryTransitionTo(CameraSessionState.Previewing(tracker.cameraId, tracker.lensFacing))
+      }
+      tracker.completionDeferred.completeExceptionally(ce)
+      throw ce
+    } catch (t: Throwable) {
+      saveJobs.joinAll()
+      if (activeBurst === tracker) {
+        activeBurst = null
+      }
+      tracker.state = BurstCaptureState.ERROR
+      tracker.errorMessage = t.message
+      lastBurstStatus = buildBurstStatus(tracker)
+      if (stateMachine.current is CameraSessionState.Capturing && activeSession === session) {
+        stateMachine.tryTransitionTo(CameraSessionState.Previewing(tracker.cameraId, tracker.lensFacing))
+      }
+      emitImmediateBurstEvent(buildBurstEvent(tracker))
+      tracker.completionDeferred.completeExceptionally(t)
+    }
+  }
+
+  private suspend fun stopBurstCaptureIfAny() {
+    val tracker = activeBurst ?: return
+    runCatching {
+      tracker.stopRequested.set(true)
+      tracker.completionDeferred.await()
+    }
+  }
+
+  private fun buildBurstStatus(tracker: ActiveBurstTracker): BurstCaptureStatus =
+      BurstCaptureStatus(
+          burstId = tracker.burstId,
+          state = tracker.state,
+          cameraId = tracker.cameraId,
+          lensFacing = tracker.lensFacing,
+          captureFormat = tracker.captureFormat,
+          isActive =
+              tracker.state == BurstCaptureState.STARTING ||
+                  tracker.state == BurstCaptureState.CAPTURING ||
+                  tracker.state == BurstCaptureState.FINISHING,
+          framesCaptured = tracker.framesCaptured.get(),
+          framesSaved = tracker.framesSaved.get(),
+          failedFrames = tracker.failedFrames.get(),
+          inFlightCaptures = tracker.inFlightCaptures.get(),
+          inFlightSaves = tracker.inFlightSaves.get(),
+          maxFrames = tracker.maxFrames,
+          latestMediaUri = tracker.latestMediaUri,
+          latestThumbnailUri = tracker.latestThumbnailUri,
+          errorMessage = tracker.errorMessage,
+      )
+
+  private fun buildBurstEvent(tracker: ActiveBurstTracker): BurstCaptureEvent =
+      BurstCaptureEvent(
+          burstId = tracker.burstId,
+          state = tracker.state,
+          cameraId = tracker.cameraId,
+          lensFacing = tracker.lensFacing,
+          captureFormat = tracker.captureFormat,
+          isActive =
+              tracker.state == BurstCaptureState.STARTING ||
+                  tracker.state == BurstCaptureState.CAPTURING ||
+                  tracker.state == BurstCaptureState.FINISHING,
+          framesCaptured = tracker.framesCaptured.get(),
+          framesSaved = tracker.framesSaved.get(),
+          failedFrames = tracker.failedFrames.get(),
+          inFlightCaptures = tracker.inFlightCaptures.get(),
+          inFlightSaves = tracker.inFlightSaves.get(),
+          maxFrames = tracker.maxFrames,
+          latestMediaUri = tracker.latestMediaUri,
+          latestThumbnailUri = tracker.latestThumbnailUri,
+          errorMessage = tracker.errorMessage,
+          timestampMs = clockMs(),
+      )
+
+  private fun emitImmediateBurstEvent(event: BurstCaptureEvent) {
+    burstEventThrottler.reset()
+    eventListeners.forEach { it.onBurstCaptureEvent(event) }
   }
 
   private fun normalizeAspectRatio(aspectRatio: String?): String =

@@ -39,6 +39,7 @@ data class LensCapabilityProfile(
     val awbLockAvailable: Boolean = false,
     val supportsOpticalStabilization: Boolean = false,
     val supportedStillFormats: List<String> = emptyList(),
+    val supportsHeif: Boolean = false,
     val videoCapabilities: VideoCapabilitiesSummary? = null,
 )
 
@@ -328,6 +329,7 @@ class CameraCapabilityRegistry {
         awbLockAvailable = device.manualSensor.awbLockAvailable,
         supportsOpticalStabilization = supportsOis,
         supportedStillFormats = device.supportedStillFormats,
+        supportsHeif = device.supportsHeif || device.supportedStillFormats.contains("HEIC"),
         videoCapabilities = device.videoCapabilities,
     )
   }

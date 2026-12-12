@@ -259,6 +259,76 @@ class CameraCapabilityInspectorTest {
     assertEquals("Restricted", brokenPhysical.inspectionError)
   }
 
+  @Test
+  fun `inspect gates HEIC format using Camera2 stream and HeifCodecProber`() = runTest {
+    val reader =
+        FakeCharacteristicsReader(
+            lensFacing = CameraCharacteristics.LENS_FACING_BACK,
+            hardwareLevel = CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3,
+            physicalIds = emptyList(),
+            capabilities =
+                intArrayOf(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE),
+            focalLengths = listOf(5.4f),
+            apertures = listOf(1.8f),
+            isoRange = null,
+            exposureRangeNs = null,
+            zoomRange = null,
+            streams =
+                listOf(
+                    FormatStreamCapabilities(
+                        formatCode = ImageFormat.JPEG,
+                        formatName = "JPEG",
+                        outputCount = 1,
+                        maxResolution = SizeInfo(4080, 3060, 12.48),
+                        minResolution = SizeInfo(4080, 3060, 12.48),
+                        highResolutionCount = 0,
+                        maxHighResolution = null,
+                        sampleResolutions = listOf(SizeInfo(4080, 3060, 12.48)),
+                    ),
+                ),
+        )
+    val source =
+        object : CameraCharacteristicsSource {
+          override fun getCameraIdList(): List<String> = listOf("0")
+
+          override fun getCameraCharacteristics(cameraId: String): CameraCharacteristicsReader =
+              reader
+        }
+
+    val unsupportedSnapshot =
+        CameraCapabilityInspector(
+                characteristicsSource = source,
+                heifCodecProber =
+                    object : HeifCodecProber {
+                      override fun probe(sdkInt: Int): HeifCapabilityProbeResult =
+                          HeifCapabilityProbeResult(supportsHeifEncoding = false)
+                    },
+                sdkIntProvider = { 36 },
+            )
+            .inspect()
+    val unsupportedCam = unsupportedSnapshot.cameras.single()
+    assertFalse(unsupportedCam.supportsHeif)
+    assertFalse(unsupportedCam.supportedStillFormats.contains("HEIC"))
+
+    val supportedSnapshot =
+        CameraCapabilityInspector(
+                characteristicsSource = source,
+                heifCodecProber =
+                    object : HeifCodecProber {
+                      override fun probe(sdkInt: Int): HeifCapabilityProbeResult =
+                          HeifCapabilityProbeResult(
+                              supportsHeifEncoding = true,
+                              encoderName = "c2.qti.heic.encoder",
+                          )
+                    },
+                sdkIntProvider = { 36 },
+            )
+            .inspect()
+    val supportedCam = supportedSnapshot.cameras.single()
+    assertTrue(supportedCam.supportsHeif)
+    assertTrue(supportedCam.supportedStillFormats.contains("HEIC"))
+  }
+
   private class FakeCharacteristicsReader(
       private val lensFacing: Int,
       private val hardwareLevel: Int,

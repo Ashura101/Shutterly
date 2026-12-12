@@ -191,6 +191,44 @@ class ExifMetadataPreserverTest {
     )
   }
 
+  @Test
+  fun `enrichAndReadExif merges fallback in memory without saveAttributes when allowWrite is false`() {
+    val file = tempFolder.newFile("capture_raw.dng")
+    file.writeBytes(byteArrayOf(0x49, 0x49, 0x2A, 0x00))
+
+    val factory = FakeExifDocumentFactory()
+    factory.open(file).apply {
+      setAttribute(ExifInterface.TAG_MAKE, "samsung")
+      setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, "400")
+    }
+
+    val preserver = ExifMetadataPreserver(timeZone = TimeZone.getTimeZone("UTC"), documentFactory = factory)
+    val result =
+        preserver.enrichAndReadExif(
+            file = file,
+            fallback =
+                CapturedPhotoExifMetadata(
+                    orientation = ExifInterface.ORIENTATION_ROTATE_90,
+                    timestampMs = 1_765_539_679_321L,
+                    focalLengthMm = 5.4f,
+                    apertureFNumber = 1.8f,
+                    iso = 100,
+                    exposureTimeNs = 10_000_000L,
+                    model = "SM-S931B",
+                    lensModel = "Shutterly Camera 0 (5.4mm)",
+                ),
+            allowWrite = false,
+        )
+
+    assertEquals(0, factory.open(file).savedCount)
+    assertEquals("samsung", result.make)
+    assertEquals(400, result.iso)
+    assertEquals("SM-S931B", result.model)
+    assertEquals(ExifInterface.ORIENTATION_ROTATE_90, result.orientation)
+    assertEquals(90, result.rotationDegrees)
+    assertEquals(5.4, result.focalLengthMm ?: -1.0, 0.01)
+  }
+
   internal class InMemoryExifDocument : ExifDocument {
     private val attributes = linkedMapOf<String, String>()
     var savedCount = 0

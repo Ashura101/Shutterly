@@ -111,6 +111,7 @@ export type CameraDeviceCapabilityPayload = {
   supportsOpticalStabilization?: boolean;
   oisSupportedPhysicalCameraIds?: ReadonlyArray<string>;
   supportedStillFormats?: ReadonlyArray<string>;
+  supportsHeif?: boolean;
   videoCapabilities?: VideoCapabilitiesSummaryPayload;
 };
 
@@ -135,6 +136,8 @@ export type CameraPreviewStatusPayload = {
   hasBoundImageCapture: boolean;
   hasBoundVideoCapture?: boolean;
   sessionState?: string;
+  activeCaptureFormat?: string;
+  isFullResStillMode?: boolean;
 };
 
 export type SmokeCaptureResultPayload = {
@@ -191,6 +194,8 @@ export type CameraStateChangedEventPayload = {
   hasAttachedSurface: boolean;
   hasBoundImageCapture: boolean;
   hasBoundVideoCapture?: boolean;
+  activeCaptureFormat?: string;
+  isFullResStillMode?: boolean;
   errorCode?: string;
   errorMessage?: string;
   recoverable?: boolean;
@@ -223,6 +228,8 @@ export type CapturePhotoOptionsPayload = {
   aspectRatio?: string;
   flashMode?: string;
   rotationDegrees?: number;
+  format?: string;
+  targetResolution?: CameraSizePayload;
 };
 
 export type PreservedExifMetadataPayload = {
@@ -256,6 +263,92 @@ export type PhotoCaptureResultPayload = {
   aspectRatio: string;
   flashMode: string;
   exif: PreservedExifMetadataPayload;
+  mimeType?: string;
+  captureFormat?: string;
+  captureGroupId?: string;
+  rawMediaUri?: string;
+  rawDisplayName?: string;
+  rawFileSizeBytes?: number;
+  rawWidth?: number;
+  rawHeight?: number;
+};
+
+export type StillCaptureConfigPayload = {
+  format: string;
+  proPhotoMode: boolean;
+  fullResolution: boolean;
+  targetResolution?: CameraSizePayload;
+  aspectRatio: string;
+  requiresFullResStillBinding: boolean;
+};
+
+export type StillCaptureConfigPatchPayload = {
+  format?: string;
+  proPhotoMode?: boolean;
+  fullResolution?: boolean;
+  targetResolution?: CameraSizePayload;
+  clearTargetResolution?: boolean;
+  aspectRatio?: string;
+};
+
+export type BurstCaptureOptionsPayload = {
+  aspectRatio?: string;
+  flashMode?: string;
+  rotationDegrees?: number;
+  maxFrames?: number;
+  format?: string;
+  targetResolution?: CameraSizePayload;
+};
+
+export type BurstCaptureStatusPayload = {
+  burstId?: string;
+  state: string;
+  cameraId?: string;
+  lensFacing?: string;
+  captureFormat: string;
+  isActive: boolean;
+  framesCaptured: number;
+  framesSaved: number;
+  failedFrames: number;
+  inFlightCaptures: number;
+  inFlightSaves: number;
+  maxFrames: number;
+  latestMediaUri?: string;
+  latestThumbnailUri?: string;
+  errorMessage?: string;
+};
+
+export type BurstCaptureEventPayload = {
+  burstId: string;
+  state: string;
+  cameraId: string;
+  lensFacing: string;
+  captureFormat: string;
+  isActive: boolean;
+  framesCaptured: number;
+  framesSaved: number;
+  failedFrames: number;
+  inFlightCaptures: number;
+  inFlightSaves: number;
+  maxFrames: number;
+  latestMediaUri?: string;
+  latestThumbnailUri?: string;
+  errorMessage?: string;
+  timestampMs: number;
+};
+
+export type BurstCaptureResultPayload = {
+  burstId: string;
+  state: string;
+  cameraId: string;
+  lensFacing: string;
+  captureFormat: string;
+  framesRequested: number;
+  framesCaptured: number;
+  framesSaved: number;
+  failedFrames: number;
+  durationMs: number;
+  items: ReadonlyArray<PhotoCaptureResultPayload>;
 };
 
 export type CameraPreferencesPayload = {
@@ -466,6 +559,15 @@ export interface Spec extends TurboModule {
   selectManualLens(
     options: SelectManualLensOptionsPayload,
   ): Promise<CameraPreviewStatusPayload>;
+  getStillCaptureConfig(): Promise<StillCaptureConfigPayload>;
+  setStillCaptureConfig(
+    patch: StillCaptureConfigPatchPayload,
+  ): Promise<StillCaptureConfigPayload>;
+  startBurstCapture(
+    options: BurstCaptureOptionsPayload,
+  ): Promise<BurstCaptureStatusPayload>;
+  stopBurstCapture(): Promise<BurstCaptureResultPayload>;
+  getBurstCaptureStatus(): Promise<BurstCaptureStatusPayload>;
 
   readonly onCameraStateChanged: CodegenTypes.EventEmitter<CameraStateChangedEventPayload>;
   readonly onFocusStateChanged: CodegenTypes.EventEmitter<FocusStateChangedEventPayload>;
@@ -474,6 +576,7 @@ export interface Spec extends TurboModule {
   readonly onVideoRecordingEvent: CodegenTypes.EventEmitter<VideoRecordingEventPayload>;
   readonly onDeviceOrientationChanged: CodegenTypes.EventEmitter<DeviceOrientationEventPayload>;
   readonly onProTelemetryChanged: CodegenTypes.EventEmitter<ProTelemetryEventPayload>;
+  readonly onBurstCaptureEvent: CodegenTypes.EventEmitter<BurstCaptureEventPayload>;
 }
 
 export default TurboModuleRegistry.get<Spec>('NativeCamera');

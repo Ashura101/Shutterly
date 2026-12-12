@@ -1,6 +1,7 @@
 package com.shutterly.camera
 
 import android.content.Context
+import android.graphics.ImageFormat
 import android.view.Surface
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
@@ -11,6 +12,7 @@ import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.CameraDeviceCapability
 import com.shutterly.camera.capabilities.CameraExtensionStatus
 import com.shutterly.camera.capabilities.FloatRangeInfo
+import com.shutterly.camera.capabilities.FormatStreamCapabilities
 import com.shutterly.camera.capabilities.IntRangeInfo
 import com.shutterly.camera.capabilities.LongRangeInfo
 import com.shutterly.camera.capabilities.ManualSensorCapabilities
@@ -23,6 +25,8 @@ import com.shutterly.media.SavedVideoMedia
 import com.shutterly.media.VideoSaveRequest
 import io.mockk.mockk
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -929,6 +933,257 @@ class CameraSessionManagerTest {
         assertEquals("FRONT", frontSecondary.lensFacing)
       }
 
+  @Test
+  fun `Pro Photo, RAW, JPEG+RAW, and resolution modes unbind VideoCapture for full-res stills`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val manager = createManager(backend, dispatcher)
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+        manager.inspectCapabilities(forceRefresh = true)
+        val initialStatus = manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+        assertTrue(initialStatus.hasBoundVideoCapture)
+        assertFalse(initialStatus.isFullResStillMode)
+
+        // Enabling Pro Photo mode unbinds VideoCapture
+        val proCfg = manager.setStillCaptureConfig(StillCaptureConfigPatch(proPhotoMode = true))
+        advanceUntilIdle()
+        assertTrue(proCfg.requiresFullResStillBinding)
+        assertFalse(manager.getStatus().hasBoundVideoCapture)
+        assertTrue(manager.getStatus().isFullResStillMode)
+        assertEquals(StreamBindingMode.STILL_FULL_RES, backend.bindCalls.last().streamBindingMode)
+
+        // Switching to RAW keeps VideoCapture unbound and binds OUTPUT_FORMAT_RAW
+        manager.setStillCaptureConfig(StillCaptureConfigPatch(format = StillCaptureFormat.RAW))
+        advanceUntilIdle()
+        assertFalse(manager.getStatus().hasBoundVideoCapture)
+        assertEquals(StillCaptureFormat.RAW, backend.bindCalls.last().stillOutputFormat)
+
+        // Returning to standard Photo JPEG re-enables simultaneous VideoCapture
+        manager.setStillCaptureConfig(
+            StillCaptureConfigPatch(
+                format = StillCaptureFormat.JPEG,
+                proPhotoMode = false,
+                fullResolution = false,
+                clearTargetResolution = true,
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue(manager.getStatus().hasBoundVideoCapture)
+        assertEquals(StreamBindingMode.PHOTO_AND_VIDEO, backend.bindCalls.last().streamBindingMode)
+      }
+
+  @Test
+  fun `capturePhoto supports RAW DNG and paired JPEG+RAW with shared captureGroupId and unified thumbnail`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val mediaRepo = FakeMediaRepository()
+        val manager = createManager(backend, dispatcher, mediaRepository = mediaRepo)
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+        manager.inspectCapabilities(forceRefresh = true)
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+
+        // 1. Standalone RAW capture
+        val rawResult = manager.capturePhoto(CapturePhotoOptions(format = StillCaptureFormat.RAW))
+        advanceUntilIdle()
+        assertEquals(StillCaptureFormat.RAW, rawResult.captureFormat)
+        assertEquals("image/x-adobe-dng", rawResult.mimeType)
+        assertEquals(rawResult.mediaUri, rawResult.rawMediaUri)
+        assertTrue(rawResult.displayName.endsWith(".dng"))
+        assertTrue(rawResult.captureGroupId.isNotEmpty())
+        assertEquals(1, backend.activeSessions.last().rawCaptureCount)
+        assertTrue(
+            backend.activeSessions.last().lastRawDescription?.contains("Shutterly Camera") == true,
+        )
+
+        // 2. Simultaneous JPEG+RAW capture
+        val pairResult =
+            manager.capturePhoto(
+                CapturePhotoOptions(
+                    format = StillCaptureFormat.JPEG_RAW,
+                    aspectRatio = "1:1",
+                ),
+            )
+        advanceUntilIdle()
+        assertEquals(StillCaptureFormat.JPEG_RAW, pairResult.captureFormat)
+        assertEquals("image/jpeg", pairResult.mimeType)
+        assertEquals("1:1", pairResult.aspectRatio)
+        assertNotNull(pairResult.rawMediaUri)
+        assertNotNull(pairResult.thumbnailUri)
+        assertEquals(3060, pairResult.width)
+        assertEquals(3060, pairResult.height)
+        assertEquals(4080, pairResult.rawWidth)
+        assertEquals(3060, pairResult.rawHeight)
+        assertTrue(pairResult.rawDisplayName?.endsWith(".dng") == true)
+        assertEquals(1, mediaRepo.savedPairs.size)
+        val (jpegSaved, dngSaved) = mediaRepo.savedPairs.single()
+        assertEquals(jpegSaved.captureGroupId, dngSaved.captureGroupId)
+        assertTrue(jpegSaved.generateThumbnail)
+        assertFalse(dngSaved.generateThumbnail)
+      }
+
+  @Test
+  fun `capturePhoto gates HEIF on capability and encodes via HeifStillEncoder when supported`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val unsupportedBackend = FakeCameraSessionBackend(supportsHeif = false)
+        val unsupportedManager = createManager(unsupportedBackend, dispatcher)
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+        unsupportedManager.inspectCapabilities(forceRefresh = true)
+        unsupportedManager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+
+        var unsupportedErr: CameraSessionException? = null
+        try {
+          unsupportedManager.setStillCaptureConfig(
+              StillCaptureConfigPatch(format = StillCaptureFormat.HEIF),
+          )
+        } catch (e: CameraSessionException) {
+          unsupportedErr = e
+        }
+        assertNotNull(unsupportedErr)
+
+        // Supported HEIF path
+        val supportedBackend = FakeCameraSessionBackend(supportsHeif = true)
+        val heifEncoder = FakeHeifStillEncoder()
+        val mediaRepo = FakeMediaRepository()
+        val supportedManager =
+            createManager(
+                supportedBackend,
+                dispatcher,
+                mediaRepository = mediaRepo,
+                heifEncoder = heifEncoder,
+            )
+        supportedManager.inspectCapabilities(forceRefresh = true)
+        supportedManager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+
+        val heifResult =
+            supportedManager.capturePhoto(CapturePhotoOptions(format = StillCaptureFormat.HEIF))
+        advanceUntilIdle()
+        assertEquals(StillCaptureFormat.HEIF, heifResult.captureFormat)
+        assertEquals("image/heic", heifResult.mimeType)
+        assertTrue(heifResult.displayName.endsWith(".heic"))
+        assertEquals(1, heifEncoder.encodeCount)
+      }
+
+  @Test
+  fun `getSupportedStillResolutions and setStillCaptureConfig resolve aspect-ratio sizes`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val manager = createManager(backend, dispatcher)
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+        manager.inspectCapabilities(forceRefresh = true)
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+
+        val fourThree = manager.getSupportedStillResolutions("0", "4:3")
+        assertEquals(listOf(4080, 1920), fourThree.map { it.width })
+
+        val oneOne = manager.getSupportedStillResolutions("0", "1:1")
+        assertEquals(listOf(3060, 1440), oneOne.map { it.width })
+
+        val cfg =
+            manager.setStillCaptureConfig(
+                StillCaptureConfigPatch(
+                    aspectRatio = "1:1",
+                    targetResolution = SizeInfo(3060, 3060, 9.36),
+                ),
+            )
+        advanceUntilIdle()
+        assertEquals("1:1", cfg.aspectRatio)
+        assertEquals(3060, cfg.targetResolution?.width)
+        assertEquals(4080, backend.bindCalls.last().targetStillSize?.width)
+        assertEquals(3060, backend.bindCalls.last().targetStillSize?.height)
+        assertEquals(StreamBindingMode.STILL_FULL_RES, backend.bindCalls.last().streamBindingMode)
+      }
+
+  @Test
+  fun `bounded burst capture enforces in-flight save budget and drains cleanly on stopBurstCapture`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val gatedRepo = GatedBurstMediaRepository()
+        val manager = createManager(backend, dispatcher, mediaRepository = gatedRepo)
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+        val burstEvents = mutableListOf<BurstCaptureEvent>()
+        val shutterEvents = mutableListOf<ShutterEvent>()
+        manager.addEventListener(
+            object : CameraSessionEventListener {
+              override fun onBurstCaptureEvent(event: BurstCaptureEvent) {
+                burstEvents.add(event)
+              }
+
+              override fun onShutter(event: ShutterEvent) {
+                shutterEvents.add(event)
+              }
+            },
+        )
+
+        manager.inspectCapabilities(forceRefresh = true)
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+
+        // Gate MediaStore saves so we can observe bounded in-flight backpressure
+        val saveGate = CompletableDeferred<Unit>()
+        gatedRepo.nextGate = saveGate
+
+        val startStatus =
+            manager.startBurstCapture(
+                BurstCaptureOptions(
+                    maxFrames = 6,
+                    maxInFlightCaptures = 1,
+                    maxInFlightSaves = 2,
+                ),
+            )
+        assertTrue(startStatus.isActive)
+        assertEquals(6, startStatus.maxFrames)
+
+        // Advance so capture loop fills the 2-save budget and suspends on the 3rd permit
+        dispatcher.scheduler.runCurrent()
+        assertEquals(2, manager.getBurstCaptureStatus().framesCaptured)
+        assertEquals(0, manager.getBurstCaptureStatus().framesSaved)
+        assertTrue(manager.getBurstCaptureStatus().inFlightSaves <= 2)
+
+        // Stop early and release the save gate -> drains the 2 in-flight saves without capturing all 6
+        val stopDeferred = async { manager.stopBurstCapture() }
+        dispatcher.scheduler.runCurrent()
+        saveGate.complete(Unit)
+        advanceUntilIdle()
+
+        val cancelledResult = stopDeferred.await()
+        assertEquals(BurstCaptureState.CANCELLED, cancelledResult.state)
+        assertEquals(2, cancelledResult.framesCaptured)
+        assertEquals(2, cancelledResult.framesSaved)
+        assertEquals(2, cancelledResult.items.size)
+        assertTrue(manager.sessionState.value is CameraSessionState.Previewing)
+        assertFalse(manager.getBurstCaptureStatus().isActive)
+        assertTrue(burstEvents.any { it.state == BurstCaptureState.CAPTURING })
+        assertEquals(BurstCaptureState.CANCELLED, burstEvents.last().state)
+        assertEquals(2, shutterEvents.size)
+
+        // Second burst runs to full maxFrames completion without gate
+        gatedRepo.nextGate = null
+        manager.startBurstCapture(BurstCaptureOptions(maxFrames = 4, maxInFlightSaves = 2))
+        advanceUntilIdle()
+
+        val completedStatus = manager.getBurstCaptureStatus()
+        assertEquals(BurstCaptureState.COMPLETED, completedStatus.state)
+        assertEquals(4, completedStatus.framesCaptured)
+        assertEquals(4, completedStatus.framesSaved)
+        assertFalse(completedStatus.isActive)
+        assertTrue(manager.sessionState.value is CameraSessionState.Previewing)
+      }
+
   private fun createManager(
       backend: FakeCameraSessionBackend,
       dispatcher: TestDispatcher,
@@ -937,6 +1192,7 @@ class CameraSessionManagerTest {
       mediaRepository: MediaRepository = FakeMediaRepository(),
       jpegCropper: JpegAspectCropper = FakeJpegAspectCropper(),
       audioPermissionGranted: Boolean = true,
+      heifEncoder: HeifStillEncoder = FakeHeifStillEncoder(),
   ): CameraSessionManager {
     val appContext = mockk<Context>(relaxed = true)
     val cacheDir = File(System.getProperty("java.io.tmpdir"), "shutterly_test_cache")
@@ -958,17 +1214,23 @@ class CameraSessionManagerTest {
         displayRotationProvider = { Surface.ROTATION_0 },
         wallClockMs = { 1_765_539_679_000L },
         audioPermissionChecker = { audioPermissionGranted },
+        heifEncoder = heifEncoder,
+        ioDispatcher = dispatcher,
     )
   }
 
   private class FakeCameraSessionBackend(
       var canBindSimultaneously: Boolean = true,
+      var supportsHeif: Boolean = false,
   ) : CameraSessionBackend {
     data class BindCall(
         val cameraId: String?,
         val lensFacing: String,
         val aspectRatio: String,
         val preferVideoOnFallback: Boolean,
+        val streamBindingMode: StreamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
+        val stillOutputFormat: StillCaptureFormat = StillCaptureFormat.JPEG,
+        val targetStillSize: SizeInfo? = null,
     )
 
     val bindCalls = mutableListOf<BindCall>()
@@ -1063,20 +1325,43 @@ class CameraSessionManagerTest {
         aspectRatio: String,
         surfaceProvider: Preview.SurfaceProvider?,
         preferVideoOnFallback: Boolean,
+        streamBindingMode: StreamBindingMode,
+        stillOutputFormat: StillCaptureFormat,
+        targetStillSize: SizeInfo?,
     ): BoundCameraSession {
       if (failNextBinds > 0) {
         failNextBinds -= 1
         throw IllegalStateException("Simulated bind failure")
       }
-      bindCalls.add(BindCall(cameraId, lensFacing, aspectRatio, preferVideoOnFallback))
+      bindCalls.add(
+          BindCall(
+              cameraId = cameraId,
+              lensFacing = lensFacing,
+              aspectRatio = aspectRatio,
+              preferVideoOnFallback = preferVideoOnFallback,
+              streamBindingMode = streamBindingMode,
+              stillOutputFormat = stillOutputFormat,
+              targetStillSize = targetStillSize,
+          ),
+      )
       val resolvedId = cameraId ?: if (lensFacing == "FRONT") "1" else "0"
       val zoomRange =
           when (resolvedId) {
             "0" -> FloatRangeInfo(0.6f, 10.0f)
             else -> FloatRangeInfo(1.0f, 8.0f)
           }
-      val hasImage = canBindSimultaneously || !preferVideoOnFallback
-      val hasVideo = canBindSimultaneously || preferVideoOnFallback
+      val hasImage =
+          when (streamBindingMode) {
+            StreamBindingMode.STILL_FULL_RES -> true
+            StreamBindingMode.VIDEO_ONLY -> false
+            StreamBindingMode.PHOTO_AND_VIDEO -> canBindSimultaneously || !preferVideoOnFallback
+          }
+      val hasVideo =
+          when (streamBindingMode) {
+            StreamBindingMode.STILL_FULL_RES -> false
+            StreamBindingMode.VIDEO_ONLY -> true
+            StreamBindingMode.PHOTO_AND_VIDEO -> canBindSimultaneously || preferVideoOnFallback
+          }
       val session =
           FakeBoundSession(
               resolvedCameraId = resolvedId,
@@ -1084,6 +1369,7 @@ class CameraSessionManagerTest {
               hasFlash = resolvedId != "1",
               hasBoundImageCapture = hasImage,
               hasBoundVideoCapture = hasVideo,
+              boundOutputFormat = stillOutputFormat,
           )
       activeSessions.add(session)
       return session
@@ -1139,7 +1425,31 @@ class CameraSessionManagerTest {
             supportsBurstCapture = true,
             supportsTenBitDynamicRange = true,
             supportsUltraHighResolution = false,
-            streamCapabilities = emptyList(),
+            streamCapabilities =
+                listOf(
+                    FormatStreamCapabilities(
+                        formatCode = ImageFormat.JPEG,
+                        formatName = "JPEG",
+                        outputCount = 3,
+                        maxResolution = SizeInfo(4080, 3060, 12.48),
+                        minResolution = SizeInfo(1920, 1080, 2.07),
+                        highResolutionCount = 0,
+                        maxHighResolution = null,
+                        sampleResolutions =
+                            listOf(
+                                SizeInfo(4080, 3060, 12.48),
+                                SizeInfo(3840, 2160, 8.29),
+                                SizeInfo(1920, 1440, 2.76),
+                            ),
+                        resolutions =
+                            listOf(
+                                SizeInfo(4080, 3060, 12.48),
+                                SizeInfo(3840, 2160, 8.29),
+                                SizeInfo(1920, 1440, 2.76),
+                                SizeInfo(1920, 1080, 2.07),
+                            ),
+                    ),
+                ),
             maxResolutionStreamCapabilities = emptyList(),
             manualSensor =
                 ManualSensorCapabilities(
@@ -1167,6 +1477,10 @@ class CameraSessionManagerTest {
                 ),
             cameraXExtensions = listOf(CameraExtensionStatus("NIGHT", 4, true)),
             hasFlashUnit = hasFlash,
+            supportedStillFormats =
+                if (supportsHeif) listOf("JPEG", "RAW_SENSOR", "HEIC")
+                else listOf("JPEG", "RAW_SENSOR"),
+            supportsHeif = supportsHeif,
         )
   }
 
@@ -1176,7 +1490,11 @@ class CameraSessionManagerTest {
       var hasFlash: Boolean = true,
       override val hasBoundImageCapture: Boolean = true,
       override val hasBoundVideoCapture: Boolean = true,
+      override val boundOutputFormat: StillCaptureFormat = StillCaptureFormat.JPEG,
   ) : BoundCameraSession {
+    var rawCaptureCount = 0
+    var rawJpegCaptureCount = 0
+    var lastRawDescription: String? = null
     var observerAttachCount = 0
     var observerDetachCount = 0
     var focusMeteringSupported = true
@@ -1337,6 +1655,61 @@ class CameraSessionManagerTest {
       )
     }
 
+    override fun supportsRawOutput(): Boolean = true
+
+    override fun supportsSimultaneousRawJpeg(): Boolean = true
+
+    override suspend fun captureRawToFile(
+        outputFile: File,
+        rotationDegrees: Int,
+        description: String?,
+        onShutter: (() -> Unit)?,
+    ): SmokeCaptureResult {
+      if (!hasBoundImageCapture) {
+        throw CameraSessionException("ImageCapture is not bound for the active session.")
+      }
+      rawCaptureCount += 1
+      lastRawDescription = description
+      outputFile.parentFile?.mkdirs()
+      outputFile.writeBytes(byteArrayOf(0x49, 0x49, 0x2A, 0x00, 0x08, 0x00))
+      onShutter?.invoke()
+      return SmokeCaptureResult(
+          filePath = outputFile.absolutePath,
+          fileSizeBytes = 24_000_000L,
+          width = 4080,
+          height = 3060,
+          captureDurationMs = 95L,
+          cameraId = resolvedCameraId ?: "0",
+      )
+    }
+
+    override suspend fun captureRawAndJpegToFiles(
+        rawOutputFile: File,
+        jpegOutputFile: File,
+        onShutter: (() -> Unit)?,
+    ): RawJpegCaptureFilesResult {
+      if (!hasBoundImageCapture) {
+        throw CameraSessionException("ImageCapture is not bound for the active session.")
+      }
+      rawJpegCaptureCount += 1
+      rawOutputFile.parentFile?.mkdirs()
+      rawOutputFile.writeBytes(byteArrayOf(0x49, 0x49, 0x2A, 0x00, 0x08, 0x00))
+      jpegOutputFile.writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+      onShutter?.invoke()
+      return RawJpegCaptureFilesResult(
+          rawFilePath = rawOutputFile.absolutePath,
+          rawFileSizeBytes = 24_000_000L,
+          rawWidth = 4080,
+          rawHeight = 3060,
+          jpegFilePath = jpegOutputFile.absolutePath,
+          jpegFileSizeBytes = 2048L,
+          jpegWidth = 4080,
+          jpegHeight = 3060,
+          captureDurationMs = 110L,
+          cameraId = resolvedCameraId ?: "0",
+      )
+    }
+
     override fun startVideoRecording(
         outputFile: File,
         withAudioEnabled: Boolean,
@@ -1370,21 +1743,26 @@ class CameraSessionManagerTest {
   private class FakeMediaRepository : MediaRepository {
     val savedRequests = mutableListOf<PhotoSaveRequest>()
     val savedVideoRequests = mutableListOf<VideoSaveRequest>()
+    val savedPairs = mutableListOf<Pair<PhotoSaveRequest, PhotoSaveRequest>>()
+    private val seq = AtomicInteger(100)
 
     override suspend fun saveCapturedPhoto(request: PhotoSaveRequest): SavedPhotoMedia {
       savedRequests.add(request)
+      val id = seq.incrementAndGet()
+      val name = request.displayName ?: "SHT_${id}.jpg"
       return SavedPhotoMedia(
-          mediaUri = "content://media/external/images/media/101",
-          displayName = "SHT_101.jpg",
+          mediaUri = "content://media/external/images/media/$id",
+          displayName = name,
           relativePath = request.relativePath,
           mimeType = request.mimeType,
           fileSizeBytes = request.sourceFile.length().coerceAtLeast(1024L),
           width = request.width,
           height = request.height,
           capturedAtMs = request.capturedAtMs,
-          thumbnailUri = "file:///cache/thumbnails/SHT_101_thumb.jpg",
-          thumbnailWidth = 360,
-          thumbnailHeight = 360,
+          thumbnailUri =
+              if (request.generateThumbnail) "file:///cache/thumbnails/SHT_${id}_thumb.jpg" else null,
+          thumbnailWidth = if (request.generateThumbnail) 360 else 0,
+          thumbnailHeight = if (request.generateThumbnail) 360 else 0,
           exif =
               PreservedExifMetadata(
                   orientation = request.fallbackExif?.orientation ?: 1,
@@ -1399,7 +1777,16 @@ class CameraSessionManagerTest {
                   lensModel = request.fallbackExif?.lensModel,
                   software = "Shutterly",
               ),
+          captureGroupId = request.captureGroupId,
       )
+    }
+
+    override suspend fun savePhotoPair(
+        primaryRequest: PhotoSaveRequest,
+        rawRequest: PhotoSaveRequest,
+    ): Pair<SavedPhotoMedia, SavedPhotoMedia> {
+      savedPairs.add(primaryRequest to rawRequest)
+      return super.savePhotoPair(primaryRequest, rawRequest)
     }
 
     override suspend fun saveRecordedVideo(request: VideoSaveRequest): SavedVideoMedia {
@@ -1445,5 +1832,38 @@ class CameraSessionManagerTest {
         )
       }
     }
+  }
+
+  private class FakeHeifStillEncoder : HeifStillEncoder {
+    var encodeCount = 0
+
+    override fun encodeJpegToHeif(
+        sourceJpegFile: File,
+        targetHeifFile: File,
+        quality: Int,
+    ): HeifEncodeResult {
+      encodeCount += 1
+      targetHeifFile.parentFile?.mkdirs()
+      targetHeifFile.writeBytes(byteArrayOf(0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70))
+      return HeifEncodeResult(
+          file = targetHeifFile,
+          width = 4080,
+          height = 3060,
+          fileSizeBytes = targetHeifFile.length(),
+      )
+    }
+  }
+
+  private class GatedBurstMediaRepository : MediaRepository {
+    var nextGate: CompletableDeferred<Unit>? = null
+    private val delegate = FakeMediaRepository()
+
+    override suspend fun saveCapturedPhoto(request: PhotoSaveRequest): SavedPhotoMedia {
+      nextGate?.await()
+      return delegate.saveCapturedPhoto(request)
+    }
+
+    override suspend fun saveRecordedVideo(request: VideoSaveRequest): SavedVideoMedia =
+        delegate.saveRecordedVideo(request)
   }
 }
