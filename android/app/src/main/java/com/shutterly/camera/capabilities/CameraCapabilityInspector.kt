@@ -10,6 +10,7 @@ import android.hardware.camera2.params.DynamicRangeProfiles
 import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.os.Build
 import android.util.Range
@@ -439,6 +440,39 @@ class AndroidVideoCodecProber : VideoCodecProber {
   }
 }
 
+/** HEIC/HEIF platform still image encoder capabilities discovered on the device. */
+data class HeifCapabilityProbeResult(
+    val supportsHeifEncoding: Boolean = false,
+    val encoderName: String? = null,
+)
+
+interface HeifCodecProber {
+  fun probe(sdkInt: Int): HeifCapabilityProbeResult
+}
+
+class AndroidHeifCodecProber : HeifCodecProber {
+  override fun probe(sdkInt: Int): HeifCapabilityProbeResult {
+    if (sdkInt < Build.VERSION_CODES.P) {
+      return HeifCapabilityProbeResult(supportsHeifEncoding = false)
+    }
+    return try {
+      val codecInfos = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos ?: return HeifCapabilityProbeResult()
+      for (info in codecInfos) {
+        if (!info.isEncoder) continue
+        if (info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_IMAGE_ANDROID_HEIC, ignoreCase = true) }) {
+          return HeifCapabilityProbeResult(
+              supportsHeifEncoding = true,
+              encoderName = info.name,
+          )
+        }
+      }
+      HeifCapabilityProbeResult(supportsHeifEncoding = false)
+    } catch (_: Throwable) {
+      HeifCapabilityProbeResult(supportsHeifEncoding = false)
+    }
+  }
+}
+
 /** CameraX video capabilities discovered per listed camera ID. */
 data class CameraXVideoProbeInfo(
     val supportedQualities: List<String> = emptyList(),
@@ -590,6 +624,7 @@ class CameraCapabilityInspector(
     private val characteristicsSource: CameraCharacteristicsSource,
     private val extensionProber: CameraXExtensionProber? = null,
     private val videoCodecProber: VideoCodecProber = AndroidVideoCodecProber(),
+    private val heifCodecProber: HeifCodecProber = AndroidHeifCodecProber(),
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val sdkIntProvider: () -> Int = { Build.VERSION.SDK_INT },
     private val manufacturerProvider: () -> String = { Build.MANUFACTURER.orEmpty() },
@@ -635,6 +670,7 @@ class CameraCapabilityInspector(
 
     val extensionProbe = extensionProber?.probe()
     val codecProbe = videoCodecProber.probe()
+    val heifProbe = heifCodecProber.probe(sdkInt)
 
     val initialCameras =
         allIds.map { cameraId ->
@@ -661,6 +697,7 @@ class CameraCapabilityInspector(
                 extensions = extensions,
                 cameraXVideo = cameraXVideo,
                 codecProbe = codecProbe,
+                heifProbe = heifProbe,
             )
           }
         }
@@ -709,6 +746,7 @@ class CameraCapabilityInspector(
       extensions: List<CameraExtensionStatus>,
       cameraXVideo: CameraXVideoProbeInfo?,
       codecProbe: VideoCodecProbeResult,
+      heifProbe: HeifCapabilityProbeResult,
   ): CameraDeviceCapability {
     val capabilitiesRaw = reader.availableCapabilities()
     val capabilityNames = capabilitiesRaw.map(::capabilityName).distinct()
@@ -736,11 +774,20 @@ class CameraCapabilityInspector(
         } else {
           false
         }
-    val supportedStillFormats =
+    val rawStillFormats =
         streamCapabilities
             .map { it.formatName }
             .filter { STILL_FORMAT_NAMES.contains(it) }
             .distinct()
+    val canCaptureJpeg = rawStillFormats.contains("JPEG")
+    val supportsHeif =
+        rawStillFormats.contains("HEIC") || (heifProbe.supportsHeifEncoding && canCaptureJpeg)
+    val supportedStillFormats =
+        if (supportsHeif && !rawStillFormats.contains("HEIC")) {
+          rawStillFormats + "HEIC"
+        } else {
+          rawStillFormats
+        }
 
     val videoResolutions = reader.videoOutputResolutions()
     val highSpeedFps = reader.highSpeedVideoFpsRanges()
@@ -832,6 +879,7 @@ class CameraCapabilityInspector(
         cameraXExtensions = extensions,
         hasFlashUnit = hasFlashUnit,
         supportedStillFormats = supportedStillFormats,
+        supportsHeif = supportsHeif,
         videoCapabilities = videoSummary,
     )
   }

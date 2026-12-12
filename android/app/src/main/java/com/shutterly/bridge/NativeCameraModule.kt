@@ -10,6 +10,8 @@ import com.facebook.react.bridge.WritableMap
 import com.facebook.react.module.annotations.ReactModule
 import com.shutterly.bridge.camera.CameraCapabilityMapper
 import com.shutterly.bridge.generated.NativeCameraSpec
+import com.shutterly.camera.BurstCaptureEvent
+import com.shutterly.camera.BurstCaptureOptions
 import com.shutterly.camera.CameraFlashMode
 import com.shutterly.camera.CameraPermissionException
 import com.shutterly.camera.CameraSessionEventListener
@@ -27,9 +29,12 @@ import com.shutterly.camera.ProTelemetryEvent
 import com.shutterly.camera.RggbGains
 import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.StartVideoRecordingOptions
+import com.shutterly.camera.StillCaptureConfigPatch
+import com.shutterly.camera.StillCaptureFormat
 import com.shutterly.camera.VideoRecordingEvent
 import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
+import com.shutterly.camera.capabilities.SizeInfo
 import com.shutterly.media.CameraPreferencesPatch
 import com.shutterly.media.CameraPreferencesRepository
 import com.shutterly.media.DataStoreCameraPreferencesRepository
@@ -56,6 +61,8 @@ interface CameraBridgeEventSink {
   fun emitDeviceOrientationChanged(payload: WritableMap) {}
 
   fun emitProTelemetryChanged(payload: WritableMap) {}
+
+  fun emitBurstCaptureEvent(payload: WritableMap) {}
 }
 
 /**
@@ -150,6 +157,17 @@ class NativeCameraModule(
               eventSink.emitProTelemetryChanged(payload)
             } else {
               emitOnProTelemetryChanged(payload)
+            }
+          }
+        }
+
+        override fun onBurstCaptureEvent(event: BurstCaptureEvent) {
+          emitSafe("onBurstCaptureEvent") {
+            val payload = mapper.toWritableMap(event)
+            if (eventSink != null) {
+              eventSink.emitBurstCaptureEvent(payload)
+            } else {
+              emitOnBurstCaptureEvent(payload)
             }
           }
         }
@@ -536,6 +554,75 @@ class NativeCameraModule(
     }
   }
 
+  override fun getStillCaptureConfig(promise: Promise) {
+    try {
+      promise.resolve(mapper.toWritableMap(sessionManager.getStillCaptureConfig()))
+    } catch (t: Throwable) {
+      promise.reject(ERROR_CONTROL_FAILED, "Failed to read still capture configuration", t)
+    }
+  }
+
+  override fun setStillCaptureConfig(patch: ReadableMap, promise: Promise) {
+    val parsedPatch =
+        try {
+          parseStillCaptureConfigPatch(patch)
+        } catch (e: IllegalArgumentException) {
+          promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+          return
+        }
+    scope.launch {
+      try {
+        val config = sessionManager.setStillCaptureConfig(parsedPatch)
+        promise.resolve(mapper.toWritableMap(config))
+      } catch (e: IllegalArgumentException) {
+        promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+      } catch (t: Throwable) {
+        promise.reject(ERROR_CONTROL_FAILED, "Failed to update still capture configuration", t)
+      }
+    }
+  }
+
+  override fun startBurstCapture(options: ReadableMap, promise: Promise) {
+    val parsedOptions =
+        try {
+          parseBurstCaptureOptions(options)
+        } catch (e: IllegalArgumentException) {
+          promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+          return
+        }
+    scope.launch {
+      try {
+        val status = sessionManager.startBurstCapture(parsedOptions)
+        promise.resolve(mapper.toWritableMap(status))
+      } catch (e: CameraPermissionException) {
+        promise.reject(ERROR_PERMISSION_DENIED, e.message, e)
+      } catch (e: IllegalArgumentException) {
+        promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+      } catch (t: Throwable) {
+        promise.reject(ERROR_CAPTURE_FAILED, "Failed to start burst capture", t)
+      }
+    }
+  }
+
+  override fun stopBurstCapture(promise: Promise) {
+    scope.launch {
+      try {
+        val result = sessionManager.stopBurstCapture()
+        promise.resolve(mapper.toWritableMap(result))
+      } catch (t: Throwable) {
+        promise.reject(ERROR_CAPTURE_FAILED, "Failed to stop burst capture", t)
+      }
+    }
+  }
+
+  override fun getBurstCaptureStatus(promise: Promise) {
+    try {
+      promise.resolve(mapper.toWritableMap(sessionManager.getBurstCaptureStatus()))
+    } catch (t: Throwable) {
+      promise.reject(ERROR_CAPTURE_FAILED, "Failed to read burst capture status", t)
+    }
+  }
+
   private fun parseCaptureOptions(options: ReadableMap): CapturePhotoOptions {
     val aspectRatio =
         readOptionalString(options, "aspectRatio")?.let { raw ->
@@ -550,11 +637,86 @@ class NativeCameraModule(
           require(raw.isFinite()) { "rotationDegrees must be a finite number." }
           raw.roundToInt()
         }
+    val format = readOptionalString(options, "format")?.let(StillCaptureFormat::fromString)
+    val targetResolution = readOptionalMap(options, "targetResolution")?.let(::parseSizeInfo)
     return CapturePhotoOptions(
         aspectRatio = aspectRatio,
         flashMode = flashMode,
         rotationDegrees = rotationDegrees,
+        format = format,
+        targetResolution = targetResolution,
     )
+  }
+
+  private fun parseStillCaptureConfigPatch(patch: ReadableMap): StillCaptureConfigPatch {
+    val format = readOptionalString(patch, "format")?.let(StillCaptureFormat::fromString)
+    val proPhotoMode = readOptionalBoolean(patch, "proPhotoMode")
+    val fullResolution = readOptionalBoolean(patch, "fullResolution")
+    val targetResolution = readOptionalMap(patch, "targetResolution")?.let(::parseSizeInfo)
+    val clearTargetResolution = readOptionalBoolean(patch, "clearTargetResolution") ?: false
+    val aspectRatio =
+        readOptionalString(patch, "aspectRatio")?.let { raw ->
+          normalizeSupportedAspectRatio(raw)
+              ?: throw IllegalArgumentException(
+                  "Unsupported aspect ratio '$raw'. Expected one of: 4:3, 16:9, 1:1, full.",
+              )
+        }
+    return StillCaptureConfigPatch(
+        format = format,
+        proPhotoMode = proPhotoMode,
+        fullResolution = fullResolution,
+        targetResolution = targetResolution,
+        clearTargetResolution = clearTargetResolution,
+        aspectRatio = aspectRatio,
+    )
+  }
+
+  private fun parseBurstCaptureOptions(options: ReadableMap): BurstCaptureOptions {
+    val aspectRatio =
+        readOptionalString(options, "aspectRatio")?.let { raw ->
+          normalizeSupportedAspectRatio(raw)
+              ?: throw IllegalArgumentException(
+                  "Unsupported aspect ratio '$raw'. Expected one of: 4:3, 16:9, 1:1, full.",
+              )
+        }
+    val flashMode = readOptionalString(options, "flashMode")?.let(CameraFlashMode::fromString)
+    val rotationDegrees =
+        readOptionalNumber(options, "rotationDegrees")?.let { raw ->
+          require(raw.isFinite()) { "rotationDegrees must be a finite number." }
+          raw.roundToInt()
+        }
+    val maxFrames =
+        readOptionalNumber(options, "maxFrames")?.let { raw ->
+          require(raw.isFinite() && raw >= 1.0) { "maxFrames must be at least 1." }
+          raw.roundToInt()
+        } ?: BurstCaptureOptions.DEFAULT_MAX_FRAMES
+    val format = readOptionalString(options, "format")?.let(StillCaptureFormat::fromString)
+    val targetResolution = readOptionalMap(options, "targetResolution")?.let(::parseSizeInfo)
+    return BurstCaptureOptions(
+        aspectRatio = aspectRatio,
+        flashMode = flashMode,
+        rotationDegrees = rotationDegrees,
+        maxFrames = maxFrames,
+        format = format,
+        targetResolution = targetResolution,
+    )
+  }
+
+  private fun parseSizeInfo(map: ReadableMap): SizeInfo {
+    val width =
+        readOptionalNumber(map, "width")?.let { raw ->
+          require(raw.isFinite() && raw > 0.0) { "targetResolution.width must be positive." }
+          raw.roundToInt()
+        } ?: throw IllegalArgumentException("targetResolution.width is required.")
+    val height =
+        readOptionalNumber(map, "height")?.let { raw ->
+          require(raw.isFinite() && raw > 0.0) { "targetResolution.height must be positive." }
+          raw.roundToInt()
+        } ?: throw IllegalArgumentException("targetResolution.height is required.")
+    val mp =
+        readOptionalNumber(map, "megapixels")
+            ?: (((width.toDouble() * height.toDouble()) / 1_000_000.0 * 100.0).roundToInt() / 100.0)
+    return SizeInfo(width = width, height = height, megapixels = mp)
   }
 
   private fun parseStartVideoOptions(options: ReadableMap): StartVideoRecordingOptions {

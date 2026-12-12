@@ -2,8 +2,10 @@ package com.shutterly.media
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
+import android.os.Build
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileOutputStream
@@ -57,12 +59,21 @@ internal object AndroidThumbnailBitmapProcessor : ThumbnailBitmapProcessor {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(sourceFile.absolutePath, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        return createThumbnailViaImageDecoder(sourceFile, targetFile, maxDimensionPx, jpegQuality)
+      }
       return null
     }
 
     val sampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDimensionPx)
     val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-    val decoded = BitmapFactory.decodeFile(sourceFile.absolutePath, decodeOpts) ?: return null
+    val decoded =
+        BitmapFactory.decodeFile(sourceFile.absolutePath, decodeOpts)
+            ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+              return createThumbnailViaImageDecoder(sourceFile, targetFile, maxDimensionPx, jpegQuality)
+            } else {
+              return null
+            }
 
     val oriented =
         try {
@@ -124,6 +135,41 @@ internal object AndroidThumbnailBitmapProcessor : ThumbnailBitmapProcessor {
       return bitmap
     }
     return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+  }
+
+  private fun createThumbnailViaImageDecoder(
+      sourceFile: File,
+      targetFile: File,
+      maxDimensionPx: Int,
+      jpegQuality: Int,
+  ): Pair<Int, Int>? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+    val bitmap =
+        runCatching {
+              val source = ImageDecoder.createSource(sourceFile)
+              ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val target =
+                    FileThumbnailGenerator.computeTargetDimensions(
+                        info.size.width,
+                        info.size.height,
+                        maxDimensionPx,
+                    )
+                if (target.first > 0 && target.second > 0) {
+                  decoder.setTargetSize(target.first, target.second)
+                }
+              }
+            }
+            .getOrNull() ?: return null
+    return try {
+      targetFile.parentFile?.mkdirs()
+      FileOutputStream(targetFile).use { output ->
+        bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(50, 100), output)
+      }
+      bitmap.width to bitmap.height
+    } finally {
+      bitmap.recycle()
+    }
   }
 
   private fun computeInSampleSize(width: Int, height: Int, maxDimensionPx: Int): Int {

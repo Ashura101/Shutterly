@@ -8,6 +8,11 @@ import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.ReadableType
 import com.facebook.react.bridge.WritableMap
 import com.shutterly.bridge.camera.CameraCapabilityMapper
+import com.shutterly.camera.BurstCaptureEvent
+import com.shutterly.camera.BurstCaptureOptions
+import com.shutterly.camera.BurstCaptureResult
+import com.shutterly.camera.BurstCaptureState
+import com.shutterly.camera.BurstCaptureStatus
 import com.shutterly.camera.CameraExposureState
 import com.shutterly.camera.CameraFlashMode
 import com.shutterly.camera.CameraFlashState
@@ -31,12 +36,16 @@ import com.shutterly.camera.ProTelemetryEvent
 import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.SmokeCaptureResult
 import com.shutterly.camera.StartVideoRecordingOptions
+import com.shutterly.camera.StillCaptureConfig
+import com.shutterly.camera.StillCaptureConfigPatch
+import com.shutterly.camera.StillCaptureFormat
 import com.shutterly.camera.VideoRecordingEvent
 import com.shutterly.camera.VideoRecordingResult
 import com.shutterly.camera.VideoRecordingStatus
 import com.shutterly.camera.CameraVideoRecordingState
 import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
+import com.shutterly.camera.capabilities.SizeInfo
 import com.shutterly.media.CameraPreferences
 import com.shutterly.media.CameraPreferencesPatch
 import com.shutterly.media.CameraPreferencesRepository
@@ -708,6 +717,137 @@ class NativeCameraModuleTest {
         module.invalidate()
       }
 
+  @Test
+  fun `still capture config and burst commands delegate, validate, and emit onBurstCaptureEvent`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val reactContext = mockk<ReactApplicationContext>(relaxed = true)
+        val sessionManager = mockk<CameraSessionManager>()
+        val listenerSlot = slot<CameraSessionEventListener>()
+        every { sessionManager.addEventListener(capture(listenerSlot)) } returns {}
+
+        val mapper = mockk<CameraCapabilityMapper>()
+        val eventSink = mockk<CameraBridgeEventSink>(relaxed = true)
+        val promise = mockk<Promise>(relaxed = true)
+
+        val stillCfg =
+            StillCaptureConfig(
+                format = StillCaptureFormat.JPEG_RAW,
+                proPhotoMode = true,
+                targetResolution = SizeInfo(4080, 3060, 12.48),
+                aspectRatio = "4:3",
+            )
+        val burstStatus =
+            BurstCaptureStatus(
+                burstId = "burst_1",
+                state = BurstCaptureState.CAPTURING,
+                cameraId = "0",
+                lensFacing = "BACK",
+                captureFormat = StillCaptureFormat.JPEG,
+                isActive = true,
+                framesCaptured = 3,
+                framesSaved = 2,
+                maxFrames = 10,
+            )
+        val burstResult =
+            BurstCaptureResult(
+                burstId = "burst_1",
+                state = BurstCaptureState.COMPLETED,
+                cameraId = "0",
+                lensFacing = "BACK",
+                captureFormat = StillCaptureFormat.JPEG,
+                framesRequested = 10,
+                framesCaptured = 10,
+                framesSaved = 10,
+                failedFrames = 0,
+                durationMs = 950L,
+                items = emptyList(),
+            )
+        val burstEvent =
+            BurstCaptureEvent(
+                burstId = "burst_1",
+                state = BurstCaptureState.CAPTURING,
+                cameraId = "0",
+                lensFacing = "BACK",
+                captureFormat = StillCaptureFormat.JPEG,
+                isActive = true,
+                framesCaptured = 3,
+                framesSaved = 2,
+                failedFrames = 0,
+                inFlightCaptures = 1,
+                inFlightSaves = 1,
+                maxFrames = 10,
+                timestampMs = 555L,
+            )
+
+        val cfgMap = mockk<WritableMap>()
+        val statusMap = mockk<WritableMap>()
+        val resultMap = mockk<WritableMap>()
+        val eventMap = mockk<WritableMap>()
+
+        every { sessionManager.getStillCaptureConfig() } returns stillCfg
+        coEvery {
+          sessionManager.setStillCaptureConfig(
+              StillCaptureConfigPatch(
+                  format = StillCaptureFormat.JPEG_RAW,
+                  proPhotoMode = true,
+                  targetResolution = SizeInfo(4080, 3060, 12.48),
+              ),
+          )
+        } returns stillCfg
+        coEvery {
+          sessionManager.startBurstCapture(
+              BurstCaptureOptions(maxFrames = 10, format = StillCaptureFormat.JPEG),
+          )
+        } returns burstStatus
+        coEvery { sessionManager.stopBurstCapture() } returns burstResult
+        every { sessionManager.getBurstCaptureStatus() } returns burstStatus
+        every { mapper.toWritableMap(stillCfg) } returns cfgMap
+        every { mapper.toWritableMap(burstStatus) } returns statusMap
+        every { mapper.toWritableMap(burstResult) } returns resultMap
+        every { mapper.toWritableMap(burstEvent) } returns eventMap
+
+        val module =
+            NativeCameraModule(
+                reactContext = reactContext,
+                sessionManager = sessionManager,
+                mapper = mapper,
+                dispatcher = dispatcher,
+                eventSink = eventSink,
+                preferencesRepository = createPreferencesRepoMock(),
+            )
+
+        val resMap = mockReadableMap(numbers = mapOf("width" to 4080.0, "height" to 3060.0))
+        module.getStillCaptureConfig(promise)
+        module.setStillCaptureConfig(
+            mockReadableMap(
+                strings = mapOf("format" to "JPEG_RAW"),
+                booleans = mapOf("proPhotoMode" to true),
+                maps = mapOf("targetResolution" to resMap),
+            ),
+            promise,
+        )
+        module.startBurstCapture(
+            mockReadableMap(strings = mapOf("format" to "JPEG"), numbers = mapOf("maxFrames" to 10.0)),
+            promise,
+        )
+        module.getBurstCaptureStatus(promise)
+        module.stopBurstCapture(promise)
+        module.setStillCaptureConfig(mockReadableMap(strings = mapOf("format" to "BMP")), promise)
+        module.startBurstCapture(mockReadableMap(numbers = mapOf("maxFrames" to 0.0)), promise)
+        listenerSlot.captured.onBurstCaptureEvent(burstEvent)
+        advanceUntilIdle()
+
+        verify(exactly = 2) { promise.resolve(cfgMap) }
+        verify(exactly = 2) { promise.resolve(statusMap) }
+        verify(exactly = 1) { promise.resolve(resultMap) }
+        verify(exactly = 2) {
+          promise.reject(NativeCameraModule.ERROR_INVALID_ARGUMENT, any<String>(), any<Throwable>())
+        }
+        verify(exactly = 1) { eventSink.emitBurstCaptureEvent(eventMap) }
+        module.invalidate()
+      }
+
   private fun createSessionManagerMock(): CameraSessionManager {
     val sessionManager = mockk<CameraSessionManager>()
     every { sessionManager.addEventListener(any()) } returns {}
@@ -721,11 +861,15 @@ class NativeCameraModuleTest {
       strings: Map<String, String> = emptyMap(),
       numbers: Map<String, Double> = emptyMap(),
       booleans: Map<String, Boolean> = emptyMap(),
+      maps: Map<String, ReadableMap> = emptyMap(),
   ): ReadableMap {
     val map = mockk<ReadableMap>()
     every { map.hasKey(any()) } answers {
       val key = firstArg<String>()
-      strings.containsKey(key) || numbers.containsKey(key) || booleans.containsKey(key)
+      strings.containsKey(key) ||
+          numbers.containsKey(key) ||
+          booleans.containsKey(key) ||
+          maps.containsKey(key)
     }
     every { map.isNull(any()) } returns false
     every { map.getType(any()) } answers {
@@ -733,12 +877,14 @@ class NativeCameraModuleTest {
         in strings -> ReadableType.String
         in numbers -> ReadableType.Number
         in booleans -> ReadableType.Boolean
+        in maps -> ReadableType.Map
         else -> ReadableType.Null
       }
     }
     every { map.getString(any()) } answers { strings[firstArg()] }
     every { map.getDouble(any()) } answers { numbers.getValue(firstArg()) }
     every { map.getBoolean(any()) } answers { booleans.getValue(firstArg()) }
+    every { map.getMap(any()) } answers { maps[firstArg()] }
     return map
   }
 }

@@ -417,6 +417,124 @@ class MediaStoreMediaRepositoryTest {
         assertTrue(File(thumbsDir, "SHT_V2_thumb.jpg").exists())
       }
 
+  @Test
+  fun `savePhotoPair persists JPEG and DNG with shared groupId and rolls back JPEG when DNG fails`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val jpegFile = tempFolder.newFile("pair.jpg")
+        val dngFile = tempFolder.newFile("pair.dng")
+        jpegFile.writeBytes(ExifMetadataPreserverTest.MINIMAL_JPEG_BYTES)
+        dngFile.writeBytes(byteArrayOf(0x49, 0x49, 0x2A, 0x00, 0x08, 0x00))
+
+        val contentResolver = mockk<ContentResolver>()
+        val collectionUri = mockk<Uri>()
+        val jpegUri = mockk<Uri>()
+        val dngUri = mockk<Uri>()
+        every { jpegUri.toString() } returns "content://media/external/images/media/101"
+        every { dngUri.toString() } returns "content://media/external/images/media/102"
+
+        val putCalls = mutableListOf<Map<String, Any?>>()
+        every { contentResolver.insert(collectionUri, any()) } returnsMany listOf(jpegUri, dngUri)
+        every { contentResolver.openOutputStream(jpegUri) } returns ByteArrayOutputStream()
+        every { contentResolver.openOutputStream(dngUri) } returns ByteArrayOutputStream()
+        every { contentResolver.update(any(), any(), null, null) } returns 1
+        every { contentResolver.delete(any(), null, null) } returns 1
+
+        val exifFactory = ExifMetadataPreserverTest.FakeExifDocumentFactory()
+        val repository =
+            MediaStoreMediaRepository(
+                contentResolver = contentResolver,
+                exifPreserver =
+                    ExifMetadataPreserver(
+                        timeZone = TimeZone.getTimeZone("UTC"),
+                        documentFactory = exifFactory,
+                    ),
+                thumbnailGenerator =
+                    object : ThumbnailGenerator {
+                      override suspend fun generateJpegThumbnail(
+                          sourceFile: File,
+                          displayName: String,
+                          orientation: Int,
+                      ): ThumbnailResult =
+                          ThumbnailResult(
+                              uri = "file:///cache/thumbnails/${displayName}_thumb.jpg",
+                              width = 360,
+                              height = 270,
+                              fileSizeBytes = 100L,
+                          )
+                    },
+                sdkInt = Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
+                ioDispatcher = dispatcher,
+                collectionUri = collectionUri,
+                dimensionsReader = ImageDimensionsReader { 4080 to 3060 },
+                contentValuesFactory = {
+                  val map = linkedMapOf<String, Any?>()
+                  putCalls.add(map)
+                  mockContentValues(map)
+                },
+                uriParser = { raw ->
+                  when (raw) {
+                    jpegUri.toString() -> jpegUri
+                    dngUri.toString() -> dngUri
+                    else -> null
+                  }
+                },
+            )
+
+        val (savedJpeg, savedDng) =
+            repository.savePhotoPair(
+                primaryRequest =
+                    PhotoSaveRequest(
+                        sourceFile = jpegFile,
+                        displayName = "SHT_PAIR.jpg",
+                        mimeType = PhotoSaveRequest.MIME_TYPE_JPEG,
+                        width = 4080,
+                        height = 3060,
+                        generateThumbnail = true,
+                        captureGroupId = "group_1",
+                    ),
+                rawRequest =
+                    PhotoSaveRequest(
+                        sourceFile = dngFile,
+                        displayName = "SHT_PAIR.dng",
+                        mimeType = PhotoSaveRequest.MIME_TYPE_DNG,
+                        width = 4080,
+                        height = 3060,
+                        generateThumbnail = false,
+                        captureGroupId = "group_1",
+                    ),
+            )
+
+        assertEquals("group_1", savedJpeg.captureGroupId)
+        assertEquals("group_1", savedDng.captureGroupId)
+        assertNotNull(savedJpeg.thumbnailUri)
+        assertEquals(null, savedDng.thumbnailUri)
+        assertEquals(PhotoSaveRequest.MIME_TYPE_DNG, savedDng.mimeType)
+        assertEquals(0, exifFactory.open(dngFile).savedCount)
+
+        // Verify rollback when DNG write fails
+        every { contentResolver.insert(collectionUri, any()) } returnsMany listOf(jpegUri, dngUri)
+        every { contentResolver.openOutputStream(jpegUri) } returns ByteArrayOutputStream()
+        every { contentResolver.openOutputStream(dngUri) } returns null
+
+        var pairFailure: Throwable? = null
+        try {
+          repository.savePhotoPair(
+              primaryRequest = PhotoSaveRequest(sourceFile = jpegFile, displayName = "FAIL.jpg"),
+              rawRequest =
+                  PhotoSaveRequest(
+                      sourceFile = dngFile,
+                      displayName = "FAIL.dng",
+                      mimeType = PhotoSaveRequest.MIME_TYPE_DNG,
+                  ),
+          )
+        } catch (t: Throwable) {
+          pairFailure = t
+        }
+        assertNotNull(pairFailure)
+        verify(atLeast = 1) { contentResolver.delete(jpegUri, null, null) }
+      }
+
   private fun mockContentValues(backingMap: MutableMap<String, Any?>): ContentValues {
     val cv = mockk<ContentValues>(relaxed = true)
     every { cv.put(any<String>(), any<String>()) } answers {

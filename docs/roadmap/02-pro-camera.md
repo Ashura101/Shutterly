@@ -36,12 +36,12 @@ Extend the Milestone 1 camera engine (`com.shutterly.camera`), storage layer (`c
 - [x] Add Kotlin and TypeScript unit tests for manual parameter clamping, fixed-focus/unsupported control guards, AE/AF lock state machine, and bridge payload mapping
 
 ### Phase B — Full-Res Still, RAW/DNG, JPEG+RAW, HEIF & Burst Capture (`com.shutterly.camera`, `com.shutterly.media`)
-- [ ] Update `CameraSessionManager` stream binding policy so Pro Photo / RAW / Full-Res modes unbind `VideoCapture` and bind high-resolution `ImageCapture` / RAW streams (`4080×3060` on S25 `cameraId=0`)
-- [ ] Implement Camera2 `RAW_SENSOR` capture + `DngCreator` pipeline inside `com.shutterly.camera` / `com.shutterly.media` (embedding `CameraCharacteristics`, `CaptureResult`, orientation, timestamp, and lens metadata) saving valid `.dng` files to `MediaStore.Images` (`Pictures/Shutterly`)
-- [ ] Implement simultaneous `JPEG + RAW` capture mode returning paired URIs, shared capture group ID, and unified thumbnail/metadata payload
-- [ ] Implement capability-gated `HEIC`/`HEIF` capture format and user-selectable capture resolution per aspect ratio (`4:3`, `16:9`, `1:1`)
-- [ ] Implement bounded burst capture (`startBurstCapture`, `stopBurstCapture`) with in-flight frame budget, shutter progress callbacks, and non-blocking `MediaStore` persistence
-- [ ] Add unit tests for `DngCreator` metadata wiring, `JPEG+RAW` pairing, HEIF gating, resolution selection, and burst lifecycle/backpressure
+- [x] Update `CameraSessionManager` stream binding policy so Pro Photo / RAW / Full-Res modes unbind `VideoCapture` and bind high-resolution `ImageCapture` / RAW streams (`4080×3060` on S25 `cameraId=0`)
+- [x] Implement Camera2 `RAW_SENSOR` capture + `DngCreator` pipeline inside `com.shutterly.camera` / `com.shutterly.media` (embedding `CameraCharacteristics`, `CaptureResult`, orientation, timestamp, and lens metadata) saving valid `.dng` files to `MediaStore.Images` (`Pictures/Shutterly`)
+- [x] Implement simultaneous `JPEG + RAW` capture mode returning paired URIs, shared capture group ID, and unified thumbnail/metadata payload
+- [x] Implement capability-gated `HEIC`/`HEIF` capture format and user-selectable capture resolution per aspect ratio (`4:3`, `16:9`, `1:1`)
+- [x] Implement bounded burst capture (`startBurstCapture`, `stopBurstCapture`) with in-flight frame budget, shutter progress callbacks, and non-blocking `MediaStore` persistence
+- [x] Add unit tests for `DngCreator` metadata wiring, `JPEG+RAW` pairing, HEIF gating, resolution selection, and burst lifecycle/backpressure
 
 ### Phase C — Native Monitoring Tools: Histogram, Focus Peaking & Zebra Warnings (`com.shutterly.camera`, `com.shutterly.bridge`)
 - [ ] Attach a lightweight `ImageAnalysis` (`STRATEGY_KEEP_ONLY_LATEST`, `OUTPUT_IMAGE_FORMAT_YUV_420_888`) stream in `CameraSessionManager` only when monitoring tools (histogram, focus peaking, or zebras) are enabled
@@ -63,6 +63,7 @@ Extend the Milestone 1 camera engine (`com.shutterly.camera`), storage layer (`c
 - [ ] Add Jest component and `useCameraController` hook tests covering capability gating, Pro dial clamping/locks, preset apply/save, and metadata inspection
 
 ### Phase F — S25 Hardware Endurance & Acceptance Verification
+*(Living device test log: [02-pro-camera-manual-qa.md](./02-pro-camera-manual-qa.md))*
 - [ ] Run full verification gates (`npm run verify` and `cd android && ./gradlew testDebugUnitTest assembleDebug`)
 - [ ] Verify on Samsung Galaxy S25 (`SM-S931B`):
   - [ ] Manual ISO (`25–3200`), shutter speed (`1/20,000s–150ms`), manual focus (`0.0–10.0 D`), white balance, `AF-L`, and `AE-L` noticeably affect live preview and captured output

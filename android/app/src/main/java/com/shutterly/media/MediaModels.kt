@@ -42,10 +42,14 @@ data class PhotoSaveRequest(
     val width: Int = 0,
     val height: Int = 0,
     val fallbackExif: CapturedPhotoExifMetadata? = null,
+    val generateThumbnail: Boolean = true,
+    val captureGroupId: String? = null,
 ) {
   companion object {
     const val DEFAULT_PICTURES_RELATIVE_PATH = "Pictures/Shutterly"
     const val MIME_TYPE_JPEG = "image/jpeg"
+    const val MIME_TYPE_DNG = "image/x-adobe-dng"
+    const val MIME_TYPE_HEIC = "image/heic"
   }
 }
 
@@ -71,6 +75,7 @@ data class SavedPhotoMedia(
     val thumbnailWidth: Int,
     val thumbnailHeight: Int,
     val exif: PreservedExifMetadata,
+    val captureGroupId: String? = null,
 )
 
 /** Input payload for persisting a recorded MP4 video to MediaStore. */

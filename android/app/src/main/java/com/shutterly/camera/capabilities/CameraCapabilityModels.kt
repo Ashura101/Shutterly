@@ -107,6 +107,7 @@ data class CameraDeviceCapability(
     val supportsOpticalStabilization: Boolean = false,
     val oisSupportedPhysicalCameraIds: List<String> = emptyList(),
     val supportedStillFormats: List<String> = emptyList(),
+    val supportsHeif: Boolean = false,
     val videoCapabilities: VideoCapabilitiesSummary? = null,
 )
 

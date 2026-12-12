@@ -95,7 +95,15 @@ class ExifMetadataPreserver(
       capturedAtMs: Long = System.currentTimeMillis(),
       imageWidth: Int? = null,
       imageHeight: Int? = null,
+      allowWrite: Boolean = true,
   ): PreservedExifMetadata {
+    if (!allowWrite) {
+      return readAndMergeFallbackInMemory(
+          file = file,
+          fallback = fallback,
+          capturedAtMs = capturedAtMs,
+      )
+    }
     val exif = documentFactory.open(file)
     var dirty = false
 
@@ -184,6 +192,52 @@ class ExifMetadataPreserver(
 
   /** Reads normalized EXIF metadata from [file]. */
   fun readExif(file: File): PreservedExifMetadata = readExifSummary(documentFactory.open(file))
+
+  private fun readAndMergeFallbackInMemory(
+      file: File,
+      fallback: CapturedPhotoExifMetadata?,
+      capturedAtMs: Long,
+  ): PreservedExifMetadata {
+    val doc = runCatching { documentFactory.open(file) }.getOrNull()
+    val existing = doc?.let { runCatching { readExifSummary(it) }.getOrNull() }
+    val rawOrientation =
+        doc?.let {
+          runCatching {
+            it.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_UNDEFINED)
+          }.getOrDefault(ExifInterface.ORIENTATION_UNDEFINED)
+        } ?: ExifInterface.ORIENTATION_UNDEFINED
+    val orientation =
+        when {
+          rawOrientation > 0 && rawOrientation != ExifInterface.ORIENTATION_UNDEFINED ->
+              rawOrientation
+          fallback?.orientation != null && fallback.orientation > 0 -> fallback.orientation
+          else -> ExifInterface.ORIENTATION_NORMAL
+        }
+    val effectiveTimestampMs = fallback?.timestampMs ?: capturedAtMs
+    val exposureSecFallback =
+        fallback?.exposureTimeNs?.takeIf { it > 0L }?.let { it.toDouble() / 1_000_000_000.0 }
+    return PreservedExifMetadata(
+        orientation = orientation,
+        rotationDegrees = rotationDegreesFromExifOrientation(orientation),
+        dateTimeOriginal = existing?.dateTimeOriginal ?: formatExifDateTime(effectiveTimestampMs),
+        focalLengthMm =
+            existing?.focalLengthMm
+                ?: fallback?.focalLengthMm?.takeIf { it.isFinite() && it > 0f }?.toDouble(),
+        apertureFNumber =
+            existing?.apertureFNumber
+                ?: fallback?.apertureFNumber?.takeIf { it.isFinite() && it > 0f }?.toDouble(),
+        iso = existing?.iso ?: fallback?.iso?.takeIf { it > 0 },
+        exposureTimeSec = existing?.exposureTimeSec ?: exposureSecFallback,
+        make = existing?.make ?: fallback?.make?.trim()?.takeIf(String::isNotEmpty),
+        model = existing?.model ?: fallback?.model?.trim()?.takeIf(String::isNotEmpty),
+        lensModel =
+            existing?.lensModel ?: fallback?.lensModel?.trim()?.takeIf(String::isNotEmpty),
+        software =
+            existing?.software
+                ?: fallback?.software?.trim()?.takeIf(String::isNotEmpty)
+                ?: DEFAULT_SOFTWARE,
+    )
+  }
 
   private fun readExifSummary(exif: ExifDocument): PreservedExifMetadata {
     val orientation =

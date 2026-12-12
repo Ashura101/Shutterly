@@ -3,6 +3,9 @@ package com.shutterly.bridge.camera
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
+import com.shutterly.camera.BurstCaptureEvent
+import com.shutterly.camera.BurstCaptureResult
+import com.shutterly.camera.BurstCaptureStatus
 import com.shutterly.camera.CameraExposureState
 import com.shutterly.camera.CameraFlashState
 import com.shutterly.camera.CameraFocusStateResult
@@ -17,6 +20,7 @@ import com.shutterly.camera.ProTelemetryEvent
 import com.shutterly.camera.RggbGains
 import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.SmokeCaptureResult
+import com.shutterly.camera.StillCaptureConfig
 import com.shutterly.camera.VideoRecordingEvent
 import com.shutterly.camera.VideoRecordingResult
 import com.shutterly.camera.VideoRecordingStatus
@@ -84,6 +88,8 @@ class CameraCapabilityMapper(
     map.putBoolean("hasBoundImageCapture", status.hasBoundImageCapture)
     map.putBoolean("hasBoundVideoCapture", status.hasBoundVideoCapture)
     map.putString("sessionState", status.sessionState)
+    map.putString("activeCaptureFormat", status.activeCaptureFormat)
+    map.putBoolean("isFullResStillMode", status.isFullResStillMode)
     return map
   }
 
@@ -152,6 +158,8 @@ class CameraCapabilityMapper(
     map.putBoolean("hasAttachedSurface", event.hasAttachedSurface)
     map.putBoolean("hasBoundImageCapture", event.hasBoundImageCapture)
     map.putBoolean("hasBoundVideoCapture", event.hasBoundVideoCapture)
+    map.putString("activeCaptureFormat", event.activeCaptureFormat)
+    map.putBoolean("isFullResStillMode", event.isFullResStillMode)
     event.errorCode?.let { map.putString("errorCode", it) }
     event.errorMessage?.let { map.putString("errorMessage", it) }
     event.recoverable?.let { map.putBoolean("recoverable", it) }
@@ -203,6 +211,86 @@ class CameraCapabilityMapper(
     map.putString("aspectRatio", result.aspectRatio)
     map.putString("flashMode", result.flashMode.name)
     map.putMap("exif", toWritableMap(result.exif))
+    map.putString("mimeType", result.mimeType)
+    map.putString("captureFormat", result.captureFormat.name)
+    if (result.captureGroupId.isNotEmpty()) {
+      map.putString("captureGroupId", result.captureGroupId)
+    }
+    result.rawMediaUri?.let { map.putString("rawMediaUri", it) }
+    result.rawDisplayName?.let { map.putString("rawDisplayName", it) }
+    result.rawFileSizeBytes?.let { map.putDouble("rawFileSizeBytes", it.toDouble()) }
+    result.rawWidth?.let { map.putInt("rawWidth", it) }
+    result.rawHeight?.let { map.putInt("rawHeight", it) }
+    return map
+  }
+
+  fun toWritableMap(config: StillCaptureConfig): WritableMap {
+    val map = mapFactory()
+    map.putString("format", config.format.name)
+    map.putBoolean("proPhotoMode", config.proPhotoMode)
+    map.putBoolean("fullResolution", config.fullResolution)
+    config.targetResolution?.let { map.putMap("targetResolution", toWritableMap(it)) }
+    map.putString("aspectRatio", config.aspectRatio)
+    map.putBoolean("requiresFullResStillBinding", config.requiresFullResStillBinding)
+    return map
+  }
+
+  fun toWritableMap(status: BurstCaptureStatus): WritableMap {
+    val map = mapFactory()
+    status.burstId?.let { map.putString("burstId", it) }
+    map.putString("state", status.state.name)
+    status.cameraId?.let { map.putString("cameraId", it) }
+    status.lensFacing?.let { map.putString("lensFacing", it) }
+    map.putString("captureFormat", status.captureFormat.name)
+    map.putBoolean("isActive", status.isActive)
+    map.putInt("framesCaptured", status.framesCaptured)
+    map.putInt("framesSaved", status.framesSaved)
+    map.putInt("failedFrames", status.failedFrames)
+    map.putInt("inFlightCaptures", status.inFlightCaptures)
+    map.putInt("inFlightSaves", status.inFlightSaves)
+    map.putInt("maxFrames", status.maxFrames)
+    status.latestMediaUri?.let { map.putString("latestMediaUri", it) }
+    status.latestThumbnailUri?.let { map.putString("latestThumbnailUri", it) }
+    status.errorMessage?.let { map.putString("errorMessage", it) }
+    return map
+  }
+
+  fun toWritableMap(event: BurstCaptureEvent): WritableMap {
+    val map = mapFactory()
+    map.putString("burstId", event.burstId)
+    map.putString("state", event.state.name)
+    map.putString("cameraId", event.cameraId)
+    map.putString("lensFacing", event.lensFacing)
+    map.putString("captureFormat", event.captureFormat.name)
+    map.putBoolean("isActive", event.isActive)
+    map.putInt("framesCaptured", event.framesCaptured)
+    map.putInt("framesSaved", event.framesSaved)
+    map.putInt("failedFrames", event.failedFrames)
+    map.putInt("inFlightCaptures", event.inFlightCaptures)
+    map.putInt("inFlightSaves", event.inFlightSaves)
+    map.putInt("maxFrames", event.maxFrames)
+    event.latestMediaUri?.let { map.putString("latestMediaUri", it) }
+    event.latestThumbnailUri?.let { map.putString("latestThumbnailUri", it) }
+    event.errorMessage?.let { map.putString("errorMessage", it) }
+    map.putDouble("timestampMs", event.timestampMs.toDouble())
+    return map
+  }
+
+  fun toWritableMap(result: BurstCaptureResult): WritableMap {
+    val map = mapFactory()
+    map.putString("burstId", result.burstId)
+    map.putString("state", result.state.name)
+    map.putString("cameraId", result.cameraId)
+    map.putString("lensFacing", result.lensFacing)
+    map.putString("captureFormat", result.captureFormat.name)
+    map.putInt("framesRequested", result.framesRequested)
+    map.putInt("framesCaptured", result.framesCaptured)
+    map.putInt("framesSaved", result.framesSaved)
+    map.putInt("failedFrames", result.failedFrames)
+    map.putDouble("durationMs", result.durationMs.toDouble())
+    val itemsArray = arrayFactory()
+    result.items.forEach { item -> itemsArray.pushMap(toWritableMap(item)) }
+    map.putArray("items", itemsArray)
     return map
   }
 
@@ -411,6 +499,7 @@ class CameraCapabilityMapper(
         stringArray(camera.oisSupportedPhysicalCameraIds),
     )
     map.putArray("supportedStillFormats", stringArray(camera.supportedStillFormats))
+    map.putBoolean("supportsHeif", camera.supportsHeif)
     camera.videoCapabilities?.let { map.putMap("videoCapabilities", toWritableMap(it)) }
 
     return map

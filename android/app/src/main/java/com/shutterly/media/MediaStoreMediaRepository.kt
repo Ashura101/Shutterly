@@ -4,11 +4,13 @@ import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
+import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -26,11 +28,32 @@ internal object AndroidImageDimensionsReader : ImageDimensionsReader {
   override fun readDimensions(file: File): Pair<Int, Int>? {
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.absolutePath, options)
-    return if (options.outWidth > 0 && options.outHeight > 0) {
-      options.outWidth to options.outHeight
-    } else {
-      null
+    if (options.outWidth > 0 && options.outHeight > 0) {
+      return options.outWidth to options.outHeight
     }
+    val exifDims =
+        runCatching {
+              val exif = ExifInterface(file.absolutePath)
+              val w = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
+              val h = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+              if (w > 0 && h > 0) w to h else null
+            }
+            .getOrNull()
+    if (exifDims != null) {
+      return exifDims
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      return runCatching {
+            var dims: Pair<Int, Int>? = null
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
+              dims = info.size.width to info.size.height
+              decoder.setTargetSize(1, 1)
+            }.recycle()
+            dims
+          }
+          .getOrNull()
+    }
+    return null
   }
 }
 
@@ -110,6 +133,7 @@ class MediaStoreMediaRepository(
     private val videoCollectionUriProvider: () -> Uri = {
       videoCollectionUri ?: MediaStore.Video.Media.EXTERNAL_CONTENT_URI
     },
+    private val uriParser: (String) -> Uri? = { raw -> runCatching { Uri.parse(raw) }.getOrNull() },
 ) : MediaRepository {
 
   constructor(
@@ -139,7 +163,7 @@ class MediaStoreMediaRepository(
 
         val displayName =
             request.displayName?.trim()?.takeIf(String::isNotEmpty)
-                ?: generateDisplayName(request.capturedAtMs)
+                ?: generateDisplayName(request.capturedAtMs, request.mimeType)
         val relativePath =
             request.relativePath.trim().trim('/').ifEmpty { PhotoSaveRequest.DEFAULT_PICTURES_RELATIVE_PATH }
 
@@ -150,6 +174,7 @@ class MediaStoreMediaRepository(
               dimensionsReader.readDimensions(source) ?: (0 to 0)
             }
 
+        val allowExifWrite = isExifWritableMimeType(request.mimeType)
         val preservedExif =
             exifPreserver.enrichAndReadExif(
                 file = source,
@@ -157,17 +182,22 @@ class MediaStoreMediaRepository(
                 capturedAtMs = request.capturedAtMs,
                 imageWidth = resolvedDimensions.first.takeIf { it > 0 },
                 imageHeight = resolvedDimensions.second.takeIf { it > 0 },
+                allowWrite = allowExifWrite,
             )
 
         val thumbnail =
-            try {
-              thumbnailGenerator.generateJpegThumbnail(
-                  sourceFile = source,
-                  displayName = displayName,
-                  orientation = preservedExif.orientation,
-              )
-            } catch (t: Throwable) {
-              Log.w(TAG, "Failed to generate photo thumbnail for $displayName", t)
+            if (request.generateThumbnail) {
+              try {
+                thumbnailGenerator.generateJpegThumbnail(
+                    sourceFile = source,
+                    displayName = displayName,
+                    orientation = preservedExif.orientation,
+                )
+              } catch (t: Throwable) {
+                Log.w(TAG, "Failed to generate photo thumbnail for $displayName", t)
+                null
+              }
+            } else {
               null
             }
 
@@ -191,7 +221,7 @@ class MediaStoreMediaRepository(
                 collectionUri = collectionUriProvider(),
                 insertValues = insertValues,
                 isPendingColumn = MediaStore.Images.Media.IS_PENDING,
-                mediaLabel = "JPEG",
+                mediaLabel = mediaLabelForMimeType(request.mimeType),
             )
 
         SavedPhotoMedia(
@@ -207,7 +237,14 @@ class MediaStoreMediaRepository(
             thumbnailWidth = thumbnail?.width ?: 0,
             thumbnailHeight = thumbnail?.height ?: 0,
             exif = preservedExif,
+            captureGroupId = request.captureGroupId,
         )
+      }
+
+  override suspend fun deleteSavedMedia(mediaUri: String): Boolean =
+      withContext(ioDispatcher) {
+        val parsed = uriParser(mediaUri) ?: return@withContext false
+        runCatching { contentResolverProvider().delete(parsed, null, null) > 0 }.getOrDefault(false)
       }
 
   override suspend fun saveRecordedVideo(request: VideoSaveRequest): SavedVideoMedia =
@@ -419,10 +456,33 @@ class MediaStoreMediaRepository(
       }
     }
 
-    fun generateDisplayName(timestampMs: Long): String {
+    fun generateDisplayName(
+        timestampMs: Long,
+        mimeType: String = PhotoSaveRequest.MIME_TYPE_JPEG,
+    ): String {
       val formatter = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
-      return "SHT_${formatter.format(Date(timestampMs))}.jpg"
+      val ext =
+          when (mimeType.trim().lowercase()) {
+            PhotoSaveRequest.MIME_TYPE_DNG -> "dng"
+            PhotoSaveRequest.MIME_TYPE_HEIC, "image/heif" -> "heic"
+            else -> "jpg"
+          }
+      return "SHT_${formatter.format(Date(timestampMs))}.$ext"
     }
+
+    fun isExifWritableMimeType(mimeType: String): Boolean {
+      val normalized = mimeType.trim().lowercase()
+      return normalized == PhotoSaveRequest.MIME_TYPE_JPEG ||
+          normalized == "image/png" ||
+          normalized == "image/webp"
+    }
+
+    private fun mediaLabelForMimeType(mimeType: String): String =
+        when (mimeType.trim().lowercase()) {
+          PhotoSaveRequest.MIME_TYPE_DNG -> "DNG"
+          PhotoSaveRequest.MIME_TYPE_HEIC, "image/heif" -> "HEIC"
+          else -> "JPEG"
+        }
 
     fun generateVideoDisplayName(timestampMs: Long): String {
       val formatter = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)

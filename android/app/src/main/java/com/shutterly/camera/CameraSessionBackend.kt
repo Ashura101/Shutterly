@@ -4,7 +4,9 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
@@ -14,6 +16,7 @@ import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.RggbChannelVector
 import android.os.Build
 import android.util.Log
+import android.util.Size
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
@@ -28,11 +31,13 @@ import androidx.camera.core.CameraState
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.MeteringPoint
 import androidx.camera.core.Preview
 import androidx.camera.core.ZoomState
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
@@ -54,6 +59,7 @@ import com.shutterly.camera.capabilities.CameraCapabilityInspector
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.FloatRangeInfo
 import com.shutterly.camera.capabilities.IntRangeInfo
+import com.shutterly.camera.capabilities.SizeInfo
 import java.io.File
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CopyOnWriteArraySet
@@ -125,6 +131,20 @@ internal interface ActiveVideoRecording {
   fun stop()
 }
 
+/** Result returned after simultaneous RAW+JPEG capture to two staging files. */
+internal data class RawJpegCaptureFilesResult(
+    val rawFilePath: String,
+    val rawFileSizeBytes: Long,
+    val rawWidth: Int,
+    val rawHeight: Int,
+    val jpegFilePath: String,
+    val jpegFileSizeBytes: Long,
+    val jpegWidth: Int,
+    val jpegHeight: Int,
+    val captureDurationMs: Long,
+    val cameraId: String,
+)
+
 /** Result of binding Preview + ImageCapture + VideoCapture with simultaneous-stream fallback. */
 internal data class BoundUseCaseResult<T>(
     val camera: T,
@@ -167,6 +187,37 @@ internal fun <T> bindWithStreamFallback(
   }
 }
 
+internal fun <T> bindWithStreamPolicy(
+    streamBindingMode: StreamBindingMode,
+    preferVideoOnFallback: Boolean,
+    bindBoth: () -> T,
+    bindImageOnly: () -> T,
+    bindVideoOnly: () -> T,
+    onFallback: (Throwable) -> Unit = {},
+): BoundUseCaseResult<T> =
+    when (streamBindingMode) {
+      StreamBindingMode.STILL_FULL_RES ->
+          BoundUseCaseResult(
+              camera = bindImageOnly(),
+              hasBoundImageCapture = true,
+              hasBoundVideoCapture = false,
+          )
+      StreamBindingMode.VIDEO_ONLY ->
+          BoundUseCaseResult(
+              camera = bindVideoOnly(),
+              hasBoundImageCapture = false,
+              hasBoundVideoCapture = true,
+          )
+      StreamBindingMode.PHOTO_AND_VIDEO ->
+          bindWithStreamFallback(
+              preferVideoOnFallback = preferVideoOnFallback,
+              bindBoth = bindBoth,
+              bindImageOnly = bindImageOnly,
+              bindVideoOnly = bindVideoOnly,
+              onFallback = onFallback,
+          )
+    }
+
 /** Callbacks delivered when the host [LifecycleOwner] moves between background and foreground. */
 internal interface SessionLifecycleCallbacks {
   fun onForegroundStarted(isResumed: Boolean)
@@ -185,6 +236,13 @@ internal interface BoundCameraSession {
 
   val hasBoundVideoCapture: Boolean
     get() = false
+
+  val boundOutputFormat: StillCaptureFormat
+    get() = StillCaptureFormat.JPEG
+
+  fun supportsRawOutput(): Boolean = false
+
+  fun supportsSimultaneousRawJpeg(): Boolean = false
 
   fun setSurfaceProvider(provider: Preview.SurfaceProvider?)
 
@@ -237,6 +295,23 @@ internal interface BoundCameraSession {
       onShutter: (() -> Unit)?,
   ): SmokeCaptureResult = captureJpegToFile(outputFile)
 
+  suspend fun captureRawToFile(
+      outputFile: File,
+      rotationDegrees: Int,
+      description: String?,
+      onShutter: (() -> Unit)?,
+  ): SmokeCaptureResult {
+    throw CameraSessionException("RAW_SENSOR capture is not supported by this session backend.")
+  }
+
+  suspend fun captureRawAndJpegToFiles(
+      rawOutputFile: File,
+      jpegOutputFile: File,
+      onShutter: (() -> Unit)?,
+  ): RawJpegCaptureFilesResult {
+    throw CameraSessionException("Simultaneous JPEG+RAW capture is not supported by this session backend.")
+  }
+
   fun startVideoRecording(
       outputFile: File,
       withAudioEnabled: Boolean,
@@ -257,6 +332,9 @@ internal interface CameraSessionBackend {
       aspectRatio: String,
       surfaceProvider: Preview.SurfaceProvider?,
       preferVideoOnFallback: Boolean = false,
+      streamBindingMode: StreamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
+      stillOutputFormat: StillCaptureFormat = StillCaptureFormat.JPEG,
+      targetStillSize: SizeInfo? = null,
   ): BoundCameraSession
 
   fun unbindAll()
@@ -272,6 +350,7 @@ internal interface CameraSessionBackend {
 internal class AndroidCameraXSessionBackend(
     private val appContext: Context,
     private val ioExecutor: Executor,
+    private val dngFileWriter: DngFileWriter = AndroidDngFileWriter,
 ) : CameraSessionBackend {
 
   private var cameraProvider: ProcessCameraProvider? = null
@@ -296,44 +375,96 @@ internal class AndroidCameraXSessionBackend(
       aspectRatio: String,
       surfaceProvider: Preview.SurfaceProvider?,
       preferVideoOnFallback: Boolean,
+      streamBindingMode: StreamBindingMode,
+      stillOutputFormat: StillCaptureFormat,
+      targetStillSize: SizeInfo?,
   ): BoundCameraSession {
     val provider = getOrCreateProvider()
     provider.unbindAll()
 
     val selector = buildCameraSelector(cameraId, lensFacing)
-    val resolutionSelector = buildResolutionSelector(aspectRatio)
+    val previewResolutionSelector = buildResolutionSelector(aspectRatio)
+    val effectiveStillFormat =
+        when (stillOutputFormat) {
+          StillCaptureFormat.HEIF -> StillCaptureFormat.JPEG // Captured as high-res JPEG then encoded to HEIC
+          else -> stillOutputFormat
+        }
+    val imageResolutionSelector =
+        buildImageResolutionSelector(
+            aspectRatio = aspectRatio,
+            stillOutputFormat = effectiveStillFormat,
+            streamBindingMode = streamBindingMode,
+            targetStillSize = targetStillSize,
+        )
+
+    val selectedCameraInfo =
+        runCatching { selector.filter(provider.availableCameraInfos).firstOrNull() }.getOrNull()
+    val supportedImageFormats =
+        selectedCameraInfo?.let { info ->
+          ImageCapture.getImageCaptureCapabilities(info).supportedOutputFormats
+        }
+    if (effectiveStillFormat == StillCaptureFormat.RAW &&
+        supportedImageFormats != null &&
+        !supportedImageFormats.contains(ImageCapture.OUTPUT_FORMAT_RAW)) {
+      throw CameraSessionException("RAW_SENSOR output is not supported on cameraId=$cameraId.")
+    }
+    if (effectiveStillFormat == StillCaptureFormat.JPEG_RAW &&
+        supportedImageFormats != null &&
+        !supportedImageFormats.contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)) {
+      throw CameraSessionException("Simultaneous JPEG+RAW output is not supported on cameraId=$cameraId.")
+    }
 
     val telemetryListeners = CopyOnWriteArraySet<(LiveCaptureTelemetry) -> Unit>()
     val lastColorSpaceTransform = AtomicReference<ColorSpaceTransform?>(null)
+    val captureResultCache = TotalCaptureResultCache()
 
-    val previewBuilder = Preview.Builder().setResolutionSelector(resolutionSelector)
-    Camera2Interop.Extender(previewBuilder)
-        .setSessionCaptureCallback(
-            object : CameraCaptureSession.CaptureCallback() {
-              override fun onCaptureCompleted(
-                  session: CameraCaptureSession,
-                  request: CaptureRequest,
-                  result: TotalCaptureResult,
-              ) {
-                runCatching {
-                  result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let {
-                    lastColorSpaceTransform.set(it)
-                  }
-                  val telemetry = extractLiveTelemetry(result)
-                  telemetryListeners.forEach { listener -> listener(telemetry) }
-                }
+    val sessionCaptureCallback =
+        object : CameraCaptureSession.CaptureCallback() {
+          override fun onCaptureCompleted(
+              session: CameraCaptureSession,
+              request: CaptureRequest,
+              result: TotalCaptureResult,
+          ) {
+            runCatching {
+              result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let {
+                lastColorSpaceTransform.set(it)
               }
-            },
-        )
+              val sensorTs = result.get(CaptureResult.SENSOR_TIMESTAMP)
+              val physicalId =
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    runCatching {
+                      result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                    }.getOrNull()
+                  } else {
+                    null
+                  }
+              if (sensorTs != null && sensorTs > 0L) {
+                captureResultCache.record(sensorTs, result, physicalId)
+              }
+              val telemetry = extractLiveTelemetry(result)
+              telemetryListeners.forEach { listener -> listener(telemetry) }
+            }
+          }
+        }
+
+    val previewBuilder = Preview.Builder().setResolutionSelector(previewResolutionSelector)
+    Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(sessionCaptureCallback)
     val preview =
         previewBuilder.build().also { useCase ->
           surfaceProvider?.let { useCase.setSurfaceProvider(it) }
         }
-    val imageCapture =
+    val imageCaptureBuilder =
         ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-            .setResolutionSelector(resolutionSelector)
-            .build()
+            .setResolutionSelector(imageResolutionSelector)
+    when (effectiveStillFormat) {
+      StillCaptureFormat.RAW -> imageCaptureBuilder.setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW)
+      StillCaptureFormat.JPEG_RAW ->
+          imageCaptureBuilder.setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
+      else -> imageCaptureBuilder.setOutputFormat(ImageCapture.OUTPUT_FORMAT_JPEG)
+    }
+    Camera2Interop.Extender(imageCaptureBuilder).setSessionCaptureCallback(sessionCaptureCallback)
+    val imageCapture = imageCaptureBuilder.build()
     val recorder =
         Recorder.Builder()
             .setExecutor(ioExecutor)
@@ -347,7 +478,8 @@ internal class AndroidCameraXSessionBackend(
     val videoCapture = VideoCapture.withOutput(recorder)
 
     val boundResult =
-        bindWithStreamFallback(
+        bindWithStreamPolicy(
+            streamBindingMode = streamBindingMode,
             preferVideoOnFallback = preferVideoOnFallback,
             bindBoth = {
               provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture, videoCapture)
@@ -384,9 +516,12 @@ internal class AndroidCameraXSessionBackend(
         imageCapture = if (boundResult.hasBoundImageCapture) imageCapture else null,
         videoCapture = if (boundResult.hasBoundVideoCapture) videoCapture else null,
         resolvedCameraId = resolvedId,
+        boundOutputFormat = stillOutputFormat,
         ioExecutor = ioExecutor,
         telemetryListeners = telemetryListeners,
         colorSpaceTransformProvider = { lastColorSpaceTransform.get() },
+        captureResultCache = captureResultCache,
+        dngFileWriter = dngFileWriter,
     )
   }
 
@@ -467,6 +602,52 @@ internal class AndroidCameraXSessionBackend(
     return ResolutionSelector.Builder().setAspectRatioStrategy(strategy).build()
   }
 
+  private fun buildImageResolutionSelector(
+      aspectRatio: String,
+      stillOutputFormat: StillCaptureFormat,
+      streamBindingMode: StreamBindingMode,
+      targetStillSize: SizeInfo?,
+  ): ResolutionSelector {
+    if (stillOutputFormat == StillCaptureFormat.RAW ||
+        stillOutputFormat == StillCaptureFormat.JPEG_RAW) {
+      return ResolutionSelector.Builder()
+          .setAspectRatioStrategy(
+              AspectRatioStrategy(
+                  AspectRatio.RATIO_4_3,
+                  AspectRatioStrategy.FALLBACK_RULE_AUTO,
+              ),
+          )
+          .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+          .build()
+    }
+
+    val aspectStrategy =
+        when (aspectRatio) {
+          "16:9" ->
+              AspectRatioStrategy(
+                  AspectRatio.RATIO_16_9,
+                  AspectRatioStrategy.FALLBACK_RULE_AUTO,
+              )
+          else ->
+              AspectRatioStrategy(
+                  AspectRatio.RATIO_4_3,
+                  AspectRatioStrategy.FALLBACK_RULE_AUTO,
+              )
+        }
+    val builder = ResolutionSelector.Builder().setAspectRatioStrategy(aspectStrategy)
+    if (targetStillSize != null && targetStillSize.width > 0 && targetStillSize.height > 0) {
+      builder.setResolutionStrategy(
+          ResolutionStrategy(
+              Size(targetStillSize.width, targetStillSize.height),
+              ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER,
+          ),
+      )
+    } else if (streamBindingMode == StreamBindingMode.STILL_FULL_RES) {
+      builder.setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+    }
+    return builder.build()
+  }
+
   private suspend fun <T> ListenableFuture<T>.await(executor: Executor): T =
       suspendCancellableCoroutine { continuation ->
         addListener(
@@ -488,9 +669,12 @@ internal class AndroidCameraXSessionBackend(
       private val imageCapture: ImageCapture?,
       private val videoCapture: VideoCapture<Recorder>?,
       override val resolvedCameraId: String?,
+      override val boundOutputFormat: StillCaptureFormat,
       private val ioExecutor: Executor,
       private val telemetryListeners: CopyOnWriteArraySet<(LiveCaptureTelemetry) -> Unit>,
       private val colorSpaceTransformProvider: () -> ColorSpaceTransform?,
+      private val captureResultCache: TotalCaptureResultCache,
+      private val dngFileWriter: DngFileWriter,
   ) : BoundCameraSession {
 
     override val hasBoundImageCapture: Boolean
@@ -498,6 +682,20 @@ internal class AndroidCameraXSessionBackend(
 
     override val hasBoundVideoCapture: Boolean
       get() = videoCapture != null
+
+    override fun supportsRawOutput(): Boolean =
+        runCatching {
+          ImageCapture.getImageCaptureCapabilities(camera.cameraInfo)
+              .supportedOutputFormats
+              .contains(ImageCapture.OUTPUT_FORMAT_RAW)
+        }.getOrDefault(false)
+
+    override fun supportsSimultaneousRawJpeg(): Boolean =
+        runCatching {
+          ImageCapture.getImageCaptureCapabilities(camera.cameraInfo)
+              .supportedOutputFormats
+              .contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
+        }.getOrDefault(false)
 
     override fun setSurfaceProvider(provider: Preview.SurfaceProvider?) {
       preview.setSurfaceProvider(provider)
@@ -728,6 +926,205 @@ internal class AndroidCameraXSessionBackend(
             },
         )
       }
+    }
+
+    @OptIn(androidx.camera.core.ExperimentalGetImage::class)
+    override suspend fun captureRawToFile(
+        outputFile: File,
+        rotationDegrees: Int,
+        description: String?,
+        onShutter: (() -> Unit)?,
+    ): SmokeCaptureResult {
+      val boundImageCapture =
+          imageCapture
+              ?: throw CameraSessionException("ImageCapture is not bound for the active session.")
+      val startedAtMs = System.currentTimeMillis()
+      val cameraId = resolvedCameraId ?: "unknown"
+      val shutterDispatched = AtomicBoolean(false)
+
+      return suspendCancellableCoroutine { continuation ->
+        boundImageCapture.takePicture(
+            ioExecutor,
+            object : ImageCapture.OnImageCapturedCallback() {
+              override fun onCaptureStarted() {
+                if (shutterDispatched.compareAndSet(false, true)) {
+                  onShutter?.invoke()
+                }
+              }
+
+              override fun onCaptureSuccess(imageProxy: ImageProxy) {
+                try {
+                  if (shutterDispatched.compareAndSet(false, true)) {
+                    onShutter?.invoke()
+                  }
+                  if (imageProxy.format != ImageFormat.RAW_SENSOR) {
+                    throw CameraSessionException(
+                        "Expected RAW_SENSOR frame for DNG capture, got format=${imageProxy.format}.",
+                    )
+                  }
+                  val rawImage =
+                      imageProxy.image
+                          ?: throw CameraSessionException("RAW ImageProxy had no underlying android.media.Image.")
+                  val match =
+                      captureResultCache.findMatch(imageProxy.imageInfo.timestamp)
+                          ?: throw CameraSessionException(
+                              "No Camera2 TotalCaptureResult available for DngCreator.",
+                          )
+                  val characteristics =
+                      resolveCharacteristicsForRawImage(
+                          logicalCameraId = cameraId,
+                          activePhysicalId = match.activePhysicalCameraId,
+                          rawWidth = imageProxy.width,
+                          rawHeight = imageProxy.height,
+                      )
+                  val written =
+                      dngFileWriter.writeDng(
+                          DngWriteRequest(
+                              characteristics = characteristics,
+                              captureResult = match.result,
+                              image = rawImage,
+                              outputFile = outputFile,
+                              rotationDegrees = rotationDegrees,
+                              description = description,
+                          ),
+                      )
+                  val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+                  continuation.resume(
+                      SmokeCaptureResult(
+                          filePath = written.file.absolutePath,
+                          fileSizeBytes = written.fileSizeBytes,
+                          width = written.width,
+                          height = written.height,
+                          captureDurationMs = durationMs,
+                          cameraId = cameraId,
+                      ),
+                  )
+                } catch (t: Throwable) {
+                  outputFile.delete()
+                  val mapped =
+                      if (t is CameraSessionException) t
+                      else CameraSessionException("DNG capture failed: ${t.message}", t)
+                  continuation.resumeWithException(mapped)
+                } finally {
+                  imageProxy.close()
+                }
+              }
+
+              override fun onError(exception: ImageCaptureException) {
+                continuation.resumeWithException(
+                    CameraSessionException(
+                        "RAW capture failed (${exception.imageCaptureError}): ${exception.message}",
+                        exception,
+                    ),
+                )
+              }
+            },
+        )
+      }
+    }
+
+    override suspend fun captureRawAndJpegToFiles(
+        rawOutputFile: File,
+        jpegOutputFile: File,
+        onShutter: (() -> Unit)?,
+    ): RawJpegCaptureFilesResult {
+      val boundImageCapture =
+          imageCapture
+              ?: throw CameraSessionException("ImageCapture is not bound for the active session.")
+      val rawOptions = ImageCapture.OutputFileOptions.Builder(rawOutputFile).build()
+      val jpegOptions = ImageCapture.OutputFileOptions.Builder(jpegOutputFile).build()
+      val startedAtMs = System.currentTimeMillis()
+      val cameraId = resolvedCameraId ?: "unknown"
+      val shutterDispatched = AtomicBoolean(false)
+
+      return suspendCancellableCoroutine { continuation ->
+        boundImageCapture.takePicture(
+            rawOptions,
+            jpegOptions,
+            ioExecutor,
+            object : ImageCapture.OnImageSavedCallback {
+              override fun onCaptureStarted() {
+                if (shutterDispatched.compareAndSet(false, true)) {
+                  onShutter?.invoke()
+                }
+              }
+
+              override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                if (shutterDispatched.compareAndSet(false, true)) {
+                  onShutter?.invoke()
+                }
+                val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+                val jpegBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(jpegOutputFile.absolutePath, jpegBounds)
+                val rawDims =
+                    runCatching {
+                          val exif = androidx.exifinterface.media.ExifInterface(rawOutputFile.absolutePath)
+                          exif.getAttributeInt(
+                              androidx.exifinterface.media.ExifInterface.TAG_IMAGE_WIDTH,
+                              0,
+                          ) to
+                              exif.getAttributeInt(
+                                  androidx.exifinterface.media.ExifInterface.TAG_IMAGE_LENGTH,
+                                  0,
+                              )
+                        }
+                        .getOrDefault(0 to 0)
+                continuation.resume(
+                    RawJpegCaptureFilesResult(
+                        rawFilePath = rawOutputFile.absolutePath,
+                        rawFileSizeBytes = rawOutputFile.length(),
+                        rawWidth = rawDims.first.coerceAtLeast(0),
+                        rawHeight = rawDims.second.coerceAtLeast(0),
+                        jpegFilePath = jpegOutputFile.absolutePath,
+                        jpegFileSizeBytes = jpegOutputFile.length(),
+                        jpegWidth = jpegBounds.outWidth.coerceAtLeast(0),
+                        jpegHeight = jpegBounds.outHeight.coerceAtLeast(0),
+                        captureDurationMs = durationMs,
+                        cameraId = cameraId,
+                    ),
+                )
+              }
+
+              override fun onError(exception: ImageCaptureException) {
+                continuation.resumeWithException(
+                    CameraSessionException(
+                        "JPEG+RAW capture failed (${exception.imageCaptureError}): ${exception.message}",
+                        exception,
+                    ),
+                )
+              }
+            },
+        )
+      }
+    }
+
+    private fun resolveCharacteristicsForRawImage(
+        logicalCameraId: String,
+        activePhysicalId: String?,
+        rawWidth: Int,
+        rawHeight: Int,
+    ): CameraCharacteristics {
+      val cameraManager =
+          appContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+              ?: throw CameraSessionException("Android CameraManager service unavailable")
+      val candidateIds = buildList {
+        if (!activePhysicalId.isNullOrBlank()) add(activePhysicalId)
+        add(logicalCameraId)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+          runCatching {
+            cameraManager.getCameraCharacteristics(logicalCameraId).physicalCameraIds.forEach { add(it) }
+          }
+        }
+      }.distinct()
+
+      for (id in candidateIds) {
+        val chars = runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull() ?: continue
+        val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        if (activeRect != null && activeRect.width() == rawWidth && activeRect.height() == rawHeight) {
+          return chars
+        }
+      }
+      return cameraManager.getCameraCharacteristics(logicalCameraId)
     }
 
     override fun startVideoRecording(

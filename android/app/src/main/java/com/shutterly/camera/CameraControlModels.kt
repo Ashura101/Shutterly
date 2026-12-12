@@ -1,6 +1,8 @@
 package com.shutterly.camera
 
 import androidx.camera.core.MeteringPoint
+import com.shutterly.camera.capabilities.SizeInfo
+import com.shutterly.media.PhotoSaveRequest
 import com.shutterly.media.PreservedExifMetadata
 
 /** Supported photo flash and continuous torch modes. */
@@ -81,6 +83,8 @@ data class CameraStateChangedEvent(
     val hasAttachedSurface: Boolean,
     val hasBoundImageCapture: Boolean,
     val hasBoundVideoCapture: Boolean = false,
+    val activeCaptureFormat: String = StillCaptureFormat.JPEG.name,
+    val isFullResStillMode: Boolean = false,
     val errorCode: String? = null,
     val errorMessage: String? = null,
     val recoverable: Boolean? = null,
@@ -111,14 +115,16 @@ data class ZoomChangedEvent(
     val timestampMs: Long = 0L,
 )
 
-/** Options configuring a still JPEG photo capture. */
+/** Options configuring a still photo capture (`JPEG`, `RAW`, `JPEG+RAW`, or `HEIF`). */
 data class CapturePhotoOptions(
     val aspectRatio: String? = null,
     val flashMode: CameraFlashMode? = null,
     val rotationDegrees: Int? = null,
+    val format: StillCaptureFormat? = null,
+    val targetResolution: SizeInfo? = null,
 )
 
-/** Metadata returned after capturing and persisting a JPEG photo to MediaStore. */
+/** Metadata returned after capturing and persisting a still photo (or JPEG+RAW pair) to MediaStore. */
 data class PhotoCaptureResult(
     val mediaUri: String,
     val thumbnailUri: String?,
@@ -136,6 +142,14 @@ data class PhotoCaptureResult(
     val aspectRatio: String,
     val flashMode: CameraFlashMode,
     val exif: PreservedExifMetadata,
+    val mimeType: String = PhotoSaveRequest.MIME_TYPE_JPEG,
+    val captureFormat: StillCaptureFormat = StillCaptureFormat.JPEG,
+    val captureGroupId: String = "",
+    val rawMediaUri: String? = null,
+    val rawDisplayName: String? = null,
+    val rawFileSizeBytes: Long? = null,
+    val rawWidth: Int? = null,
+    val rawHeight: Int? = null,
 )
 
 /** Emitted immediately when camera shutter exposure begins for audio/haptic/UI feedback. */
@@ -233,6 +247,8 @@ interface CameraSessionEventListener {
   fun onVideoRecordingEvent(event: VideoRecordingEvent) {}
 
   fun onProTelemetryChanged(event: ProTelemetryEvent) {}
+
+  fun onBurstCaptureEvent(event: BurstCaptureEvent) {}
 }
 
 /** Provides CameraX [MeteringPoint] instances from normalized `[0..1]` preview coordinates. */
