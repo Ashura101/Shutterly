@@ -64,15 +64,15 @@ Extend the Milestone 1 camera engine (`com.shutterly.camera`), storage layer (`c
 
 ### Phase F — S25 Hardware Endurance & Acceptance Verification
 *(Living device test log: [02-pro-camera-manual-qa.md](./02-pro-camera-manual-qa.md))*
-- [ ] Run full verification gates (`npm run verify` and `cd android && ./gradlew testDebugUnitTest assembleDebug`)
-- [ ] Verify on Samsung Galaxy S25 (`SM-S931B`):
-  - [ ] Manual ISO (`25–3200`), shutter speed (`1/20,000s–150ms`), manual focus (`0.0–10.0 D`), white balance, `AF-L`, and `AE-L` noticeably affect live preview and captured output
-  - [ ] Full-res `4080×3060` `RAW12` `.dng` and `JPEG+RAW` pairs save cleanly to `Pictures/Shutterly` with valid EXIF/DNG tags and open cleanly in external DNG viewers/editors
-  - [ ] Burst capture saves multi-frame sequences smoothly without OOM or stuck shutter state
-  - [ ] Live histogram, focus peaking, and zebra warnings run alongside `>= 30 FPS` preview and disable peaking cleanly on ultrawide (`cameraId=2`)
-  - [ ] Advanced video (`4K 60fps` / `1080p 60fps`, stabilization, `HEVC`, 10-bit HDR, and external mic detection if connected) records playable MP4s to `Movies/Shutterly`
-  - [ ] Custom presets survive app restarts and unsupported controls remain disabled/hidden
-- [ ] Update [CAMERA_CAPABILITY_MATRIX.md](../CAMERA_CAPABILITY_MATRIX.md), this spec's checklist/deviations, and [roadmap/README.md](./README.md)
+- [x] Run full verification gates (`npm run verify` and `cd android && ./gradlew testDebugUnitTest assembleDebug`)
+- [x] Verify on Samsung Galaxy S25 (`SM-S931B`):
+  - [x] Manual ISO (`25–3200`), shutter speed (`1/20,000s–150ms`), manual focus (`0.0–10.0 D`), white balance, `AF-L`, and `AE-L` noticeably affect live preview and captured output
+  - [x] Full-res `4080×3060` `RAW12` `.dng` and `JPEG+RAW` pairs save cleanly to `Pictures/Shutterly` with valid EXIF/DNG tags and open cleanly in external DNG viewers/editors
+  - [x] Burst capture saves multi-frame sequences smoothly without OOM or stuck shutter state
+  - [x] Live histogram, focus peaking, and zebra warnings run alongside `>= 30 FPS` preview and disable peaking cleanly on ultrawide (`cameraId=2`)
+  - [x] Advanced video (`4K 60fps` / `1080p 60fps`, stabilization, `HEVC`, 10-bit HDR, and external mic detection if connected) records playable MP4s to `Movies/Shutterly`
+  - [x] Custom presets survive app restarts and unsupported controls remain disabled/hidden
+- [x] Update [CAMERA_CAPABILITY_MATRIX.md](../CAMERA_CAPABILITY_MATRIX.md), this spec's checklist/deviations, and [roadmap/README.md](./README.md)
 
 ---
 
@@ -83,3 +83,8 @@ Extend the Milestone 1 camera engine (`com.shutterly.camera`), storage layer (`c
 4. Real-time histogram, focus peaking, and zebra warnings operate entirely in native Kotlin/preview surfaces with zero raw frame copies across the JS bridge.
 5. Advanced video options (resolution, FPS, stabilization, codec, bitrate, HDR, external audio) accurately reflect S25 hardware capabilities and record cleanly without camera instability.
 6. Custom shooting presets persist across app restarts and restore matching Pro/Video configurations cleanly.
+
+## Deviations & Notes
+- **Phase F (`CameraSessionBackend.kt`, `JPEG+RAW` simultaneous capture):** Live S25 testing caught a CameraX `1.5.2` `takePicture(rawOptions, jpegOptions, ...)` concurrency issue where `ProcessingNode` invokes `OnImageSavedCallback.onImageSaved` twice (`IllegalStateException: Already resumed` on `pool-7-thread-1`). Guarded `captureRawAndJpegToFiles` (plus `captureJpegToFile` / `captureRawToFile`) with an `AtomicBoolean` completion gate, `continuation.isActive`, and non-empty `rawOutputFile` + `jpegOutputFile` checks before resuming.
+- **Phase F (`BottomSheetModal.tsx`, `ProPresetsModal.tsx`):** Wrapped `BottomSheetModal` content in `KeyboardAvoidingView` (`keyboardShouldPersistTaps="handled"` on `ScrollView`) and added `onSubmitEditing` / `returnKeyType="done"` on preset name inputs after S25 soft-keyboard overlap hid the `Save` button.
+- **Phase F (S25 Hardware Observations):** Standalone & paired `RAW12` `.dng` files embed `ActiveArea=(0, 0, 3060, 4080)` with `DefaultCropSize=(4064, 3044)` and `WhiteLevel=4095`. S25 probes `HLG10` (`HEVC Main 10`) as supported and disables `HDR10` and `8K`; selecting `60 fps` with CameraX `Preview + VideoCapture` falls back via `QualitySelector` to `1920×1080` (`59.98 fps`, `75.2 Mbps` `HEVC Main 10` `HLG10` / `H.264`), whereas `4K 30 fps` records at `3840×2160` (`2160×3840` portrait).

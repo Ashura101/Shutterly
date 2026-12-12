@@ -1,6 +1,8 @@
 import React from 'react';
 import {
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -45,7 +47,10 @@ export function BottomSheetModal({
       animationType="slide"
       transparent
       onRequestClose={onClose}>
-      <View testID={testID} style={styles.backdrop}>
+      <KeyboardAvoidingView
+        testID={testID}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        style={styles.backdrop}>
         <View style={[styles.sheet, sheetStyle]}>
           <View style={styles.header}>
             <View style={styles.titleWrap}>
@@ -69,11 +74,13 @@ export function BottomSheetModal({
               />
             </View>
           </View>
-          <ScrollView contentContainerStyle={styles.scrollBody}>
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={styles.scrollBody}>
             {children}
           </ScrollView>
         </View>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }

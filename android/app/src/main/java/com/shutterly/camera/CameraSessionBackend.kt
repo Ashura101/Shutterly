@@ -1132,6 +1132,7 @@ internal class AndroidCameraXSessionBackend(
       val startedAtMs = System.currentTimeMillis()
       val cameraId = resolvedCameraId ?: "unknown"
       val shutterDispatched = AtomicBoolean(false)
+      val completed = AtomicBoolean(false)
 
       return suspendCancellableCoroutine { continuation ->
         boundImageCapture.takePicture(
@@ -1147,6 +1148,9 @@ internal class AndroidCameraXSessionBackend(
               override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                 if (shutterDispatched.compareAndSet(false, true)) {
                   onShutter?.invoke()
+                }
+                if (!completed.compareAndSet(false, true) || !continuation.isActive) {
+                  return
                 }
                 val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -1164,6 +1168,9 @@ internal class AndroidCameraXSessionBackend(
               }
 
               override fun onError(exception: ImageCaptureException) {
+                if (!completed.compareAndSet(false, true) || !continuation.isActive) {
+                  return
+                }
                 continuation.resumeWithException(
                     CameraSessionException(
                         "JPEG capture failed (${exception.imageCaptureError}): ${exception.message}",
@@ -1189,6 +1196,7 @@ internal class AndroidCameraXSessionBackend(
       val startedAtMs = System.currentTimeMillis()
       val cameraId = resolvedCameraId ?: "unknown"
       val shutterDispatched = AtomicBoolean(false)
+      val completed = AtomicBoolean(false)
 
       return suspendCancellableCoroutine { continuation ->
         boundImageCapture.takePicture(
@@ -1237,28 +1245,35 @@ internal class AndroidCameraXSessionBackend(
                           ),
                       )
                   val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
-                  continuation.resume(
-                      SmokeCaptureResult(
-                          filePath = written.file.absolutePath,
-                          fileSizeBytes = written.fileSizeBytes,
-                          width = written.width,
-                          height = written.height,
-                          captureDurationMs = durationMs,
-                          cameraId = cameraId,
-                      ),
-                  )
+                  if (completed.compareAndSet(false, true) && continuation.isActive) {
+                    continuation.resume(
+                        SmokeCaptureResult(
+                            filePath = written.file.absolutePath,
+                            fileSizeBytes = written.fileSizeBytes,
+                            width = written.width,
+                            height = written.height,
+                            captureDurationMs = durationMs,
+                            cameraId = cameraId,
+                        ),
+                    )
+                  }
                 } catch (t: Throwable) {
                   outputFile.delete()
                   val mapped =
                       if (t is CameraSessionException) t
                       else CameraSessionException("DNG capture failed: ${t.message}", t)
-                  continuation.resumeWithException(mapped)
+                  if (completed.compareAndSet(false, true) && continuation.isActive) {
+                    continuation.resumeWithException(mapped)
+                  }
                 } finally {
                   imageProxy.close()
                 }
               }
 
               override fun onError(exception: ImageCaptureException) {
+                if (!completed.compareAndSet(false, true) || !continuation.isActive) {
+                  return
+                }
                 continuation.resumeWithException(
                     CameraSessionException(
                         "RAW capture failed (${exception.imageCaptureError}): ${exception.message}",
@@ -1284,6 +1299,7 @@ internal class AndroidCameraXSessionBackend(
       val startedAtMs = System.currentTimeMillis()
       val cameraId = resolvedCameraId ?: "unknown"
       val shutterDispatched = AtomicBoolean(false)
+      val completed = AtomicBoolean(false)
 
       return suspendCancellableCoroutine { continuation ->
         boundImageCapture.takePicture(
@@ -1300,6 +1316,14 @@ internal class AndroidCameraXSessionBackend(
               override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                 if (shutterDispatched.compareAndSet(false, true)) {
                   onShutter?.invoke()
+                }
+                // CameraX simultaneous RAW+JPEG capture dispatches onImageSaved once per format
+                // (or from both processing workers); wait until both output files exist and resume once.
+                if (rawOutputFile.length() <= 0L || jpegOutputFile.length() <= 0L) {
+                  return
+                }
+                if (!completed.compareAndSet(false, true) || !continuation.isActive) {
+                  return
                 }
                 val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
                 val jpegBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -1334,6 +1358,9 @@ internal class AndroidCameraXSessionBackend(
               }
 
               override fun onError(exception: ImageCaptureException) {
+                if (!completed.compareAndSet(false, true) || !continuation.isActive) {
+                  return
+                }
                 continuation.resumeWithException(
                     CameraSessionException(
                         "JPEG+RAW capture failed (${exception.imageCaptureError}): ${exception.message}",

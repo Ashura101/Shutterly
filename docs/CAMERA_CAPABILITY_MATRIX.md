@@ -108,3 +108,22 @@ Queried via `ExtensionsManager.getInstanceAsync(...)` across `ProcessCameraProvi
 - **Photo & EXIF Verification (`Pictures/Shutterly`):** `4:3` (`1920×1440`), `16:9` (`3840×2160`), and `1:1` (`1440×1440`) JPEGs saved with intact EXIF (`Make=samsung`, `Model=SM-S931B`, `LensModel=Shutterly Camera 0 (5.4mm)`, `FNumber=1.8`, `FocalLength=5.4`, `ISOSpeedRatings`, `ExposureTime`, `ExposureBiasValue`, `DateTimeOriginal`, `Orientation=6`) and thumbnail modal preview.
 - **Video Recording Verification (`Movies/Shutterly`):** `start` → `pause` → `resume` → `stop` MP4 (`2160×3840` 4K portrait, `43.07s`, `272,896,523` bytes with audio) verified playable and frame-decodable (`isPlayable=true`, `29.93 fps` video + audio track).
 - **Lifecycle Recovery:** Clean preview recovery (`surfaceAttached=true`, zero error banners) across Home/Settings app switches and device screen sleep (`mWakefulness=Dozing`) / wake-unlock.
+
+---
+
+## 9. Milestone 2 Hardware Endurance & Acceptance Results (`2026-12-13`)
+
+- **Pro Manual Controls & Lens Routing (`SM-S931B`):**
+  - Verified live viewfinder & EXIF response across manual ISO (`25–3200`), shutter (`1/20,059s–1/7s`), manual focus (`0.0–10.0 D`), manual Kelvin (`2000K–10000K`), `AF-L`, `AE-L`, and `AUTO` reset. Captured manual Pro JPEG (`SHT_20261213_001326_709.jpg`) resolved to `4080×3060` with `ISOSpeedRatings=815`, `ExposureTime=0.008s` (`1/125s`), `FNumber=1.8`, `FocalLength=5.4`, and `LensModel=Shutterly Camera 0/5 (5.4mm)`.
+  - Verified live telemetry & optical switching across `0.6× UW (FF)` (`cameraId=2`, `f/2.2`, `2.2mm`), `1× Wide` (`5.4mm`, `f/1.8`), `3× Tele` (`7.0mm`, `f/2.4`), and `Front Selfie` (`3.3mm`, `f/2.2`), with automatic fixed-focus guards (`FF` badge, `MF FF`, `AF-L` disabled, `PEAK FF` disabled) on `cameraId=2`.
+- **Full-Res Still, RAW/DNG, JPEG+RAW, HEIF & Burst (`Pictures/Shutterly`):**
+  - Standalone `RAW (DNG)` (`SHT_20261213_001620_431.dng`, `24,999,612` bytes) verified as valid Adobe DNG (`com.adobe.raw-image`, `ActiveArea 4080×3060`, `DefaultCropSize 4064×3044`, `WhiteLevel=4095` 12-bit `RAW12`, `ImageDescription` with `Shutterly Camera 0/5`).
+  - Simultaneous `JPEG + RAW` (`SHT_20261213_002125_222.jpg` `4,832,106` bytes `4080×3060` + `SHT_20261213_002125_222.dng` `24,999,544` bytes) saved with matching base name, `Group ID`, and paired RAW card in `LatestCaptureModal`. Fixed CameraX `1.5.2` `takePicture(rawOptions, jpegOptions)` double-`onImageSaved` callback race in `CameraSessionBackend.kt` during live testing.
+  - `HEIF` (`SHT_20261213_002237_507.heic`, `312,863` bytes, `3060×4080` portrait `public.heic`) and bounded `JPEG` burst (`5` full-res frames `_B01`..`_B05`, live `BURST` badge, `TOTAL PSS 318,813 KB`, zero OOM/stuck shutter) verified on device.
+- **Native Monitoring Tools (`LiveHistogramOverlay` & `MonitoringOverlayView`):**
+  - 64-bin `LUMA` / `RGB` histogram, red Focus Peaking, and `95%` Zebra exposure warnings ran simultaneously with `351` rendered frames at `7ms` 50th / `15ms` 90th percentile (`dumpsys gfxinfo`, smooth `>= 30 FPS`). Switching to `0.6×` cleanly disabled peaking (`PEAK FF`) and cleared the peaking overlay.
+- **Advanced Video, External Audio & Presets (`Movies/Shutterly`):**
+  - Runtime gating matched S25 capabilities: `720P`/`1080P`/`4K` (`8K` disabled), `24`/`30`/`60` fps, `Off`/`EIS`/`OIS`/`OIS+EIS`, `SDR 8-bit` / `HLG 10-bit` (`HDR10 10-bit` disabled; `H.264` disabled when `HLG 10-bit` active), and `H.264`/`HEVC`.
+  - Detected live USB-C microphone (`USB-Audio - AB13X USB Audio`) with `Auto (External Priority)` routing and automatic fallback to `SM-S931B (BUILTIN)` on disconnect.
+  - Recorded `SHT_20261213_002556_608.mp4` (`HEVC Main 10`, `yuv420p10le`, `bt2020nc` / `arib-std-b67` HLG10, `59.98 fps`, `75.2 Mbps`, AAC `48 kHz` stereo) and `SHT_20261213_002644_569.mp4` (`H.264`, `59.98 fps`). Note: under `60 fps` target frame rate, CameraX `QualitySelector` resolved `Preview + VideoCapture` to `1920×1080` (vs `4K` at `30 fps`).
+  - Custom presets persisted in `ProPresetsStore` across `am force-stop` cold restart and restored cleanly (`BottomSheetModal` updated with `KeyboardAvoidingView` for soft-keyboard clearance).
