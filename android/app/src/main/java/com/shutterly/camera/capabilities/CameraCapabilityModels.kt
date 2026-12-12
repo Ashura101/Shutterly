@@ -79,6 +79,7 @@ data class CameraDeviceCapability(
     val manualSensor: ManualSensorCapabilities,
     val cameraXExtensions: List<CameraExtensionStatus>,
     val inspectionError: String? = null,
+    val hasFlashUnit: Boolean = false,
 )
 
 /** Device-wide snapshot of all enumerated cameras and CameraX extension readiness. */

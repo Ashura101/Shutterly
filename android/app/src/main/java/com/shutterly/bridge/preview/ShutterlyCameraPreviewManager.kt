@@ -40,6 +40,16 @@ class ShutterlyCameraPreviewManager :
     view.setPreviewResizeMode(value)
   }
 
+  @ReactProp(name = "implementationMode")
+  override fun setImplementationMode(view: ShutterlyCameraPreviewView, value: String?) {
+    view.setImplementationMode(value)
+  }
+
+  @ReactProp(name = "aspectRatio")
+  override fun setAspectRatio(view: ShutterlyCameraPreviewView, value: String?) {
+    view.setPreviewAspectRatio(value)
+  }
+
   companion object {
     const val REACT_CLASS = "ShutterlyCameraPreview"
   }

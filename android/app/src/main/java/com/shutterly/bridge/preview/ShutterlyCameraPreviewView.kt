@@ -12,7 +12,9 @@ import com.shutterly.camera.CameraSessionManager
 
 /**
  * Fabric preview container hosting a CameraX [PreviewView] wired to [CameraSessionManager] while
- * retaining an optional status overlay label.
+ * retaining an optional status overlay label. Defaults to [PreviewView.ImplementationMode.PERFORMANCE]
+ * for low-latency full-screen viewfinder rendering, while supporting `compatible` when clipped or
+ * transformed.
  */
 class ShutterlyCameraPreviewView(
     context: Context,
@@ -21,7 +23,7 @@ class ShutterlyCameraPreviewView(
 
   private val previewView =
       PreviewView(context).apply {
-        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        implementationMode = PreviewView.ImplementationMode.PERFORMANCE
         scaleType = PreviewView.ScaleType.FILL_CENTER
         visibility = View.GONE
       }
@@ -53,7 +55,13 @@ class ShutterlyCameraPreviewView(
   var isPreviewActive: Boolean = false
     private set
 
-  var previewResizeMode: String = DEFAULT_RESIZE_MODE
+  var previewResizeMode: String = PreviewLayoutMapper.RESIZE_COVER
+    private set
+
+  var previewImplementationMode: String = PreviewLayoutMapper.MODE_PERFORMANCE
+    private set
+
+  var previewAspectRatio: String = PreviewLayoutMapper.ASPECT_FULL
     private set
 
   var currentOverlayLabel: String? = null
@@ -63,7 +71,7 @@ class ShutterlyCameraPreviewView(
     setBackgroundColor(Color.parseColor("#0B0D10"))
     addView(
         previewView,
-        LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
+        LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER),
     )
     addView(
         statusLabel,
@@ -80,6 +88,11 @@ class ShutterlyCameraPreviewView(
   override fun onDetachedFromWindow() {
     sessionManager?.detachPreviewSurface(previewView.surfaceProvider)
     super.onDetachedFromWindow()
+  }
+
+  override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+    super.onSizeChanged(w, h, oldw, oldh)
+    applyPreviewFrameSize(w, h)
   }
 
   override fun requestLayout() {
@@ -110,17 +123,45 @@ class ShutterlyCameraPreviewView(
   }
 
   fun setPreviewResizeMode(mode: String?) {
-    previewResizeMode =
-        when (mode) {
-          "contain" -> "contain"
-          else -> DEFAULT_RESIZE_MODE
-        }
-    previewView.scaleType =
-        if (previewResizeMode == "contain") {
-          PreviewView.ScaleType.FIT_CENTER
-        } else {
-          PreviewView.ScaleType.FILL_CENTER
-        }
+    previewResizeMode = PreviewLayoutMapper.normalizeResizeMode(mode)
+    previewView.scaleType = PreviewLayoutMapper.toPreviewScaleType(previewResizeMode)
+  }
+
+  fun setImplementationMode(mode: String?) {
+    val normalized = PreviewLayoutMapper.normalizeImplementationMode(mode)
+    if (normalized == previewImplementationMode) {
+      return
+    }
+    previewImplementationMode = normalized
+    previewView.implementationMode = PreviewLayoutMapper.toPreviewImplementationMode(normalized)
+    if (isPreviewActive) {
+      sessionManager?.attachPreviewSurface(previewView.surfaceProvider)
+    }
+  }
+
+  fun setPreviewAspectRatio(aspectRatio: String?) {
+    val normalized = PreviewLayoutMapper.normalizeAspectRatio(aspectRatio)
+    if (normalized == previewAspectRatio) {
+      return
+    }
+    previewAspectRatio = normalized
+    applyPreviewFrameSize(width, height)
+  }
+
+  private fun applyPreviewFrameSize(containerWidth: Int, containerHeight: Int) {
+    val frameSize =
+        PreviewLayoutMapper.computePreviewFrameSize(
+            containerWidth = containerWidth,
+            containerHeight = containerHeight,
+            aspectRatio = previewAspectRatio,
+        )
+    val currentParams = previewView.layoutParams as? LayoutParams ?: return
+    if (currentParams.width != frameSize.width ||
+        currentParams.height != frameSize.height ||
+        currentParams.gravity != Gravity.CENTER) {
+      previewView.layoutParams = LayoutParams(frameSize.width, frameSize.height, Gravity.CENTER)
+      requestLayout()
+    }
   }
 
   private fun updateAccessibilityDescription() {
@@ -130,6 +171,6 @@ class ShutterlyCameraPreviewView(
   }
 
   companion object {
-    const val DEFAULT_RESIZE_MODE = "cover"
+    const val DEFAULT_RESIZE_MODE = PreviewLayoutMapper.RESIZE_COVER
   }
 }

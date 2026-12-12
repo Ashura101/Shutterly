@@ -121,4 +121,50 @@ describe('App foundation smoke test', () => {
       'NativeCamera TurboModule unavailable in current runtime.',
     );
   });
+
+  it('renders captured smoke JPEG preview image after capture succeeds', async () => {
+    jest
+      .spyOn(diagnostics, 'isNativeDiagnosticsAvailable')
+      .mockReturnValue(false);
+    jest.spyOn(camera, 'isNativeCameraAvailable').mockReturnValue(true);
+    jest.spyOn(camera, 'getCameraCapabilities').mockResolvedValue({
+      generatedAtMs: 1700000000000,
+      deviceManufacturer: 'samsung',
+      deviceModel: 'SM-S931B',
+      sdkInt: 36,
+      logicalCameraIdCount: 1,
+      totalEnumeratedCameraCount: 1,
+      cameraXAvailable: true,
+      cameraXExtensionsAvailable: true,
+      cameras: [],
+    });
+    jest.spyOn(camera, 'captureSmokePhoto').mockResolvedValue({
+      filePath: '/data/user/0/com.shutterly/cache/smoke_captures/test.jpg',
+      fileSizeBytes: 512000,
+      width: 4080,
+      height: 3060,
+      captureDurationMs: 240,
+      cameraId: '0',
+    });
+
+    let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+    await ReactTestRenderer.act(async () => {
+      renderer = ReactTestRenderer.create(<App />);
+    });
+
+    const captureButton = renderer?.root.findByProps({
+      testID: 'smoke-capture-button',
+    });
+    await ReactTestRenderer.act(async () => {
+      captureButton?.props.onPress();
+    });
+
+    const image = renderer?.root.findByProps({
+      testID: 'smoke-capture-preview',
+    });
+    expect(image).toBeDefined();
+    expect(image?.props.source).toEqual({
+      uri: 'file:///data/user/0/com.shutterly/cache/smoke_captures/test.jpg',
+    });
+  });
 });

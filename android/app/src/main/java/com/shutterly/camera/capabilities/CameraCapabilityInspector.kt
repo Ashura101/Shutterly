@@ -53,6 +53,8 @@ interface CameraCharacteristicsReader {
   fun maxResolutionStreamCapabilities(sdkInt: Int): List<FormatStreamCapabilities>
 
   fun manualSensorCapabilities(sdkInt: Int): ManualSensorCapabilities
+
+  fun hasFlashUnit(): Boolean = false
 }
 
 /** Abstraction over [CameraManager] for unit-testable capability inspection. */
@@ -128,6 +130,9 @@ class AndroidCameraCharacteristicsReader(
         ),
     )
   }
+
+  override fun hasFlashUnit(): Boolean =
+      characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
 
   override fun manualSensorCapabilities(sdkInt: Int): ManualSensorCapabilities {
     val isoRange =
@@ -459,6 +464,7 @@ class CameraCapabilityInspector(
     val streamCapabilities = reader.defaultStreamCapabilities()
     val maxResStreamCapabilities = reader.maxResolutionStreamCapabilities(sdkInt)
     val manualSensor = reader.manualSensorCapabilities(sdkInt)
+    val hasFlashUnit = reader.hasFlashUnit()
 
     return CameraDeviceCapability(
         cameraId = cameraId,
@@ -512,6 +518,7 @@ class CameraCapabilityInspector(
         maxResolutionStreamCapabilities = maxResStreamCapabilities,
         manualSensor = manualSensor,
         cameraXExtensions = extensions,
+        hasFlashUnit = hasFlashUnit,
     )
   }
 

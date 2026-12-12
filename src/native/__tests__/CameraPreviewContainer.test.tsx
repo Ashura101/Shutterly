@@ -23,5 +23,27 @@ describe('CameraPreviewContainer Fabric wrapper', () => {
     expect(host?.props.overlayLabel).toBe('Preview Ready');
     expect(host?.props.isActive).toBe(false);
     expect(host?.props.resizeMode).toBe('contain');
+    expect(host?.props.implementationMode).toBe('performance');
+    expect(host?.props.aspectRatio).toBe('full');
+  });
+
+  it('forwards compatible implementationMode and explicit aspectRatio when provided', async () => {
+    let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+
+    await ReactTestRenderer.act(() => {
+      renderer = ReactTestRenderer.create(
+        <CameraPreviewContainer
+          testID="preview-compatible"
+          isActive={true}
+          implementationMode="compatible"
+          aspectRatio="4:3"
+        />,
+      );
+    });
+
+    const host = renderer?.root.findByType('ShutterlyCameraPreview' as never);
+    expect(host?.props.isActive).toBe(true);
+    expect(host?.props.implementationMode).toBe('compatible');
+    expect(host?.props.aspectRatio).toBe('4:3');
   });
 });
