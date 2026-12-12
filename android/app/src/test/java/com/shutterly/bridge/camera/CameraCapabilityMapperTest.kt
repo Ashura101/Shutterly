@@ -2,8 +2,17 @@ package com.shutterly.bridge.camera
 
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
+import com.shutterly.camera.CameraExposureState
+import com.shutterly.camera.CameraFlashMode
+import com.shutterly.camera.CameraFlashState
+import com.shutterly.camera.CameraFocusState
+import com.shutterly.camera.CameraFocusStateResult
 import com.shutterly.camera.CameraPreviewStatus
+import com.shutterly.camera.CameraStateChangedEvent
+import com.shutterly.camera.CameraZoomState
+import com.shutterly.camera.FocusStateChangedEvent
 import com.shutterly.camera.SmokeCaptureResult
+import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.CameraDeviceCapability
 import com.shutterly.camera.capabilities.CameraExtensionStatus
@@ -124,6 +133,101 @@ class CameraCapabilityMapperTest {
       map.putInt("width", 4000)
       map.putInt("height", 3000)
       map.putDouble("captureDurationMs", 180.0)
+    }
+  }
+
+  @Test
+  fun `toWritableMap maps control results and throttled camera events`() {
+    val map = mockk<WritableMap>(relaxed = true)
+    val array = mockk<WritableArray>(relaxed = true)
+    val mapper = CameraCapabilityMapper(mapFactory = { map }, arrayFactory = { array })
+
+    mapper.toWritableMap(
+        CameraZoomState(
+            cameraId = "0",
+            zoomRatio = 3.0f,
+            linearZoom = 0.255f,
+            minZoomRatio = 0.6f,
+            maxZoomRatio = 10.0f,
+            isFixedFocus = false,
+        ),
+    )
+    mapper.toWritableMap(
+        CameraFocusStateResult(
+            cameraId = "2",
+            state = CameraFocusState.FIXED_FOCUS,
+            normalizedX = 0.5f,
+            normalizedY = 0.5f,
+            isFixedFocus = true,
+            isFocusSuccessful = false,
+            aeMetered = true,
+        ),
+    )
+    mapper.toWritableMap(
+        CameraExposureState(
+            cameraId = "0",
+            exposureCompensationIndex = -5,
+            minIndex = -20,
+            maxIndex = 20,
+            stepEv = 0.1,
+            exposureCompensationEv = -0.5,
+            isSupported = true,
+        ),
+    )
+    mapper.toWritableMap(
+        CameraFlashState(
+            cameraId = "0",
+            requestedMode = CameraFlashMode.TORCH,
+            activeMode = CameraFlashMode.TORCH,
+            hasFlashUnit = true,
+            isTorchEnabled = true,
+        ),
+    )
+    mapper.toWritableMap(
+        CameraStateChangedEvent(
+            sessionState = "PREVIEWING",
+            isPreviewActive = true,
+            activeCameraId = "0",
+            lensFacing = "BACK",
+            hasAttachedSurface = true,
+            hasBoundImageCapture = true,
+            timestampMs = 500L,
+        ),
+    )
+    mapper.toWritableMap(
+        FocusStateChangedEvent(
+            cameraId = "0",
+            state = "LOCKED",
+            normalizedX = 0.4,
+            normalizedY = 0.6,
+            isFixedFocus = false,
+            isFocusSuccessful = true,
+            aeMetered = true,
+            timestampMs = 600L,
+        ),
+    )
+    mapper.toWritableMap(
+        ZoomChangedEvent(
+            cameraId = "0",
+            zoomRatio = 2.0,
+            linearZoom = 0.15,
+            minZoomRatio = 0.6,
+            maxZoomRatio = 10.0,
+            isFixedFocus = false,
+            timestampMs = 700L,
+        ),
+    )
+
+    verify {
+      map.putDouble("zoomRatio", 3.0)
+      map.putString("state", "FIXED_FOCUS")
+      map.putInt("exposureCompensationIndex", -5)
+      map.putDouble("exposureCompensationEv", -0.5)
+      map.putString("activeMode", "TORCH")
+      map.putBoolean("isTorchEnabled", true)
+      map.putString("sessionState", "PREVIEWING")
+      map.putString("state", "LOCKED")
+      map.putDouble("zoomRatio", 2.0)
     }
   }
 }

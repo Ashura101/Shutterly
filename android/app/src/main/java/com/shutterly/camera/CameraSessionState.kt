@@ -66,6 +66,7 @@ sealed class CameraSessionState(val stateName: String) {
  */
 class CameraSessionStateMachine(
     initialState: CameraSessionState = CameraSessionState.Idle,
+    private val onStateChanged: ((CameraSessionState) -> Unit)? = null,
 ) {
   private val lock = Any()
   private val _state = MutableStateFlow(initialState)
@@ -78,36 +79,54 @@ class CameraSessionStateMachine(
    * Transitions to [next] if valid from the current state, throwing [IllegalStateException]
    * otherwise.
    */
-  fun transitionTo(next: CameraSessionState): CameraSessionState =
-      synchronized(lock) {
-        val currentState = _state.value
-        check(isValidTransition(currentState, next)) {
-          "Invalid CameraSessionState transition: ${currentState.stateName} -> ${next.stateName}"
-        }
-        _state.value = next
-        next
+  fun transitionTo(next: CameraSessionState): CameraSessionState {
+    val changed: Boolean
+    synchronized(lock) {
+      val currentState = _state.value
+      check(isValidTransition(currentState, next)) {
+        "Invalid CameraSessionState transition: ${currentState.stateName} -> ${next.stateName}"
       }
+      changed = currentState != next
+      _state.value = next
+    }
+    if (changed) {
+      onStateChanged?.invoke(next)
+    }
+    return next
+  }
 
   /**
    * Attempts to transition to [next], returning `true` if the transition succeeded or `false` if
    * rejected by transition rules.
    */
-  fun tryTransitionTo(next: CameraSessionState): Boolean =
-      synchronized(lock) {
-        val currentState = _state.value
-        if (!isValidTransition(currentState, next)) {
-          return false
-        }
-        _state.value = next
-        true
+  fun tryTransitionTo(next: CameraSessionState): Boolean {
+    val changed: Boolean
+    synchronized(lock) {
+      val currentState = _state.value
+      if (!isValidTransition(currentState, next)) {
+        return false
       }
+      changed = currentState != next
+      _state.value = next
+    }
+    if (changed) {
+      onStateChanged?.invoke(next)
+    }
+    return true
+  }
 
   /** Resets the state machine unconditionally to [CameraSessionState.Idle]. */
-  fun resetToIdle(): CameraSessionState =
-      synchronized(lock) {
-        _state.value = CameraSessionState.Idle
-        CameraSessionState.Idle
-      }
+  fun resetToIdle(): CameraSessionState {
+    val changed: Boolean
+    synchronized(lock) {
+      changed = _state.value != CameraSessionState.Idle
+      _state.value = CameraSessionState.Idle
+    }
+    if (changed) {
+      onStateChanged?.invoke(CameraSessionState.Idle)
+    }
+    return CameraSessionState.Idle
+  }
 
   companion object {
     /** Validates permitted edges in the camera session lifecycle graph. */

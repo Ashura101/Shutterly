@@ -1,0 +1,124 @@
+package com.shutterly.camera
+
+import androidx.camera.core.MeteringPoint
+
+/** Supported photo flash and continuous torch modes. */
+enum class CameraFlashMode {
+  OFF,
+  AUTO,
+  ON,
+  TORCH;
+
+  companion object {
+    fun fromString(value: String?): CameraFlashMode {
+      val normalized = value?.trim()?.uppercase()
+      return entries.firstOrNull { it.name == normalized }
+          ?: throw IllegalArgumentException(
+              "Unsupported flash mode '$value'. Expected one of: OFF, AUTO, ON, TORCH.",
+          )
+    }
+  }
+}
+
+/** Lifecycle status of tap-to-focus / AF metering. */
+enum class CameraFocusState {
+  IDLE,
+  FOCUSING,
+  LOCKED,
+  FAILED,
+  FIXED_FOCUS,
+  UNSUPPORTED,
+}
+
+/** Zoom state returned by zoom control operations. */
+data class CameraZoomState(
+    val cameraId: String,
+    val zoomRatio: Float,
+    val linearZoom: Float,
+    val minZoomRatio: Float,
+    val maxZoomRatio: Float,
+    val isFixedFocus: Boolean,
+)
+
+/** Focus/metering result returned by tap-to-focus or cancel operations. */
+data class CameraFocusStateResult(
+    val cameraId: String,
+    val state: CameraFocusState,
+    val normalizedX: Float?,
+    val normalizedY: Float?,
+    val isFixedFocus: Boolean,
+    val isFocusSuccessful: Boolean?,
+    val aeMetered: Boolean,
+)
+
+/** Exposure compensation state returned by EV adjustment operations. */
+data class CameraExposureState(
+    val cameraId: String,
+    val exposureCompensationIndex: Int,
+    val minIndex: Int,
+    val maxIndex: Int,
+    val stepEv: Double,
+    val exposureCompensationEv: Double,
+    val isSupported: Boolean,
+)
+
+/** Flash / torch state returned by flash mode updates. */
+data class CameraFlashState(
+    val cameraId: String,
+    val requestedMode: CameraFlashMode,
+    val activeMode: CameraFlashMode,
+    val hasFlashUnit: Boolean,
+    val isTorchEnabled: Boolean,
+)
+
+/** Emitted (throttled) when camera session state or surface attachment changes. */
+data class CameraStateChangedEvent(
+    val sessionState: String,
+    val isPreviewActive: Boolean,
+    val activeCameraId: String?,
+    val lensFacing: String?,
+    val hasAttachedSurface: Boolean,
+    val hasBoundImageCapture: Boolean,
+    val errorCode: String? = null,
+    val errorMessage: String? = null,
+    val recoverable: Boolean? = null,
+    val recoveryAttempt: Int? = null,
+    val timestampMs: Long = 0L,
+)
+
+/** Emitted (throttled) when tap-to-focus / metering state updates. */
+data class FocusStateChangedEvent(
+    val cameraId: String?,
+    val state: String,
+    val normalizedX: Double? = null,
+    val normalizedY: Double? = null,
+    val isFixedFocus: Boolean = false,
+    val isFocusSuccessful: Boolean? = null,
+    val aeMetered: Boolean = false,
+    val timestampMs: Long = 0L,
+)
+
+/** Emitted (throttled) when zoom ratio or linear zoom changes. */
+data class ZoomChangedEvent(
+    val cameraId: String,
+    val zoomRatio: Double,
+    val linearZoom: Double,
+    val minZoomRatio: Double,
+    val maxZoomRatio: Double,
+    val isFixedFocus: Boolean,
+    val timestampMs: Long = 0L,
+)
+
+/** Listener for throttled camera session, focus, and zoom events. */
+interface CameraSessionEventListener {
+  fun onCameraStateChanged(event: CameraStateChangedEvent) {}
+
+  fun onFocusStateChanged(event: FocusStateChangedEvent) {}
+
+  fun onZoomChanged(event: ZoomChangedEvent) {}
+}
+
+/** Provides CameraX [MeteringPoint] instances from normalized `[0..1]` preview coordinates. */
+fun interface PreviewMeteringPointSource {
+  fun createMeteringPoint(normalizedX: Float, normalizedY: Float): MeteringPoint?
+}
