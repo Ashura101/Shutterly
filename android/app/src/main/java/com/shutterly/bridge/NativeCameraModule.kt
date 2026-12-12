@@ -4,6 +4,8 @@ import android.util.Log
 import androidx.lifecycle.LifecycleOwner
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReadableMap
+import com.facebook.react.bridge.ReadableType
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.module.annotations.ReactModule
 import com.shutterly.bridge.camera.CameraCapabilityMapper
@@ -13,9 +15,14 @@ import com.shutterly.camera.CameraPermissionException
 import com.shutterly.camera.CameraSessionEventListener
 import com.shutterly.camera.CameraSessionManager
 import com.shutterly.camera.CameraStateChangedEvent
+import com.shutterly.camera.CapturePhotoOptions
 import com.shutterly.camera.FocusStateChangedEvent
+import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.ZoomChangedEvent
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
+import com.shutterly.media.CameraPreferencesPatch
+import com.shutterly.media.CameraPreferencesRepository
+import com.shutterly.media.DataStoreCameraPreferencesRepository
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -31,11 +38,14 @@ interface CameraBridgeEventSink {
   fun emitFocusStateChanged(payload: WritableMap)
 
   fun emitZoomChanged(payload: WritableMap)
+
+  fun emitShutter(payload: WritableMap) {}
 }
 
 /**
  * Thin TurboModule adapter delegating camera capability inspection, preview lifecycle binding,
- * camera controls, event forwarding, and smoke JPEG capture to [CameraSessionManager].
+ * camera controls, event forwarding, photo capture, and preferences to [CameraSessionManager] and
+ * [CameraPreferencesRepository].
  */
 @ReactModule(name = NativeCameraSpec.NAME)
 class NativeCameraModule(
@@ -44,7 +54,12 @@ class NativeCameraModule(
     private val mapper: CameraCapabilityMapper = CameraCapabilityMapper(),
     dispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val eventSink: CameraBridgeEventSink? = null,
+    preferencesRepository: CameraPreferencesRepository? = null,
 ) : NativeCameraSpec(reactContext) {
+
+  private val preferencesRepositoryDelegate: CameraPreferencesRepository by lazy {
+    preferencesRepository ?: DataStoreCameraPreferencesRepository.getInstance(reactApplicationContext)
+  }
 
   private val scope = CoroutineScope(SupervisorJob() + dispatcher)
   private var unsubscribeEvents: (() -> Unit)? = null
@@ -80,6 +95,17 @@ class NativeCameraModule(
               eventSink.emitZoomChanged(payload)
             } else {
               emitOnZoomChanged(payload)
+            }
+          }
+        }
+
+        override fun onShutter(event: ShutterEvent) {
+          emitSafe("onShutter") {
+            val payload = mapper.toWritableMap(event)
+            if (eventSink != null) {
+              eventSink.emitShutter(payload)
+            } else {
+              emitOnShutter(payload)
             }
           }
         }
@@ -248,6 +274,171 @@ class NativeCameraModule(
     }
   }
 
+  override fun setAspectRatio(aspectRatio: String, promise: Promise) {
+    val normalized = normalizeSupportedAspectRatio(aspectRatio)
+    if (normalized == null) {
+      promise.reject(
+          ERROR_INVALID_ARGUMENT,
+          "Unsupported aspect ratio '$aspectRatio'. Expected one of: 4:3, 16:9, 1:1, full.",
+      )
+      return
+    }
+    scope.launch {
+      try {
+        val status = sessionManager.setAspectRatio(normalized)
+        promise.resolve(mapper.toWritableMap(status))
+      } catch (t: Throwable) {
+        promise.reject(ERROR_CONTROL_FAILED, "Failed to set aspect ratio", t)
+      }
+    }
+  }
+
+  override fun capturePhoto(options: ReadableMap, promise: Promise) {
+    val parsedOptions =
+        try {
+          parseCaptureOptions(options)
+        } catch (e: IllegalArgumentException) {
+          promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+          return
+        }
+    scope.launch {
+      try {
+        val result = sessionManager.capturePhoto(parsedOptions)
+        promise.resolve(mapper.toWritableMap(result))
+      } catch (e: CameraPermissionException) {
+        promise.reject(ERROR_PERMISSION_DENIED, e.message, e)
+      } catch (t: Throwable) {
+        promise.reject(ERROR_CAPTURE_FAILED, "Failed to capture photo", t)
+      }
+    }
+  }
+
+  override fun getCameraPreferences(promise: Promise) {
+    scope.launch {
+      try {
+        val prefs = preferencesRepositoryDelegate.getPreferences()
+        promise.resolve(mapper.toWritableMap(prefs))
+      } catch (t: Throwable) {
+        promise.reject(ERROR_PREFERENCES_FAILED, "Failed to read camera preferences", t)
+      }
+    }
+  }
+
+  override fun updateCameraPreferences(patch: ReadableMap, promise: Promise) {
+    val parsedPatch =
+        try {
+          parsePreferencesPatch(patch)
+        } catch (e: IllegalArgumentException) {
+          promise.reject(ERROR_INVALID_ARGUMENT, e.message, e)
+          return
+        }
+    scope.launch {
+      try {
+        val updated = preferencesRepositoryDelegate.updatePreferences(parsedPatch)
+        promise.resolve(mapper.toWritableMap(updated))
+      } catch (t: Throwable) {
+        promise.reject(ERROR_PREFERENCES_FAILED, "Failed to update camera preferences", t)
+      }
+    }
+  }
+
+  private fun parseCaptureOptions(options: ReadableMap): CapturePhotoOptions {
+    val aspectRatio =
+        readOptionalString(options, "aspectRatio")?.let { raw ->
+          normalizeSupportedAspectRatio(raw)
+              ?: throw IllegalArgumentException(
+                  "Unsupported aspect ratio '$raw'. Expected one of: 4:3, 16:9, 1:1, full.",
+              )
+        }
+    val flashMode = readOptionalString(options, "flashMode")?.let(CameraFlashMode::fromString)
+    val rotationDegrees =
+        readOptionalNumber(options, "rotationDegrees")?.let { raw ->
+          require(raw.isFinite()) { "rotationDegrees must be a finite number." }
+          raw.roundToInt()
+        }
+    return CapturePhotoOptions(
+        aspectRatio = aspectRatio,
+        flashMode = flashMode,
+        rotationDegrees = rotationDegrees,
+    )
+  }
+
+  private fun parsePreferencesPatch(patch: ReadableMap): CameraPreferencesPatch {
+    val activeCameraId = readOptionalString(patch, "activeCameraId")
+    val clearActiveCameraId = readOptionalBoolean(patch, "clearActiveCameraId") ?: false
+    val lensFacing =
+        readOptionalString(patch, "lensFacing")?.also { raw ->
+          val upper = raw.trim().uppercase()
+          require(upper == "BACK" || upper == "FRONT") {
+            "Unsupported lensFacing '$raw'. Expected BACK or FRONT."
+          }
+        }
+    val aspectRatio =
+        readOptionalString(patch, "aspectRatio")?.let { raw ->
+          normalizeSupportedAspectRatio(raw)
+              ?: throw IllegalArgumentException(
+                  "Unsupported aspect ratio '$raw'. Expected one of: 4:3, 16:9, 1:1, full.",
+              )
+        }
+    val timerSeconds =
+        readOptionalNumber(patch, "timerSeconds")?.let { raw ->
+          require(raw.isFinite()) { "timerSeconds must be a finite number." }
+          val rounded = raw.roundToInt()
+          require(rounded == 0 || rounded == 3 || rounded == 10) {
+            "Unsupported timerSeconds '$rounded'. Expected 0, 3, or 10."
+          }
+          rounded
+        }
+    val flashMode =
+        readOptionalString(patch, "flashMode")?.let { CameraFlashMode.fromString(it).name }
+    val gridEnabled = readOptionalBoolean(patch, "gridEnabled")
+    val levelEnabled = readOptionalBoolean(patch, "levelEnabled")
+
+    return CameraPreferencesPatch(
+        activeCameraId = activeCameraId,
+        clearActiveCameraId = clearActiveCameraId,
+        lensFacing = lensFacing,
+        aspectRatio = aspectRatio,
+        timerSeconds = timerSeconds,
+        flashMode = flashMode,
+        gridEnabled = gridEnabled,
+        levelEnabled = levelEnabled,
+    )
+  }
+
+  private fun readOptionalString(map: ReadableMap, key: String): String? {
+    if (!map.hasKey(key) || map.isNull(key)) return null
+    if (map.getType(key) != ReadableType.String) {
+      throw IllegalArgumentException("Expected string for '$key'.")
+    }
+    return map.getString(key)
+  }
+
+  private fun readOptionalNumber(map: ReadableMap, key: String): Double? {
+    if (!map.hasKey(key) || map.isNull(key)) return null
+    if (map.getType(key) != ReadableType.Number) {
+      throw IllegalArgumentException("Expected number for '$key'.")
+    }
+    return map.getDouble(key)
+  }
+
+  private fun readOptionalBoolean(map: ReadableMap, key: String): Boolean? {
+    if (!map.hasKey(key) || map.isNull(key)) return null
+    if (map.getType(key) != ReadableType.Boolean) {
+      throw IllegalArgumentException("Expected boolean for '$key'.")
+    }
+    return map.getBoolean(key)
+  }
+
+  private fun normalizeSupportedAspectRatio(raw: String?): String? =
+      when (raw?.trim()?.lowercase()) {
+        CameraSessionManager.ASPECT_RATIO_4_3 -> CameraSessionManager.ASPECT_RATIO_4_3
+        CameraSessionManager.ASPECT_RATIO_16_9 -> CameraSessionManager.ASPECT_RATIO_16_9
+        CameraSessionManager.ASPECT_RATIO_1_1 -> CameraSessionManager.ASPECT_RATIO_1_1
+        CameraSessionManager.ASPECT_RATIO_FULL -> CameraSessionManager.ASPECT_RATIO_FULL
+        else -> null
+      }
+
   override fun invalidate() {
     unsubscribeEvents?.invoke()
     unsubscribeEvents = null
@@ -307,5 +498,6 @@ class NativeCameraModule(
     const val ERROR_CAPTURE_FAILED = "E_CAMERA_CAPTURE_FAILED"
     const val ERROR_CONTROL_FAILED = "E_CAMERA_CONTROL_FAILED"
     const val ERROR_INVALID_ARGUMENT = "E_CAMERA_INVALID_ARGUMENT"
+    const val ERROR_PREFERENCES_FAILED = "E_CAMERA_PREFERENCES_FAILED"
   }
 }

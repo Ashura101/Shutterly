@@ -1,6 +1,7 @@
 package com.shutterly.camera
 
 import androidx.camera.core.MeteringPoint
+import com.shutterly.media.PreservedExifMetadata
 
 /** Supported photo flash and continuous torch modes. */
 enum class CameraFlashMode {
@@ -109,13 +110,51 @@ data class ZoomChangedEvent(
     val timestampMs: Long = 0L,
 )
 
-/** Listener for throttled camera session, focus, and zoom events. */
+/** Options configuring a still JPEG photo capture. */
+data class CapturePhotoOptions(
+    val aspectRatio: String? = null,
+    val flashMode: CameraFlashMode? = null,
+    val rotationDegrees: Int? = null,
+)
+
+/** Metadata returned after capturing and persisting a JPEG photo to MediaStore. */
+data class PhotoCaptureResult(
+    val mediaUri: String,
+    val thumbnailUri: String?,
+    val thumbnailWidth: Int,
+    val thumbnailHeight: Int,
+    val displayName: String,
+    val relativePath: String,
+    val fileSizeBytes: Long,
+    val width: Int,
+    val height: Int,
+    val captureDurationMs: Long,
+    val capturedAtMs: Long,
+    val cameraId: String,
+    val lensFacing: String,
+    val aspectRatio: String,
+    val flashMode: CameraFlashMode,
+    val exif: PreservedExifMetadata,
+)
+
+/** Emitted immediately when camera shutter exposure begins for audio/haptic/UI feedback. */
+data class ShutterEvent(
+    val cameraId: String,
+    val lensFacing: String,
+    val aspectRatio: String,
+    val flashMode: String,
+    val timestampMs: Long = 0L,
+)
+
+/** Listener for throttled camera session, focus, zoom, and shutter events. */
 interface CameraSessionEventListener {
   fun onCameraStateChanged(event: CameraStateChangedEvent) {}
 
   fun onFocusStateChanged(event: FocusStateChangedEvent) {}
 
   fun onZoomChanged(event: ZoomChangedEvent) {}
+
+  fun onShutter(event: ShutterEvent) {}
 }
 
 /** Provides CameraX [MeteringPoint] instances from normalized `[0..1]` preview coordinates. */

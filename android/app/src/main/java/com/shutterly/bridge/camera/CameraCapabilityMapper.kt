@@ -10,8 +10,12 @@ import com.shutterly.camera.CameraPreviewStatus
 import com.shutterly.camera.CameraStateChangedEvent
 import com.shutterly.camera.CameraZoomState
 import com.shutterly.camera.FocusStateChangedEvent
+import com.shutterly.camera.PhotoCaptureResult
+import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.SmokeCaptureResult
 import com.shutterly.camera.ZoomChangedEvent
+import com.shutterly.media.CameraPreferences
+import com.shutterly.media.PreservedExifMetadata
 import com.shutterly.camera.capabilities.CameraCapabilityMatrixSnapshot
 import com.shutterly.camera.capabilities.CameraDeviceCapability
 import com.shutterly.camera.capabilities.CameraExtensionStatus
@@ -156,6 +160,65 @@ class CameraCapabilityMapper(
     map.putDouble("minZoomRatio", event.minZoomRatio)
     map.putDouble("maxZoomRatio", event.maxZoomRatio)
     map.putBoolean("isFixedFocus", event.isFixedFocus)
+    map.putDouble("timestampMs", event.timestampMs.toDouble())
+    return map
+  }
+
+  fun toWritableMap(result: PhotoCaptureResult): WritableMap {
+    val map = mapFactory()
+    map.putString("mediaUri", result.mediaUri)
+    result.thumbnailUri?.let { map.putString("thumbnailUri", it) }
+    map.putInt("thumbnailWidth", result.thumbnailWidth)
+    map.putInt("thumbnailHeight", result.thumbnailHeight)
+    map.putString("displayName", result.displayName)
+    map.putString("relativePath", result.relativePath)
+    map.putDouble("fileSizeBytes", result.fileSizeBytes.toDouble())
+    map.putInt("width", result.width)
+    map.putInt("height", result.height)
+    map.putDouble("captureDurationMs", result.captureDurationMs.toDouble())
+    map.putDouble("capturedAtMs", result.capturedAtMs.toDouble())
+    map.putString("cameraId", result.cameraId)
+    map.putString("lensFacing", result.lensFacing)
+    map.putString("aspectRatio", result.aspectRatio)
+    map.putString("flashMode", result.flashMode.name)
+    map.putMap("exif", toWritableMap(result.exif))
+    return map
+  }
+
+  fun toWritableMap(exif: PreservedExifMetadata): WritableMap {
+    val map = mapFactory()
+    map.putInt("orientation", exif.orientation)
+    map.putInt("rotationDegrees", exif.rotationDegrees)
+    exif.dateTimeOriginal?.let { map.putString("dateTimeOriginal", it) }
+    exif.focalLengthMm?.let { map.putDouble("focalLengthMm", it) }
+    exif.apertureFNumber?.let { map.putDouble("apertureFNumber", it) }
+    exif.iso?.let { map.putInt("iso", it) }
+    exif.exposureTimeSec?.let { map.putDouble("exposureTimeSec", it) }
+    exif.make?.let { map.putString("make", it) }
+    exif.model?.let { map.putString("model", it) }
+    exif.lensModel?.let { map.putString("lensModel", it) }
+    exif.software?.let { map.putString("software", it) }
+    return map
+  }
+
+  fun toWritableMap(preferences: CameraPreferences): WritableMap {
+    val map = mapFactory()
+    preferences.activeCameraId?.let { map.putString("activeCameraId", it) }
+    map.putString("lensFacing", preferences.lensFacing)
+    map.putString("aspectRatio", preferences.aspectRatio)
+    map.putInt("timerSeconds", preferences.timerSeconds)
+    map.putString("flashMode", preferences.flashMode)
+    map.putBoolean("gridEnabled", preferences.gridEnabled)
+    map.putBoolean("levelEnabled", preferences.levelEnabled)
+    return map
+  }
+
+  fun toWritableMap(event: ShutterEvent): WritableMap {
+    val map = mapFactory()
+    map.putString("cameraId", event.cameraId)
+    map.putString("lensFacing", event.lensFacing)
+    map.putString("aspectRatio", event.aspectRatio)
+    map.putString("flashMode", event.flashMode)
     map.putDouble("timestampMs", event.timestampMs.toDouble())
     return map
   }

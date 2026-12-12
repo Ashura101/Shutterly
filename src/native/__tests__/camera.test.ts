@@ -1,8 +1,10 @@
 import {
   addCameraStateListener,
   addFocusStateListener,
+  addShutterListener,
   addZoomChangedListener,
   cancelCameraFocus,
+  capturePhoto,
   captureSmokePhoto,
   clampExposureCompensationIndex,
   clampFocusPoint,
@@ -10,20 +12,24 @@ import {
   clampZoomRatio,
   focusCameraAtPoint,
   getCameraCapabilities,
+  getCameraPreferences,
   isNativeCameraAvailable,
   normalizeCameraCapabilityMatrix,
+  setCameraAspectRatio,
   setCameraExposureCompensation,
   setCameraFlashMode,
   setCameraLinearZoom,
   setCameraZoomRatio,
   startCameraPreview,
   stopCameraPreview,
+  updateCameraPreferences,
 } from '../camera';
 import { NativeBridgeUnavailableError } from '../diagnostics';
 import type {
   CameraCapabilityMatrixPayload,
   CameraStateChangedEventPayload,
   FocusStateChangedEventPayload,
+  ShutterEventPayload,
   Spec as NativeCameraSpec,
   ZoomChangedEventPayload,
 } from '../specs/NativeCamera';
@@ -153,9 +159,64 @@ function createFakeSpec(
       hasFlashUnit: true,
       isTorchEnabled: true,
     }),
+    setAspectRatio: jest.fn().mockResolvedValue({
+      isPreviewActive: true,
+      activeCameraId: '0',
+      lensFacing: 'BACK',
+      hasAttachedSurface: true,
+      hasBoundImageCapture: true,
+      sessionState: 'PREVIEWING',
+    }),
+    capturePhoto: jest.fn().mockResolvedValue({
+      mediaUri: 'content://media/external/images/media/42',
+      thumbnailUri: 'file:///cache/thumbnails/SHT_42_thumb.jpg',
+      thumbnailWidth: 360,
+      thumbnailHeight: 270,
+      displayName: ' SHT_42.jpg ',
+      relativePath: 'Pictures/Shutterly',
+      fileSizeBytes: 2048000,
+      width: 4080,
+      height: 3060,
+      captureDurationMs: 310,
+      capturedAtMs: 1765539679000,
+      cameraId: ' 0 ',
+      lensFacing: 'back',
+      aspectRatio: '1:1',
+      flashMode: 'auto',
+      exif: {
+        orientation: 6,
+        rotationDegrees: 90,
+        dateTimeOriginal: '2025:12:12 11:41:19',
+        focalLengthMm: 5.4,
+        apertureFNumber: 1.8,
+        iso: 100.4,
+        exposureTimeSec: 0.01,
+        make: 'samsung',
+        model: 'SM-S931B',
+      },
+    }),
+    getCameraPreferences: jest.fn().mockResolvedValue({
+      activeCameraId: ' 0 ',
+      lensFacing: 'back',
+      aspectRatio: '16:9',
+      timerSeconds: 3,
+      flashMode: 'auto',
+      gridEnabled: true,
+      levelEnabled: false,
+    }),
+    updateCameraPreferences: jest.fn().mockResolvedValue({
+      activeCameraId: '2',
+      lensFacing: 'BACK',
+      aspectRatio: '1:1',
+      timerSeconds: 10,
+      flashMode: 'ON',
+      gridEnabled: true,
+      levelEnabled: true,
+    }),
     onCameraStateChanged: jest.fn().mockReturnValue({ remove: jest.fn() }),
     onFocusStateChanged: jest.fn().mockReturnValue({ remove: jest.fn() }),
     onZoomChanged: jest.fn().mockReturnValue({ remove: jest.fn() }),
+    onShutter: jest.fn().mockReturnValue({ remove: jest.fn() }),
     getConstants: () => ({}),
     ...overrides,
   };
@@ -232,6 +293,18 @@ describe('NativeCamera TS wrapper', () => {
     await expect(setCameraFlashMode('ON', null)).rejects.toThrow(
       NativeBridgeUnavailableError,
     );
+    await expect(setCameraAspectRatio('1:1', null)).rejects.toThrow(
+      NativeBridgeUnavailableError,
+    );
+    await expect(capturePhoto({}, null)).rejects.toThrow(
+      NativeBridgeUnavailableError,
+    );
+    await expect(getCameraPreferences(null)).rejects.toThrow(
+      NativeBridgeUnavailableError,
+    );
+    await expect(
+      updateCameraPreferences({ gridEnabled: true }, null),
+    ).rejects.toThrow(NativeBridgeUnavailableError);
     expect(() => addCameraStateListener(() => {}, null)).toThrow(
       NativeBridgeUnavailableError,
     );
@@ -239,6 +312,9 @@ describe('NativeCamera TS wrapper', () => {
       NativeBridgeUnavailableError,
     );
     expect(() => addZoomChangedListener(() => {}, null)).toThrow(
+      NativeBridgeUnavailableError,
+    );
+    expect(() => addShutterListener(() => {}, null)).toThrow(
       NativeBridgeUnavailableError,
     );
   });
@@ -402,5 +478,77 @@ describe('NativeCamera TS wrapper', () => {
     expect(removeState).toHaveBeenCalledTimes(1);
     expect(removeFocus).toHaveBeenCalledTimes(1);
     expect(removeZoom).toHaveBeenCalledTimes(1);
+  });
+
+  it('captures photos, updates aspect ratio, persists preferences, and listens to shutter events', async () => {
+    let shutterHandler: ((payload: ShutterEventPayload) => void) | undefined;
+    const removeShutter = jest.fn();
+    const fakeSpec = createFakeSpec({
+      onShutter: jest.fn(cb => {
+        shutterHandler = cb;
+        return { remove: removeShutter };
+      }),
+    });
+
+    const preview = await setCameraAspectRatio('1:1', fakeSpec);
+    expect(fakeSpec.setAspectRatio).toHaveBeenCalledWith('1:1');
+    expect(preview.isPreviewActive).toBe(true);
+
+    const photo = await capturePhoto(
+      { aspectRatio: '1:1', flashMode: 'AUTO', rotationDegrees: 90.4 },
+      fakeSpec,
+    );
+    expect(fakeSpec.capturePhoto).toHaveBeenCalledWith({
+      aspectRatio: '1:1',
+      flashMode: 'AUTO',
+      rotationDegrees: 90,
+    });
+    expect(photo.displayName).toBe('SHT_42.jpg');
+    expect(photo.cameraId).toBe('0');
+    expect(photo.lensFacing).toBe('BACK');
+    expect(photo.flashMode).toBe('AUTO');
+    expect(photo.exif.iso).toBe(100);
+
+    const prefs = await getCameraPreferences(fakeSpec);
+    expect(prefs).toEqual({
+      activeCameraId: '0',
+      lensFacing: 'BACK',
+      aspectRatio: '16:9',
+      timerSeconds: 3,
+      flashMode: 'AUTO',
+      gridEnabled: true,
+      levelEnabled: false,
+    });
+
+    const updated = await updateCameraPreferences(
+      { activeCameraId: ' 2 ', timerSeconds: 10, levelEnabled: true },
+      fakeSpec,
+    );
+    expect(fakeSpec.updateCameraPreferences).toHaveBeenCalledWith({
+      activeCameraId: '2',
+      timerSeconds: 10,
+      levelEnabled: true,
+    });
+    expect(updated.activeCameraId).toBe('2');
+    expect(updated.timerSeconds).toBe(10);
+
+    const onShutter = jest.fn();
+    const shutterSub = addShutterListener(onShutter, fakeSpec);
+    shutterHandler?.({
+      cameraId: ' 0 ',
+      lensFacing: 'back',
+      aspectRatio: '1:1',
+      flashMode: 'auto',
+      timestampMs: 500,
+    });
+    expect(onShutter).toHaveBeenCalledWith({
+      cameraId: '0',
+      lensFacing: 'BACK',
+      aspectRatio: '1:1',
+      flashMode: 'AUTO',
+      timestampMs: 500,
+    });
+    shutterSub.remove();
+    expect(removeShutter).toHaveBeenCalledTimes(1);
   });
 });

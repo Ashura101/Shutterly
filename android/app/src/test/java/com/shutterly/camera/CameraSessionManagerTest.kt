@@ -1,6 +1,7 @@
 package com.shutterly.camera
 
 import android.content.Context
+import android.view.Surface
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.MeteringPoint
@@ -14,6 +15,10 @@ import com.shutterly.camera.capabilities.IntRangeInfo
 import com.shutterly.camera.capabilities.LongRangeInfo
 import com.shutterly.camera.capabilities.ManualSensorCapabilities
 import com.shutterly.camera.capabilities.SizeInfo
+import com.shutterly.media.MediaRepository
+import com.shutterly.media.PhotoSaveRequest
+import com.shutterly.media.PreservedExifMetadata
+import com.shutterly.media.SavedPhotoMedia
 import io.mockk.mockk
 import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -419,11 +424,113 @@ class CameraSessionManagerTest {
         assertEquals(2, zoomEvents.size)
       }
 
+  @Test
+  fun `capturePhoto applies rotation, aspect crop, flash, shutter callback, and saves via MediaRepository`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val mediaRepo = FakeMediaRepository()
+        val cropper = FakeJpegAspectCropper()
+        val manager =
+            createManager(
+                backend = backend,
+                dispatcher = dispatcher,
+                mediaRepository = mediaRepo,
+                jpegCropper = cropper,
+            )
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+        val shutterEvents = mutableListOf<ShutterEvent>()
+        var callbackCount = 0
+
+        manager.addEventListener(
+            object : CameraSessionEventListener {
+              override fun onShutter(event: ShutterEvent) {
+                shutterEvents.add(event)
+              }
+            },
+        )
+
+        manager.inspectCapabilities(forceRefresh = true)
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+
+        val result =
+            manager.capturePhoto(
+                options =
+                    CapturePhotoOptions(
+                        aspectRatio = "1:1",
+                        flashMode = CameraFlashMode.ON,
+                        rotationDegrees = 90,
+                    ),
+                onShutter = { callbackCount += 1 },
+            )
+
+        val session = backend.activeSessions.last()
+        assertEquals(Surface.ROTATION_90, session.lastTargetRotation)
+        assertEquals(ImageCapture.FLASH_MODE_ON, session.lastImageCaptureFlashMode)
+        assertEquals(1, callbackCount)
+        assertEquals(1, shutterEvents.size)
+        assertEquals("1:1", shutterEvents.single().aspectRatio)
+        assertEquals("ON", shutterEvents.single().flashMode)
+
+        assertEquals("1:1", cropper.requestedAspectRatios.single())
+        assertEquals(1, mediaRepo.savedRequests.size)
+        val savedRequest = mediaRepo.savedRequests.single()
+        assertEquals(3060, savedRequest.width)
+        assertEquals(3060, savedRequest.height)
+        assertEquals(6, savedRequest.fallbackExif?.orientation)
+        assertEquals(5.4f, savedRequest.fallbackExif?.focalLengthMm ?: -1f, 0.01f)
+        assertEquals(1.8f, savedRequest.fallbackExif?.apertureFNumber ?: -1f, 0.01f)
+        assertFalse(savedRequest.sourceFile.exists())
+
+        assertEquals("content://media/external/images/media/101", result.mediaUri)
+        assertEquals("file:///cache/thumbnails/SHT_101_thumb.jpg", result.thumbnailUri)
+        assertEquals(3060, result.width)
+        assertEquals(3060, result.height)
+        assertEquals("1:1", result.aspectRatio)
+        assertEquals(CameraFlashMode.ON, result.flashMode)
+        assertTrue(manager.sessionState.value is CameraSessionState.Previewing)
+      }
+
+  @Test
+  fun `setAspectRatio skips rebind for 1 to 1 and preserves controls when rebinding to 16 to 9`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val manager = createManager(backend, dispatcher)
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+        manager.inspectCapabilities(forceRefresh = true)
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+        assertEquals(1, backend.bindCalls.size)
+
+        manager.setZoomRatio(2.5f)
+        manager.setExposureCompensationIndex(4)
+        manager.setFlashMode(CameraFlashMode.AUTO)
+
+        // 4:3 -> 1:1 uses the same CameraX RATIO_4_3 stream (no rebind)
+        manager.setAspectRatio("1:1")
+        assertEquals(1, backend.bindCalls.size)
+
+        // 1:1 -> 16:9 rebinds CameraX with 16:9 and restores zoom, EV, and flash
+        manager.setAspectRatio("16:9")
+        advanceUntilIdle()
+        assertEquals(2, backend.bindCalls.size)
+        assertEquals("16:9", backend.bindCalls.last().aspectRatio)
+        val reboundSession = backend.activeSessions.last()
+        assertEquals(2.5f, reboundSession.getCurrentZoomState().zoomRatio, 0.01f)
+        assertEquals(4, reboundSession.getExposureCapability().currentIndex)
+        assertEquals(ImageCapture.FLASH_MODE_AUTO, reboundSession.lastImageCaptureFlashMode)
+      }
+
   private fun createManager(
       backend: FakeCameraSessionBackend,
       dispatcher: TestDispatcher,
       recoveryDelaysMs: List<Long> = listOf(10L, 20L, 30L),
       eventThrottleMs: Long = 0L,
+      mediaRepository: MediaRepository = FakeMediaRepository(),
+      jpegCropper: JpegAspectCropper = FakeJpegAspectCropper(),
   ): CameraSessionManager {
     val appContext = mockk<Context>(relaxed = true)
     val cacheDir = File(System.getProperty("java.io.tmpdir"), "shutterly_test_cache")
@@ -440,6 +547,10 @@ class CameraSessionManagerTest {
         defaultMeteringPointSource = PreviewMeteringPointSource { _, _ ->
           mockk<MeteringPoint>(relaxed = true)
         },
+        mediaRepository = mediaRepository,
+        jpegCropper = jpegCropper,
+        displayRotationProvider = { Surface.ROTATION_0 },
+        wallClockMs = { 1_765_539_679_000L },
     )
   }
 
@@ -607,6 +718,7 @@ class CameraSessionManagerTest {
     var cancelFocusCount = 0
     var torchEnabled = false
     var lastImageCaptureFlashMode = ImageCapture.FLASH_MODE_OFF
+    var lastTargetRotation = -1
     val focusFlagsHistory = mutableListOf<Int>()
 
     private var currentZoom = 1.0f
@@ -694,18 +806,92 @@ class CameraSessionManagerTest {
       torchEnabled = enabled
     }
 
+    override fun setTargetRotation(surfaceRotation: Int) {
+      lastTargetRotation = surfaceRotation
+    }
+
     fun emitState(event: CameraHardwareStateEvent) {
       listener?.invoke(event)
     }
 
     override suspend fun captureJpegToFile(outputFile: File): SmokeCaptureResult =
-        SmokeCaptureResult(
-            filePath = outputFile.absolutePath,
-            fileSizeBytes = 2048L,
-            width = 4080,
-            height = 3060,
-            captureDurationMs = 45L,
-            cameraId = resolvedCameraId ?: "0",
+        captureJpegToFile(outputFile, onShutter = null)
+
+    override suspend fun captureJpegToFile(
+        outputFile: File,
+        onShutter: (() -> Unit)?,
+    ): SmokeCaptureResult {
+      outputFile.parentFile?.mkdirs()
+      outputFile.writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+      onShutter?.invoke()
+      return SmokeCaptureResult(
+          filePath = outputFile.absolutePath,
+          fileSizeBytes = 2048L,
+          width = 4080,
+          height = 3060,
+          captureDurationMs = 45L,
+          cameraId = resolvedCameraId ?: "0",
+      )
+    }
+  }
+
+  private class FakeMediaRepository : MediaRepository {
+    val savedRequests = mutableListOf<PhotoSaveRequest>()
+
+    override suspend fun saveCapturedPhoto(request: PhotoSaveRequest): SavedPhotoMedia {
+      savedRequests.add(request)
+      return SavedPhotoMedia(
+          mediaUri = "content://media/external/images/media/101",
+          displayName = "SHT_101.jpg",
+          relativePath = request.relativePath,
+          mimeType = request.mimeType,
+          fileSizeBytes = request.sourceFile.length().coerceAtLeast(1024L),
+          width = request.width,
+          height = request.height,
+          capturedAtMs = request.capturedAtMs,
+          thumbnailUri = "file:///cache/thumbnails/SHT_101_thumb.jpg",
+          thumbnailWidth = 360,
+          thumbnailHeight = 360,
+          exif =
+              PreservedExifMetadata(
+                  orientation = request.fallbackExif?.orientation ?: 1,
+                  rotationDegrees = 90,
+                  dateTimeOriginal = "2025:12:12 11:41:19",
+                  focalLengthMm = request.fallbackExif?.focalLengthMm?.toDouble(),
+                  apertureFNumber = request.fallbackExif?.apertureFNumber?.toDouble(),
+                  iso = 100,
+                  exposureTimeSec = 0.01,
+                  make = request.fallbackExif?.make,
+                  model = request.fallbackExif?.model,
+                  lensModel = request.fallbackExif?.lensModel,
+                  software = "Shutterly",
+              ),
+      )
+    }
+  }
+
+  private class FakeJpegAspectCropper : JpegAspectCropper {
+    val requestedAspectRatios = mutableListOf<String>()
+
+    override fun cropToAspectRatioIfNeeded(
+        sourceFile: File,
+        targetAspectRatio: String,
+        fallbackWidth: Int,
+        fallbackHeight: Int,
+    ): CroppedJpegResult {
+      requestedAspectRatios.add(targetAspectRatio)
+      return if (targetAspectRatio == "1:1") {
+        val cropped = File(sourceFile.parentFile, "${sourceFile.nameWithoutExtension}_cropped.jpg")
+        cropped.writeBytes(sourceFile.readBytes())
+        CroppedJpegResult(file = cropped, width = 3060, height = 3060, wasCropped = true)
+      } else {
+        CroppedJpegResult(
+            file = sourceFile,
+            width = fallbackWidth,
+            height = fallbackHeight,
+            wasCropped = false,
         )
+      }
+    }
   }
 }

@@ -139,6 +139,11 @@ dependencies {
     implementation("androidx.camera:camera-view:${rootProject.ext.cameraXVersion}")
     implementation("androidx.camera:camera-extensions:${rootProject.ext.cameraXVersion}")
 
+    // MediaStore EXIF metadata & DataStore preferences (com.shutterly.media)
+    implementation("androidx.exifinterface:exifinterface:${rootProject.ext.exifInterfaceVersion}")
+    implementation("androidx.datastore:datastore-preferences:${rootProject.ext.dataStoreVersion}")
+    implementation("androidx.core:core-splashscreen:${rootProject.ext.splashScreenVersion}")
+
     // JVM unit testing
     testImplementation("junit:junit:${rootProject.ext.junitVersion}")
     testImplementation("io.mockk:mockk:${rootProject.ext.mockkVersion}")
