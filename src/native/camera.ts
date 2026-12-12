@@ -17,6 +17,7 @@ import NativeCamera, {
   type CameraStateChangedEventPayload,
   type CameraStreamCapabilityPayload,
   type CameraZoomStatePayload,
+  type DeviceOrientationEventPayload,
   type FocusStateChangedEventPayload,
   type PhotoCaptureResultPayload,
   type PreservedExifMetadataPayload,
@@ -172,6 +173,15 @@ export type VideoRecordingEvent = Omit<
 > & {
   state: CameraVideoRecordingState;
   lensFacing?: CameraLensFacing;
+};
+
+export type DeviceOrientationQuarterTurn = 0 | 90 | 180 | 270;
+
+export type DeviceOrientationEvent = Omit<
+  DeviceOrientationEventPayload,
+  'orientationDegrees'
+> & {
+  orientationDegrees: DeviceOrientationQuarterTurn;
 };
 
 export function isNativeCameraAvailable(
@@ -567,6 +577,36 @@ export function addVideoRecordingListener(
   });
 }
 
+export async function startDeviceOrientationUpdates(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<boolean> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  return nativeModule.startOrientationUpdates();
+}
+
+export async function stopDeviceOrientationUpdates(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<void> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  return nativeModule.stopOrientationUpdates();
+}
+
+export function addDeviceOrientationListener(
+  listener: (event: DeviceOrientationEvent) => void,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): EventSubscription {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  return nativeModule.onDeviceOrientationChanged(payload => {
+    listener(normalizeDeviceOrientationEvent(payload));
+  });
+}
+
 export function normalizeCameraZoomState(
   payload: CameraZoomStatePayload,
 ): CameraZoomState {
@@ -906,6 +946,38 @@ export function normalizeVideoRecordingEvent(
     ...(payload.errorMessage ? { errorMessage: payload.errorMessage } : {}),
     timestampMs: Number.isFinite(payload.timestampMs) ? payload.timestampMs : 0,
   };
+}
+
+export function normalizeDeviceOrientationEvent(
+  payload: DeviceOrientationEventPayload,
+): DeviceOrientationEvent {
+  return {
+    rollDegrees: Number.isFinite(payload.rollDegrees) ? payload.rollDegrees : 0,
+    levelOffsetDegrees: Number.isFinite(payload.levelOffsetDegrees)
+      ? Math.max(-45, Math.min(45, payload.levelOffsetDegrees))
+      : 0,
+    orientationDegrees: normalizeQuarterTurn(payload.orientationDegrees),
+    isFlat: Boolean(payload.isFlat),
+    isLevel: Boolean(payload.isLevel),
+    timestampMs: Number.isFinite(payload.timestampMs) ? payload.timestampMs : 0,
+  };
+}
+
+function normalizeQuarterTurn(value: number | undefined): DeviceOrientationQuarterTurn {
+  if (value == null || !Number.isFinite(value)) {
+    return 0;
+  }
+  const wrapped = ((Math.round(value) % 360) + 360) % 360;
+  if (wrapped >= 45 && wrapped < 135) {
+    return 90;
+  }
+  if (wrapped >= 135 && wrapped < 225) {
+    return 180;
+  }
+  if (wrapped >= 225 && wrapped < 315) {
+    return 270;
+  }
+  return 0;
 }
 
 function normalizeVideoRecordingState(

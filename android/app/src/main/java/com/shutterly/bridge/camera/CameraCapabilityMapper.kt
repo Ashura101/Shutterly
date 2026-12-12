@@ -9,6 +9,7 @@ import com.shutterly.camera.CameraFocusStateResult
 import com.shutterly.camera.CameraPreviewStatus
 import com.shutterly.camera.CameraStateChangedEvent
 import com.shutterly.camera.CameraZoomState
+import com.shutterly.camera.DeviceOrientationSample
 import com.shutterly.camera.FocusStateChangedEvent
 import com.shutterly.camera.PhotoCaptureResult
 import com.shutterly.camera.ShutterEvent
@@ -34,6 +35,17 @@ class CameraCapabilityMapper(
     private val mapFactory: () -> WritableMap = { Arguments.createMap() },
     private val arrayFactory: () -> WritableArray = { Arguments.createArray() },
 ) {
+
+  fun toWritableMap(sample: DeviceOrientationSample): WritableMap {
+    val map = mapFactory()
+    map.putDouble("rollDegrees", sample.rollDegrees)
+    map.putDouble("levelOffsetDegrees", sample.levelOffsetDegrees)
+    map.putInt("orientationDegrees", sample.orientationDegrees)
+    map.putBoolean("isFlat", sample.isFlat)
+    map.putBoolean("isLevel", sample.isLevel)
+    map.putDouble("timestampMs", sample.timestampMs.toDouble())
+    return map
+  }
 
   fun toWritableMap(snapshot: CameraCapabilityMatrixSnapshot): WritableMap {
     val map = mapFactory()

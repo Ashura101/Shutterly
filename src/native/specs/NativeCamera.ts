@@ -317,6 +317,15 @@ export type VideoRecordingEventPayload = {
   timestampMs: number;
 };
 
+export type DeviceOrientationEventPayload = {
+  rollDegrees: number;
+  levelOffsetDegrees: number;
+  orientationDegrees: number;
+  isFlat: boolean;
+  isLevel: boolean;
+  timestampMs: number;
+};
+
 export interface Spec extends TurboModule {
   getCameraCapabilities(): Promise<CameraCapabilityMatrixPayload>;
   startPreview(
@@ -351,12 +360,15 @@ export interface Spec extends TurboModule {
   updateCameraPreferences(
     patch: CameraPreferencesPatchPayload,
   ): Promise<CameraPreferencesPayload>;
+  startOrientationUpdates(): Promise<boolean>;
+  stopOrientationUpdates(): Promise<void>;
 
   readonly onCameraStateChanged: CodegenTypes.EventEmitter<CameraStateChangedEventPayload>;
   readonly onFocusStateChanged: CodegenTypes.EventEmitter<FocusStateChangedEventPayload>;
   readonly onZoomChanged: CodegenTypes.EventEmitter<ZoomChangedEventPayload>;
   readonly onShutter: CodegenTypes.EventEmitter<ShutterEventPayload>;
   readonly onVideoRecordingEvent: CodegenTypes.EventEmitter<VideoRecordingEventPayload>;
+  readonly onDeviceOrientationChanged: CodegenTypes.EventEmitter<DeviceOrientationEventPayload>;
 }
 
 export default TurboModuleRegistry.get<Spec>('NativeCamera');

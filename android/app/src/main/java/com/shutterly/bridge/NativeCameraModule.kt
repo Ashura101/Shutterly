@@ -16,6 +16,8 @@ import com.shutterly.camera.CameraSessionEventListener
 import com.shutterly.camera.CameraSessionManager
 import com.shutterly.camera.CameraStateChangedEvent
 import com.shutterly.camera.CapturePhotoOptions
+import com.shutterly.camera.DeviceOrientationMonitor
+import com.shutterly.camera.DeviceOrientationSample
 import com.shutterly.camera.FocusStateChangedEvent
 import com.shutterly.camera.ShutterEvent
 import com.shutterly.camera.StartVideoRecordingOptions
@@ -44,6 +46,8 @@ interface CameraBridgeEventSink {
   fun emitShutter(payload: WritableMap) {}
 
   fun emitVideoRecordingEvent(payload: WritableMap) {}
+
+  fun emitDeviceOrientationChanged(payload: WritableMap) {}
 }
 
 /**
@@ -63,6 +67,12 @@ class NativeCameraModule(
 
   private val preferencesRepositoryDelegate: CameraPreferencesRepository by lazy {
     preferencesRepository ?: DataStoreCameraPreferencesRepository.getInstance(reactApplicationContext)
+  }
+
+  private val orientationMonitor: DeviceOrientationMonitor by lazy {
+    DeviceOrientationMonitor(reactApplicationContext) { sample ->
+      emitDeviceOrientation(sample)
+    }
   }
 
   private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -421,6 +431,23 @@ class NativeCameraModule(
     }
   }
 
+  override fun startOrientationUpdates(promise: Promise) {
+    try {
+      promise.resolve(orientationMonitor.start())
+    } catch (t: Throwable) {
+      promise.reject(ERROR_CONTROL_FAILED, "Failed to start device orientation updates", t)
+    }
+  }
+
+  override fun stopOrientationUpdates(promise: Promise) {
+    try {
+      orientationMonitor.stop()
+      promise.resolve(null)
+    } catch (t: Throwable) {
+      promise.reject(ERROR_CONTROL_FAILED, "Failed to stop device orientation updates", t)
+    }
+  }
+
   private fun parseCaptureOptions(options: ReadableMap): CapturePhotoOptions {
     val aspectRatio =
         readOptionalString(options, "aspectRatio")?.let { raw ->
@@ -532,10 +559,22 @@ class NativeCameraModule(
       }
 
   override fun invalidate() {
+    runCatching { orientationMonitor.stop() }
     unsubscribeEvents?.invoke()
     unsubscribeEvents = null
     scope.cancel()
     super.invalidate()
+  }
+
+  private fun emitDeviceOrientation(sample: DeviceOrientationSample) {
+    emitSafe("onDeviceOrientationChanged") {
+      val payload = mapper.toWritableMap(sample)
+      if (eventSink != null) {
+        eventSink.emitDeviceOrientationChanged(payload)
+      } else {
+        emitOnDeviceOrientationChanged(payload)
+      }
+    }
   }
 
   private inline fun emitSafe(eventName: String, emit: () -> Unit) {
