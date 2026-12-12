@@ -29,6 +29,7 @@ import androidx.camera.core.CameraControl
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraState
 import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -145,11 +146,12 @@ internal data class RawJpegCaptureFilesResult(
     val cameraId: String,
 )
 
-/** Result of binding Preview + ImageCapture + VideoCapture with simultaneous-stream fallback. */
+/** Result of binding Preview + ImageCapture + VideoCapture (+ optional ImageAnalysis). */
 internal data class BoundUseCaseResult<T>(
     val camera: T,
     val hasBoundImageCapture: Boolean,
     val hasBoundVideoCapture: Boolean,
+    val hasBoundImageAnalysis: Boolean = false,
 )
 
 /**
@@ -190,23 +192,30 @@ internal fun <T> bindWithStreamFallback(
 internal fun <T> bindWithStreamPolicy(
     streamBindingMode: StreamBindingMode,
     preferVideoOnFallback: Boolean,
+    enableImageAnalysis: Boolean = false,
     bindBoth: () -> T,
     bindImageOnly: () -> T,
     bindVideoOnly: () -> T,
+    bindBothWithAnalysis: () -> T = bindBoth,
+    bindImageWithAnalysis: () -> T = bindImageOnly,
+    bindVideoWithAnalysis: () -> T = bindVideoOnly,
     onFallback: (Throwable) -> Unit = {},
-): BoundUseCaseResult<T> =
-    when (streamBindingMode) {
+): BoundUseCaseResult<T> {
+  if (!enableImageAnalysis) {
+    return when (streamBindingMode) {
       StreamBindingMode.STILL_FULL_RES ->
           BoundUseCaseResult(
               camera = bindImageOnly(),
               hasBoundImageCapture = true,
               hasBoundVideoCapture = false,
+              hasBoundImageAnalysis = false,
           )
       StreamBindingMode.VIDEO_ONLY ->
           BoundUseCaseResult(
               camera = bindVideoOnly(),
               hasBoundImageCapture = false,
               hasBoundVideoCapture = true,
+              hasBoundImageAnalysis = false,
           )
       StreamBindingMode.PHOTO_AND_VIDEO ->
           bindWithStreamFallback(
@@ -217,6 +226,82 @@ internal fun <T> bindWithStreamPolicy(
               onFallback = onFallback,
           )
     }
+  }
+
+  return when (streamBindingMode) {
+    StreamBindingMode.STILL_FULL_RES ->
+        try {
+          BoundUseCaseResult(
+              camera = bindImageWithAnalysis(),
+              hasBoundImageCapture = true,
+              hasBoundVideoCapture = false,
+              hasBoundImageAnalysis = true,
+          )
+        } catch (t: IllegalArgumentException) {
+          onFallback(t)
+          BoundUseCaseResult(
+              camera = bindImageOnly(),
+              hasBoundImageCapture = true,
+              hasBoundVideoCapture = false,
+              hasBoundImageAnalysis = false,
+          )
+        }
+    StreamBindingMode.VIDEO_ONLY ->
+        try {
+          BoundUseCaseResult(
+              camera = bindVideoWithAnalysis(),
+              hasBoundImageCapture = false,
+              hasBoundVideoCapture = true,
+              hasBoundImageAnalysis = true,
+          )
+        } catch (t: IllegalArgumentException) {
+          onFallback(t)
+          BoundUseCaseResult(
+              camera = bindVideoOnly(),
+              hasBoundImageCapture = false,
+              hasBoundVideoCapture = true,
+              hasBoundImageAnalysis = false,
+          )
+        }
+    StreamBindingMode.PHOTO_AND_VIDEO ->
+        try {
+          BoundUseCaseResult(
+              camera = bindBothWithAnalysis(),
+              hasBoundImageCapture = true,
+              hasBoundVideoCapture = true,
+              hasBoundImageAnalysis = true,
+          )
+        } catch (t: IllegalArgumentException) {
+          onFallback(t)
+          try {
+            if (preferVideoOnFallback) {
+              BoundUseCaseResult(
+                  camera = bindVideoWithAnalysis(),
+                  hasBoundImageCapture = false,
+                  hasBoundVideoCapture = true,
+                  hasBoundImageAnalysis = true,
+              )
+            } else {
+              BoundUseCaseResult(
+                  camera = bindImageWithAnalysis(),
+                  hasBoundImageCapture = true,
+                  hasBoundVideoCapture = false,
+                  hasBoundImageAnalysis = true,
+              )
+            }
+          } catch (fallbackError: IllegalArgumentException) {
+            onFallback(fallbackError)
+            bindWithStreamFallback(
+                preferVideoOnFallback = preferVideoOnFallback,
+                bindBoth = bindBoth,
+                bindImageOnly = bindImageOnly,
+                bindVideoOnly = bindVideoOnly,
+                onFallback = onFallback,
+            )
+          }
+        }
+  }
+}
 
 /** Callbacks delivered when the host [LifecycleOwner] moves between background and foreground. */
 internal interface SessionLifecycleCallbacks {
@@ -237,6 +322,9 @@ internal interface BoundCameraSession {
   val hasBoundVideoCapture: Boolean
     get() = false
 
+  val hasBoundImageAnalysis: Boolean
+    get() = false
+
   val boundOutputFormat: StillCaptureFormat
     get() = StillCaptureFormat.JPEG
 
@@ -245,6 +333,10 @@ internal interface BoundCameraSession {
   fun supportsSimultaneousRawJpeg(): Boolean = false
 
   fun setSurfaceProvider(provider: Preview.SurfaceProvider?)
+
+  fun setImageAnalyzer(executor: Executor, analyzer: (ImageProxy) -> Unit) {}
+
+  fun clearImageAnalyzer() {}
 
   fun observeCameraState(onEvent: (CameraHardwareStateEvent) -> Unit): () -> Unit
 
@@ -335,6 +427,7 @@ internal interface CameraSessionBackend {
       streamBindingMode: StreamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
       stillOutputFormat: StillCaptureFormat = StillCaptureFormat.JPEG,
       targetStillSize: SizeInfo? = null,
+      enableImageAnalysis: Boolean = false,
   ): BoundCameraSession
 
   fun unbindAll()
@@ -378,6 +471,7 @@ internal class AndroidCameraXSessionBackend(
       streamBindingMode: StreamBindingMode,
       stillOutputFormat: StillCaptureFormat,
       targetStillSize: SizeInfo?,
+      enableImageAnalysis: Boolean,
   ): BoundCameraSession {
     val provider = getOrCreateProvider()
     provider.unbindAll()
@@ -476,12 +570,24 @@ internal class AndroidCameraXSessionBackend(
             )
             .build()
     val videoCapture = VideoCapture.withOutput(recorder)
+    val imageAnalysis =
+        if (enableImageAnalysis) {
+          ImageAnalysis.Builder()
+              .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+              .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+              .setResolutionSelector(buildAnalysisResolutionSelector(aspectRatio))
+              .build()
+        } else {
+          null
+        }
 
     val boundResult =
         bindWithStreamPolicy(
             streamBindingMode = streamBindingMode,
             preferVideoOnFallback = preferVideoOnFallback,
+            enableImageAnalysis = imageAnalysis != null,
             bindBoth = {
+              provider.unbindAll()
               provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture, videoCapture)
             },
             bindImageOnly = {
@@ -492,11 +598,43 @@ internal class AndroidCameraXSessionBackend(
               provider.unbindAll()
               provider.bindToLifecycle(lifecycleOwner, selector, preview, videoCapture)
             },
+            bindBothWithAnalysis = {
+              provider.unbindAll()
+              provider.bindToLifecycle(
+                  lifecycleOwner,
+                  selector,
+                  preview,
+                  imageCapture,
+                  videoCapture,
+                  imageAnalysis!!,
+              )
+            },
+            bindImageWithAnalysis = {
+              provider.unbindAll()
+              provider.bindToLifecycle(
+                  lifecycleOwner,
+                  selector,
+                  preview,
+                  imageCapture,
+                  imageAnalysis!!,
+              )
+            },
+            bindVideoWithAnalysis = {
+              provider.unbindAll()
+              provider.bindToLifecycle(
+                  lifecycleOwner,
+                  selector,
+                  preview,
+                  videoCapture,
+                  imageAnalysis!!,
+              )
+            },
             onFallback = { error ->
               Log.w(
                   TAG,
-                  "Simultaneous Preview+ImageCapture+VideoCapture bind failed for cameraId=$cameraId; " +
-                      "falling back (preferVideo=$preferVideoOnFallback): ${error.message}",
+                  "Stream bind fallback triggered for cameraId=$cameraId " +
+                      "(mode=$streamBindingMode, analysis=${imageAnalysis != null}, " +
+                      "preferVideo=$preferVideoOnFallback): ${error.message}",
               )
             },
         )
@@ -515,6 +653,7 @@ internal class AndroidCameraXSessionBackend(
         preview = preview,
         imageCapture = if (boundResult.hasBoundImageCapture) imageCapture else null,
         videoCapture = if (boundResult.hasBoundVideoCapture) videoCapture else null,
+        imageAnalysis = if (boundResult.hasBoundImageAnalysis) imageAnalysis else null,
         resolvedCameraId = resolvedId,
         boundOutputFormat = stillOutputFormat,
         ioExecutor = ioExecutor,
@@ -602,6 +741,25 @@ internal class AndroidCameraXSessionBackend(
     return ResolutionSelector.Builder().setAspectRatioStrategy(strategy).build()
   }
 
+  private fun buildAnalysisResolutionSelector(aspectRatio: String): ResolutionSelector {
+    val is16x9 = aspectRatio == "16:9"
+    val aspectStrategy =
+        AspectRatioStrategy(
+            if (is16x9) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3,
+            AspectRatioStrategy.FALLBACK_RULE_AUTO,
+        )
+    val targetSize = if (is16x9) Size(640, 360) else Size(640, 480)
+    return ResolutionSelector.Builder()
+        .setAspectRatioStrategy(aspectStrategy)
+        .setResolutionStrategy(
+            ResolutionStrategy(
+                targetSize,
+                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+            ),
+        )
+        .build()
+  }
+
   private fun buildImageResolutionSelector(
       aspectRatio: String,
       stillOutputFormat: StillCaptureFormat,
@@ -668,6 +826,7 @@ internal class AndroidCameraXSessionBackend(
       private val preview: Preview,
       private val imageCapture: ImageCapture?,
       private val videoCapture: VideoCapture<Recorder>?,
+      private val imageAnalysis: ImageAnalysis?,
       override val resolvedCameraId: String?,
       override val boundOutputFormat: StillCaptureFormat,
       private val ioExecutor: Executor,
@@ -682,6 +841,9 @@ internal class AndroidCameraXSessionBackend(
 
     override val hasBoundVideoCapture: Boolean
       get() = videoCapture != null
+
+    override val hasBoundImageAnalysis: Boolean
+      get() = imageAnalysis != null
 
     override fun supportsRawOutput(): Boolean =
         runCatching {
@@ -699,6 +861,14 @@ internal class AndroidCameraXSessionBackend(
 
     override fun setSurfaceProvider(provider: Preview.SurfaceProvider?) {
       preview.setSurfaceProvider(provider)
+    }
+
+    override fun setImageAnalyzer(executor: Executor, analyzer: (ImageProxy) -> Unit) {
+      imageAnalysis?.setAnalyzer(executor) { imageProxy -> analyzer(imageProxy) }
+    }
+
+    override fun clearImageAnalyzer() {
+      imageAnalysis?.clearAnalyzer()
     }
 
     override fun observeCameraState(onEvent: (CameraHardwareStateEvent) -> Unit): () -> Unit {

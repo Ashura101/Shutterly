@@ -83,6 +83,7 @@ data class CameraStateChangedEvent(
     val hasAttachedSurface: Boolean,
     val hasBoundImageCapture: Boolean,
     val hasBoundVideoCapture: Boolean = false,
+    val hasBoundImageAnalysis: Boolean = false,
     val activeCaptureFormat: String = StillCaptureFormat.JPEG.name,
     val isFullResStillMode: Boolean = false,
     val errorCode: String? = null,
@@ -249,6 +250,8 @@ interface CameraSessionEventListener {
   fun onProTelemetryChanged(event: ProTelemetryEvent) {}
 
   fun onBurstCaptureEvent(event: BurstCaptureEvent) {}
+
+  fun onHistogramUpdated(event: HistogramUpdatedEvent) {}
 }
 
 /** Provides CameraX [MeteringPoint] instances from normalized `[0..1]` preview coordinates. */

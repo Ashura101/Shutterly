@@ -135,6 +135,7 @@ export type CameraPreviewStatusPayload = {
   hasAttachedSurface: boolean;
   hasBoundImageCapture: boolean;
   hasBoundVideoCapture?: boolean;
+  hasBoundImageAnalysis?: boolean;
   sessionState?: string;
   activeCaptureFormat?: string;
   isFullResStillMode?: boolean;
@@ -194,6 +195,7 @@ export type CameraStateChangedEventPayload = {
   hasAttachedSurface: boolean;
   hasBoundImageCapture: boolean;
   hasBoundVideoCapture?: boolean;
+  hasBoundImageAnalysis?: boolean;
   activeCaptureFormat?: string;
   isFullResStillMode?: boolean;
   errorCode?: string;
@@ -517,6 +519,42 @@ export type ProTelemetryEventPayload = {
   timestampMs: number;
 };
 
+export type MonitoringConfigPatchPayload = {
+  histogramEnabled?: boolean;
+  rgbHistogramEnabled?: boolean;
+  focusPeakingEnabled?: boolean;
+  focusPeakingColor?: string;
+  focusPeakingSensitivity?: number;
+  zebraEnabled?: boolean;
+  zebraThreshold?: number;
+};
+
+export type MonitoringStatusPayload = {
+  histogramEnabled: boolean;
+  rgbHistogramEnabled: boolean;
+  focusPeakingEnabled: boolean;
+  focusPeakingActive: boolean;
+  focusPeakingColor: string;
+  focusPeakingSensitivity: number;
+  zebraEnabled: boolean;
+  zebraThreshold: number;
+  isAnalyzerAttached: boolean;
+  isFixedFocus: boolean;
+};
+
+export type HistogramUpdatedEventPayload = {
+  cameraId: string;
+  bins: ReadonlyArray<number>;
+  redBins?: ReadonlyArray<number>;
+  greenBins?: ReadonlyArray<number>;
+  blueBins?: ReadonlyArray<number>;
+  meanLuminance: number;
+  shadowClippingRatio: number;
+  highlightClippingRatio: number;
+  sampleCount: number;
+  timestampMs: number;
+};
+
 export interface Spec extends TurboModule {
   getCameraCapabilities(): Promise<CameraCapabilityMatrixPayload>;
   startPreview(
@@ -568,6 +606,11 @@ export interface Spec extends TurboModule {
   ): Promise<BurstCaptureStatusPayload>;
   stopBurstCapture(): Promise<BurstCaptureResultPayload>;
   getBurstCaptureStatus(): Promise<BurstCaptureStatusPayload>;
+  getMonitoringConfig(): Promise<MonitoringStatusPayload>;
+  setMonitoringConfig(
+    patch: MonitoringConfigPatchPayload,
+  ): Promise<MonitoringStatusPayload>;
+  resetMonitoringConfig(): Promise<MonitoringStatusPayload>;
 
   readonly onCameraStateChanged: CodegenTypes.EventEmitter<CameraStateChangedEventPayload>;
   readonly onFocusStateChanged: CodegenTypes.EventEmitter<FocusStateChangedEventPayload>;
@@ -577,6 +620,7 @@ export interface Spec extends TurboModule {
   readonly onDeviceOrientationChanged: CodegenTypes.EventEmitter<DeviceOrientationEventPayload>;
   readonly onProTelemetryChanged: CodegenTypes.EventEmitter<ProTelemetryEventPayload>;
   readonly onBurstCaptureEvent: CodegenTypes.EventEmitter<BurstCaptureEventPayload>;
+  readonly onHistogramUpdated: CodegenTypes.EventEmitter<HistogramUpdatedEventPayload>;
 }
 
 export default TurboModuleRegistry.get<Spec>('NativeCamera');

@@ -23,6 +23,9 @@ import NativeCamera, {
   type CameraZoomStatePayload,
   type DeviceOrientationEventPayload,
   type FocusStateChangedEventPayload,
+  type HistogramUpdatedEventPayload,
+  type MonitoringConfigPatchPayload,
+  type MonitoringStatusPayload,
   type PhotoCaptureResultPayload,
   type PreservedExifMetadataPayload,
   type ProControlStatePayload,
@@ -79,6 +82,33 @@ export type CameraSessionLifecycleState =
   | 'RECORDING'
   | 'RECOVERING'
   | 'ERROR';
+
+export type FocusPeakingColor =
+  | 'RED'
+  | 'GREEN'
+  | 'BLUE'
+  | 'YELLOW'
+  | 'CYAN'
+  | 'WHITE';
+
+export type MonitoringConfigPatch = {
+  histogramEnabled?: boolean;
+  rgbHistogramEnabled?: boolean;
+  focusPeakingEnabled?: boolean;
+  focusPeakingColor?: FocusPeakingColor;
+  focusPeakingSensitivity?: number;
+  zebraEnabled?: boolean;
+  zebraThreshold?: number;
+};
+
+export type MonitoringStatus = Omit<
+  MonitoringStatusPayload,
+  'focusPeakingColor'
+> & {
+  focusPeakingColor: FocusPeakingColor;
+};
+
+export type HistogramUpdatedEvent = HistogramUpdatedEventPayload;
 
 export type CameraFocusStateResult = Omit<CameraFocusStatePayload, 'state'> & {
   state: CameraFocusState;
@@ -1111,6 +1141,92 @@ export function addProTelemetryListener(
   });
 }
 
+export function clampFocusPeakingSensitivity(sensitivity: number): number {
+  if (!Number.isFinite(sensitivity)) {
+    return 0.5;
+  }
+  return Math.min(1.0, Math.max(0.1, sensitivity));
+}
+
+export function clampZebraThreshold(threshold: number): number {
+  if (!Number.isFinite(threshold)) {
+    return 0.95;
+  }
+  return Math.min(1.0, Math.max(0.7, threshold));
+}
+
+export async function getMonitoringConfig(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<MonitoringStatus> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.getMonitoringConfig();
+  return normalizeMonitoringStatus(payload);
+}
+
+export async function setMonitoringConfig(
+  patch: MonitoringConfigPatch,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<MonitoringStatus> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payloadPatch: MonitoringConfigPatchPayload = {
+    ...(patch.histogramEnabled !== undefined
+      ? { histogramEnabled: Boolean(patch.histogramEnabled) }
+      : {}),
+    ...(patch.rgbHistogramEnabled !== undefined
+      ? { rgbHistogramEnabled: Boolean(patch.rgbHistogramEnabled) }
+      : {}),
+    ...(patch.focusPeakingEnabled !== undefined
+      ? { focusPeakingEnabled: Boolean(patch.focusPeakingEnabled) }
+      : {}),
+    ...(patch.focusPeakingColor !== undefined
+      ? { focusPeakingColor: patch.focusPeakingColor }
+      : {}),
+    ...(patch.focusPeakingSensitivity !== undefined &&
+    Number.isFinite(patch.focusPeakingSensitivity)
+      ? {
+          focusPeakingSensitivity: clampFocusPeakingSensitivity(
+            patch.focusPeakingSensitivity,
+          ),
+        }
+      : {}),
+    ...(patch.zebraEnabled !== undefined
+      ? { zebraEnabled: Boolean(patch.zebraEnabled) }
+      : {}),
+    ...(patch.zebraThreshold !== undefined &&
+    Number.isFinite(patch.zebraThreshold)
+      ? { zebraThreshold: clampZebraThreshold(patch.zebraThreshold) }
+      : {}),
+  };
+  const payload = await nativeModule.setMonitoringConfig(payloadPatch);
+  return normalizeMonitoringStatus(payload);
+}
+
+export async function resetMonitoringConfig(
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): Promise<MonitoringStatus> {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  const payload = await nativeModule.resetMonitoringConfig();
+  return normalizeMonitoringStatus(payload);
+}
+
+export function addHistogramListener(
+  listener: (event: HistogramUpdatedEvent) => void,
+  nativeModule: NativeCameraSpec | null | undefined = NativeCamera,
+): EventSubscription {
+  if (!nativeModule) {
+    throw new NativeBridgeUnavailableError('NativeCamera');
+  }
+  return nativeModule.onHistogramUpdated(payload => {
+    listener(normalizeHistogramUpdatedEvent(payload));
+  });
+}
+
 export function normalizeCameraZoomState(
   payload: CameraZoomStatePayload,
 ): CameraZoomState {
@@ -1208,6 +1324,9 @@ export function normalizeCameraStateChangedEvent(
     hasBoundImageCapture: Boolean(payload.hasBoundImageCapture),
     ...(payload.hasBoundVideoCapture != null
       ? { hasBoundVideoCapture: Boolean(payload.hasBoundVideoCapture) }
+      : {}),
+    ...(payload.hasBoundImageAnalysis != null
+      ? { hasBoundImageAnalysis: Boolean(payload.hasBoundImageAnalysis) }
       : {}),
     ...(payload.activeCaptureFormat
       ? { activeCaptureFormat: normalizeStillCaptureFormat(payload.activeCaptureFormat) }
@@ -1935,4 +2054,90 @@ function normalizeBurstCaptureState(
 function normalizeLabel(value: string | undefined): string {
   const trimmed = value?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : 'unknown';
+}
+
+function normalizeFocusPeakingColor(
+  value: string | undefined,
+): FocusPeakingColor {
+  const upper = value?.trim().toUpperCase();
+  switch (upper) {
+    case 'GREEN':
+    case 'BLUE':
+    case 'YELLOW':
+    case 'CYAN':
+    case 'WHITE':
+      return upper;
+    default:
+      return 'RED';
+  }
+}
+
+function normalizeHistogramBinArray(
+  bins: ReadonlyArray<number> | undefined,
+): ReadonlyArray<number> {
+  if (!Array.isArray(bins)) {
+    return Array.from({ length: 64 }, () => 0);
+  }
+  return Array.from({ length: 64 }, (_, index) => {
+    const raw = bins[index];
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+      return 0;
+    }
+    return Math.min(1, Math.max(0, raw));
+  });
+}
+
+export function normalizeMonitoringStatus(
+  payload: MonitoringStatusPayload,
+): MonitoringStatus {
+  const isFixedFocus = Boolean(payload.isFixedFocus);
+  const focusPeakingEnabled = Boolean(payload.focusPeakingEnabled);
+  return {
+    histogramEnabled: Boolean(payload.histogramEnabled),
+    rgbHistogramEnabled: Boolean(payload.rgbHistogramEnabled),
+    focusPeakingEnabled,
+    focusPeakingActive:
+      payload.focusPeakingActive != null
+        ? Boolean(payload.focusPeakingActive) && !isFixedFocus
+        : focusPeakingEnabled && !isFixedFocus,
+    focusPeakingColor: normalizeFocusPeakingColor(payload.focusPeakingColor),
+    focusPeakingSensitivity: clampFocusPeakingSensitivity(
+      payload.focusPeakingSensitivity,
+    ),
+    zebraEnabled: Boolean(payload.zebraEnabled),
+    zebraThreshold: clampZebraThreshold(payload.zebraThreshold),
+    isAnalyzerAttached: Boolean(payload.isAnalyzerAttached),
+    isFixedFocus,
+  };
+}
+
+export function normalizeHistogramUpdatedEvent(
+  payload: HistogramUpdatedEventPayload,
+): HistogramUpdatedEvent {
+  return {
+    cameraId: normalizeLabel(payload.cameraId),
+    bins: normalizeHistogramBinArray(payload.bins),
+    ...(Array.isArray(payload.redBins)
+      ? { redBins: normalizeHistogramBinArray(payload.redBins) }
+      : {}),
+    ...(Array.isArray(payload.greenBins)
+      ? { greenBins: normalizeHistogramBinArray(payload.greenBins) }
+      : {}),
+    ...(Array.isArray(payload.blueBins)
+      ? { blueBins: normalizeHistogramBinArray(payload.blueBins) }
+      : {}),
+    meanLuminance: Number.isFinite(payload.meanLuminance)
+      ? Math.min(1, Math.max(0, payload.meanLuminance))
+      : 0,
+    shadowClippingRatio: Number.isFinite(payload.shadowClippingRatio)
+      ? Math.min(1, Math.max(0, payload.shadowClippingRatio))
+      : 0,
+    highlightClippingRatio: Number.isFinite(payload.highlightClippingRatio)
+      ? Math.min(1, Math.max(0, payload.highlightClippingRatio))
+      : 0,
+    sampleCount: Number.isFinite(payload.sampleCount)
+      ? Math.max(0, Math.trunc(payload.sampleCount))
+      : 0,
+    timestampMs: Number.isFinite(payload.timestampMs) ? payload.timestampMs : 0,
+  };
 }

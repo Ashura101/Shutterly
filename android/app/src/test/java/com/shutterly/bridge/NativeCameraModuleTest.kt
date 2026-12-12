@@ -26,8 +26,12 @@ import com.shutterly.camera.CameraStateChangedEvent
 import com.shutterly.camera.CameraWhiteBalanceMode
 import com.shutterly.camera.CameraZoomState
 import com.shutterly.camera.CapturePhotoOptions
+import com.shutterly.camera.FocusPeakingColor
 import com.shutterly.camera.FocusStateChangedEvent
+import com.shutterly.camera.HistogramUpdatedEvent
 import com.shutterly.camera.ManualLensOptions
+import com.shutterly.camera.MonitoringConfigPatch
+import com.shutterly.camera.MonitoringStatus
 import com.shutterly.camera.PhotoCaptureResult
 import com.shutterly.camera.ProControlMode
 import com.shutterly.camera.ProControlState
@@ -845,6 +849,107 @@ class NativeCameraModuleTest {
           promise.reject(NativeCameraModule.ERROR_INVALID_ARGUMENT, any<String>(), any<Throwable>())
         }
         verify(exactly = 1) { eventSink.emitBurstCaptureEvent(eventMap) }
+        module.invalidate()
+      }
+
+  @Test
+  fun `monitoring commands validate arguments, delegate to sessionManager, and forward histogram events`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val reactContext = mockk<ReactApplicationContext>(relaxed = true)
+        val sessionManager = mockk<CameraSessionManager>()
+        val listenerSlot = slot<CameraSessionEventListener>()
+        every { sessionManager.addEventListener(capture(listenerSlot)) } returns {}
+
+        val mapper = mockk<CameraCapabilityMapper>()
+        val eventSink = mockk<CameraBridgeEventSink>(relaxed = true)
+        val promise = mockk<Promise>(relaxed = true)
+
+        val status =
+            MonitoringStatus(
+                histogramEnabled = true,
+                rgbHistogramEnabled = false,
+                focusPeakingEnabled = true,
+                focusPeakingActive = true,
+                focusPeakingColor = FocusPeakingColor.GREEN,
+                focusPeakingSensitivity = 0.6f,
+                zebraEnabled = true,
+                zebraThreshold = 0.95f,
+                isAnalyzerAttached = true,
+                isFixedFocus = false,
+            )
+        val histEvent =
+            HistogramUpdatedEvent(
+                cameraId = "0",
+                bins = List(64) { 0.5 },
+                meanLuminance = 0.5,
+                shadowClippingRatio = 0.0,
+                highlightClippingRatio = 0.0,
+                sampleCount = 1000,
+                timestampMs = 456L,
+            )
+
+        val statusMap = mockk<WritableMap>()
+        val histMap = mockk<WritableMap>()
+
+        every { sessionManager.getMonitoringConfig() } returns status
+        coEvery {
+          sessionManager.setMonitoringConfig(
+              MonitoringConfigPatch(
+                  histogramEnabled = true,
+                  focusPeakingEnabled = true,
+                  focusPeakingColor = FocusPeakingColor.GREEN,
+                  focusPeakingSensitivity = 0.6f,
+                  zebraEnabled = true,
+                  zebraThreshold = 0.95f,
+              ),
+          )
+        } returns status
+        coEvery { sessionManager.resetMonitoringConfig() } returns MonitoringStatus()
+        every { mapper.toWritableMap(any<MonitoringStatus>()) } returns statusMap
+        every { mapper.toWritableMap(histEvent) } returns histMap
+
+        val module =
+            NativeCameraModule(
+                reactContext = reactContext,
+                sessionManager = sessionManager,
+                mapper = mapper,
+                dispatcher = dispatcher,
+                eventSink = eventSink,
+                preferencesRepository = createPreferencesRepoMock(),
+            )
+
+        module.getMonitoringConfig(promise)
+        module.setMonitoringConfig(
+            mockReadableMap(
+                strings = mapOf("focusPeakingColor" to "GREEN"),
+                numbers = mapOf("focusPeakingSensitivity" to 0.6, "zebraThreshold" to 0.95),
+                booleans =
+                    mapOf(
+                        "histogramEnabled" to true,
+                        "focusPeakingEnabled" to true,
+                        "zebraEnabled" to true,
+                    ),
+            ),
+            promise,
+        )
+        module.resetMonitoringConfig(promise)
+        module.setMonitoringConfig(
+            mockReadableMap(strings = mapOf("focusPeakingColor" to "PURPLE")),
+            promise,
+        )
+        module.setMonitoringConfig(
+            mockReadableMap(numbers = mapOf("zebraThreshold" to Double.NaN)),
+            promise,
+        )
+        listenerSlot.captured.onHistogramUpdated(histEvent)
+        advanceUntilIdle()
+
+        verify(exactly = 3) { promise.resolve(statusMap) }
+        verify(exactly = 2) {
+          promise.reject(NativeCameraModule.ERROR_INVALID_ARGUMENT, any<String>(), any<Throwable>())
+        }
+        verify(exactly = 1) { eventSink.emitHistogramUpdated(histMap) }
         module.invalidate()
       }
 

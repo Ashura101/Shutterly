@@ -3,6 +3,7 @@ import {
   addCameraStateListener,
   addDeviceOrientationListener,
   addFocusStateListener,
+  addHistogramListener,
   addProTelemetryListener,
   addShutterListener,
   addVideoRecordingListener,
@@ -13,22 +14,28 @@ import {
   clampColorTemperatureKelvin,
   clampExposureCompensationIndex,
   clampFocusDistanceDiopters,
+  clampFocusPeakingSensitivity,
   clampFocusPoint,
   clampIso,
   clampLinearZoom,
   clampShutterSpeedNs,
+  clampZebraThreshold,
   clampZoomRatio,
   focusCameraAtPoint,
   getBurstCaptureStatus,
   getCameraCapabilities,
   getCameraPreferences,
+  getMonitoringConfig,
   getProControlState,
   getStillCaptureConfig,
   getSupportedStillResolutions,
   getVideoRecordingStatus,
   isNativeCameraAvailable,
   normalizeCameraCapabilityMatrix,
+  normalizeHistogramUpdatedEvent,
+  normalizeMonitoringStatus,
   pauseVideoRecording,
+  resetMonitoringConfig,
   resetProControls,
   resumeVideoRecording,
   selectManualLens,
@@ -37,6 +44,7 @@ import {
   setCameraFlashMode,
   setCameraLinearZoom,
   setCameraZoomRatio,
+  setMonitoringConfig,
   setProControls,
   setStillCaptureConfig,
   startBurstCapture,
@@ -56,6 +64,7 @@ import type {
   CameraStateChangedEventPayload,
   DeviceOrientationEventPayload,
   FocusStateChangedEventPayload,
+  HistogramUpdatedEventPayload,
   ProTelemetryEventPayload,
   ShutterEventPayload,
   Spec as NativeCameraSpec,
@@ -429,6 +438,43 @@ function createFakeSpec(
       maxFrames: 20,
     }),
     onBurstCaptureEvent: jest.fn().mockReturnValue({ remove: jest.fn() }),
+    getMonitoringConfig: jest.fn().mockResolvedValue({
+      histogramEnabled: false,
+      rgbHistogramEnabled: false,
+      focusPeakingEnabled: false,
+      focusPeakingActive: false,
+      focusPeakingColor: 'RED',
+      focusPeakingSensitivity: 0.5,
+      zebraEnabled: false,
+      zebraThreshold: 0.95,
+      isAnalyzerAttached: false,
+      isFixedFocus: false,
+    }),
+    setMonitoringConfig: jest.fn().mockResolvedValue({
+      histogramEnabled: true,
+      rgbHistogramEnabled: true,
+      focusPeakingEnabled: true,
+      focusPeakingActive: true,
+      focusPeakingColor: 'CYAN',
+      focusPeakingSensitivity: 0.8,
+      zebraEnabled: true,
+      zebraThreshold: 0.9,
+      isAnalyzerAttached: true,
+      isFixedFocus: false,
+    }),
+    resetMonitoringConfig: jest.fn().mockResolvedValue({
+      histogramEnabled: false,
+      rgbHistogramEnabled: false,
+      focusPeakingEnabled: false,
+      focusPeakingActive: false,
+      focusPeakingColor: 'RED',
+      focusPeakingSensitivity: 0.5,
+      zebraEnabled: false,
+      zebraThreshold: 0.95,
+      isAnalyzerAttached: false,
+      isFixedFocus: false,
+    }),
+    onHistogramUpdated: jest.fn().mockReturnValue({ remove: jest.fn() }),
     getConstants: () => ({}),
     ...overrides,
   };
@@ -1193,5 +1239,117 @@ describe('NativeCamera TS wrapper', () => {
     );
     burstSub.remove();
     expect(removeBurstListener).toHaveBeenCalledTimes(1);
+  });
+
+  it('clamps monitoring settings, guards fixed-focus peaking, and normalizes onHistogramUpdated events', async () => {
+    expect(clampFocusPeakingSensitivity(0.01)).toBe(0.1);
+    expect(clampFocusPeakingSensitivity(1.5)).toBe(1.0);
+    expect(clampFocusPeakingSensitivity(Number.NaN)).toBe(0.5);
+    expect(clampZebraThreshold(0.5)).toBe(0.7);
+    expect(clampZebraThreshold(1.2)).toBe(1.0);
+    expect(clampZebraThreshold(Number.NaN)).toBe(0.95);
+
+    const fixedStatus = normalizeMonitoringStatus({
+      histogramEnabled: true,
+      rgbHistogramEnabled: false,
+      focusPeakingEnabled: true,
+      focusPeakingActive: true,
+      focusPeakingColor: ' cyan ',
+      focusPeakingSensitivity: 2.0,
+      zebraEnabled: true,
+      zebraThreshold: 0.4,
+      isAnalyzerAttached: true,
+      isFixedFocus: true,
+    });
+    expect(fixedStatus.focusPeakingActive).toBe(false);
+    expect(fixedStatus.focusPeakingColor).toBe('CYAN');
+    expect(fixedStatus.focusPeakingSensitivity).toBe(1.0);
+    expect(fixedStatus.zebraThreshold).toBe(0.7);
+
+    const normalizedHist = normalizeHistogramUpdatedEvent({
+      cameraId: ' 0 ',
+      bins: [1.4, -0.2, 0.5],
+      redBins: [0.25],
+      meanLuminance: 1.5,
+      shadowClippingRatio: -0.1,
+      highlightClippingRatio: 0.3,
+      sampleCount: 76800.7,
+      timestampMs: 999,
+    });
+    expect(normalizedHist.cameraId).toBe('0');
+    expect(normalizedHist.bins).toHaveLength(64);
+    expect(normalizedHist.bins[0]).toBe(1);
+    expect(normalizedHist.bins[1]).toBe(0);
+    expect(normalizedHist.bins[2]).toBe(0.5);
+    expect(normalizedHist.redBins).toHaveLength(64);
+    expect(normalizedHist.redBins?.[0]).toBe(0.25);
+    expect(normalizedHist.meanLuminance).toBe(1);
+    expect(normalizedHist.shadowClippingRatio).toBe(0);
+    expect(normalizedHist.sampleCount).toBe(76800);
+
+    let histogramHandler:
+      | ((payload: HistogramUpdatedEventPayload) => void)
+      | undefined;
+    const removeHistListener = jest.fn();
+    const fakeSpec = createFakeSpec({
+      onHistogramUpdated: jest.fn().mockImplementation(handler => {
+        histogramHandler = handler;
+        return { remove: removeHistListener };
+      }),
+    });
+
+    const initial = await getMonitoringConfig(fakeSpec);
+    expect(initial.isAnalyzerAttached).toBe(false);
+
+    const updated = await setMonitoringConfig(
+      {
+        histogramEnabled: true,
+        rgbHistogramEnabled: true,
+        focusPeakingEnabled: true,
+        focusPeakingColor: 'CYAN',
+        focusPeakingSensitivity: 1.8,
+        zebraEnabled: true,
+        zebraThreshold: 0.5,
+      },
+      fakeSpec,
+    );
+    expect(fakeSpec.setMonitoringConfig).toHaveBeenCalledWith({
+      histogramEnabled: true,
+      rgbHistogramEnabled: true,
+      focusPeakingEnabled: true,
+      focusPeakingColor: 'CYAN',
+      focusPeakingSensitivity: 1.0,
+      zebraEnabled: true,
+      zebraThreshold: 0.7,
+    });
+    expect(updated.isAnalyzerAttached).toBe(true);
+    expect(updated.focusPeakingActive).toBe(true);
+
+    const reset = await resetMonitoringConfig(fakeSpec);
+    expect(reset.isAnalyzerAttached).toBe(false);
+
+    const histListener = jest.fn();
+    const histSub = addHistogramListener(histListener, fakeSpec);
+    histogramHandler?.({
+      cameraId: ' 0 ',
+      bins: [0.5, 1.0],
+      meanLuminance: 0.45,
+      shadowClippingRatio: 0.02,
+      highlightClippingRatio: 0.08,
+      sampleCount: 19200,
+      timestampMs: 777,
+    });
+    expect(histListener).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cameraId: '0',
+        meanLuminance: 0.45,
+        sampleCount: 19200,
+      }),
+    );
+    histSub.remove();
+    expect(removeHistListener).toHaveBeenCalledTimes(1);
+    await expect(getMonitoringConfig(null)).rejects.toThrow(
+      NativeBridgeUnavailableError,
+    );
   });
 });

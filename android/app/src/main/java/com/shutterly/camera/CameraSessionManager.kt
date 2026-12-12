@@ -10,6 +10,7 @@ import android.view.Display
 import android.view.Surface
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.core.content.ContextCompat
@@ -62,6 +63,7 @@ data class CameraPreviewStatus(
     val hasBoundImageCapture: Boolean,
     val sessionState: String = if (isPreviewActive) "PREVIEWING" else "IDLE",
     val hasBoundVideoCapture: Boolean = false,
+    val hasBoundImageAnalysis: Boolean = false,
     val activeCaptureFormat: String = StillCaptureFormat.JPEG.name,
     val isFullResStillMode: Boolean = false,
 )
@@ -113,6 +115,8 @@ class CameraSessionManager internal constructor(
     },
     private val heifEncoder: HeifStillEncoder = AndroidHeifStillEncoder(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val histogramThrottleMs: Long = DEFAULT_HISTOGRAM_THROTTLE_MS,
+    private val analyzerExecutor: Executor? = null,
 ) {
 
   private data class DesiredPreviewConfig(
@@ -124,6 +128,7 @@ class CameraSessionManager internal constructor(
       val streamBindingMode: StreamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
       val stillOutputFormat: StillCaptureFormat = StillCaptureFormat.JPEG,
       val targetStillSize: SizeInfo? = null,
+      val enableImageAnalysis: Boolean = false,
   )
 
   private class ActiveBurstTracker(
@@ -304,6 +309,33 @@ class CameraSessionManager internal constructor(
         eventListeners.forEach { it.onBurstCaptureEvent(event) }
       }
 
+  private val histogramThrottler =
+      EventThrottler<HistogramUpdatedEvent>(
+          scope = scope,
+          minIntervalMs = histogramThrottleMs,
+          clockMs = clockMs,
+          areEquivalent = { a, b ->
+            a.cameraId == b.cameraId &&
+                a.sampleCount == b.sampleCount &&
+                a.bins == b.bins &&
+                a.redBins == b.redBins &&
+                a.greenBins == b.greenBins &&
+                a.blueBins == b.blueBins
+          },
+      ) { event ->
+        eventListeners.forEach { it.onHistogramUpdated(event) }
+      }
+
+  private val analyzerExecutorDelegate: Executor by lazy {
+    analyzerExecutor
+        ?: Executors.newSingleThreadExecutor { runnable ->
+          Thread(runnable, "ShutterlyFrameAnalyzer").apply { isDaemon = true }
+        }
+  }
+  private val monitoringProcessor = MonitoringFrameProcessor(clockMs = clockMs)
+  private val monitoringOverlayGeneration = AtomicLong(0L)
+  private val monitoringHistogramGeneration = AtomicLong(0L)
+
   private val stateMachine =
       CameraSessionStateMachine(
           onStateChanged = { state -> submitCameraStateEvent(state) },
@@ -333,6 +365,8 @@ class CameraSessionManager internal constructor(
   @Volatile private var currentProControls: ProControlState = ProControlState()
   @Volatile private var latestLiveTelemetry: LiveCaptureTelemetry? = null
   @Volatile private var lockedFocusDistanceFallback: Float? = null
+  @Volatile private var currentMonitoringConfig: MonitoringConfig = MonitoringConfig()
+  @Volatile private var monitoringOverlaySink: MonitoringOverlaySink? = null
 
   private var observedLifecycleOwnerRef: WeakReference<LifecycleOwner>? = null
   private var lifecycleUnsubscribe: (() -> Unit)? = null
@@ -385,6 +419,22 @@ class CameraSessionManager internal constructor(
     }
   }
 
+  /** Attaches the native preview overlay sink for Focus Peaking and Zebra warnings. */
+  fun attachMonitoringOverlaySink(sink: MonitoringOverlaySink) {
+    monitoringOverlaySink = sink
+    if (!shouldRenderAnyOverlay()) {
+      sink.clear()
+    }
+  }
+
+  /** Detaches the native preview overlay sink when its view unmounts. */
+  fun detachMonitoringOverlaySink(sink: MonitoringOverlaySink) {
+    if (monitoringOverlaySink === sink) {
+      sink.clear()
+      monitoringOverlaySink = null
+    }
+  }
+
   /** Registers a listener for throttled state, focus, and zoom events; returns an unsubscribe fn. */
   fun addEventListener(listener: CameraSessionEventListener): () -> Unit {
     eventListeners.add(listener)
@@ -411,6 +461,7 @@ class CameraSessionManager internal constructor(
         hasBoundImageCapture = session?.hasBoundImageCapture == true,
         sessionState = state.stateName,
         hasBoundVideoCapture = session?.hasBoundVideoCapture == true,
+        hasBoundImageAnalysis = session?.hasBoundImageAnalysis == true,
         activeCaptureFormat = (session?.boundOutputFormat ?: currentStillConfig.format).name,
         isFullResStillMode = currentStillConfig.requiresFullResStillBinding,
     )
@@ -493,6 +544,7 @@ class CameraSessionManager internal constructor(
         detachZoomStateObserver()
         detachTelemetryObserver()
         detachLifecycleObserver()
+        activeSession?.clearImageAnalyzer()
         activeSession?.setSurfaceProvider(null)
         backend.unbindAll()
         activeSession = null
@@ -503,6 +555,11 @@ class CameraSessionManager internal constructor(
         videoEventThrottler.reset()
         proTelemetryThrottler.reset()
         burstEventThrottler.reset()
+        histogramThrottler.reset()
+        monitoringOverlayGeneration.incrementAndGet()
+        monitoringHistogramGeneration.incrementAndGet()
+        monitoringOverlaySink?.clear()
+        currentMonitoringConfig = MonitoringConfig()
         activeCameraId = null
         activeLensFacing = null
         currentZoomRatio = 1.0f
@@ -592,6 +649,66 @@ class CameraSessionManager internal constructor(
     onZoomOrLensStateChanged(session, cameraId, zoomState.zoomRatio)
     return zoomState
   }
+
+  /** Returns the active native monitoring tools configuration and attachment status. */
+  fun getMonitoringConfig(): MonitoringStatus = buildMonitoringStatus()
+
+  /**
+   * Updates native monitoring tools (histogram, focus peaking, zebra warnings). Attaches or
+   * detaches CameraX `ImageAnalysis` dynamically only when the overall enabled state changes.
+   */
+  suspend fun setMonitoringConfig(patch: MonitoringConfigPatch): MonitoringStatus =
+      sessionMutex.withLock {
+        val previous = currentMonitoringConfig
+        val next = MonitoringConfigResolver.applyPatch(previous, patch)
+        currentMonitoringConfig = next
+
+        if (!next.histogramEnabled || !next.rgbHistogramEnabled) {
+          monitoringHistogramGeneration.incrementAndGet()
+          if (!next.histogramEnabled) {
+            histogramThrottler.reset()
+          }
+        }
+        if (!next.requiresOverlayOutput || !shouldRenderAnyOverlay(next)) {
+          monitoringOverlayGeneration.incrementAndGet()
+          monitoringOverlaySink?.clear()
+        }
+
+        val needsAnalysis = next.requiresImageAnalysis
+        val session = activeSession
+        val existingDesired = desiredConfig
+        if (existingDesired != null) {
+          val updatedDesired = existingDesired.copy(enableImageAnalysis = needsAnalysis)
+          desiredConfig = updatedDesired
+          val bindingMismatch =
+              session != null && (session.hasBoundImageAnalysis != needsAnalysis)
+          val recordingOrBurstActive =
+              activeRecording != null ||
+                  stateMachine.current is CameraSessionState.Recording ||
+                  activeBurst != null
+          if (bindingMismatch && !recordingOrBurstActive) {
+            rebindPreservingControlsLocked(updatedDesired)
+          } else if (session != null && !needsAnalysis) {
+            session.clearImageAnalyzer()
+          }
+        }
+
+        buildMonitoringStatus()
+      }
+
+  /** Disables all native monitoring tools and detaches `ImageAnalysis` if bound. */
+  suspend fun resetMonitoringConfig(): MonitoringStatus =
+      setMonitoringConfig(
+          MonitoringConfigPatch(
+              histogramEnabled = false,
+              rgbHistogramEnabled = false,
+              focusPeakingEnabled = false,
+              focusPeakingColor = FocusPeakingColor.RED,
+              focusPeakingSensitivity = MonitoringConfig.DEFAULT_PEAKING_SENSITIVITY,
+              zebraEnabled = false,
+              zebraThreshold = MonitoringConfig.DEFAULT_ZEBRA_THRESHOLD,
+          ),
+      )
 
   /** Returns the active Pro manual control state for the current camera and zoom. */
   fun getProControlState(): ProControlState {
@@ -1608,6 +1725,7 @@ class CameraSessionManager internal constructor(
                   streamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
                   stillOutputFormat = StillCaptureFormat.JPEG,
                   targetStillSize = null,
+                  enableImageAnalysis = currentMonitoringConfig.requiresImageAnalysis,
               )
           desiredConfig = videoConfig
           rebindPreservingControlsLocked(videoConfig)
@@ -2197,6 +2315,7 @@ class CameraSessionManager internal constructor(
       detachCameraStateObserver()
       detachZoomStateObserver()
       detachTelemetryObserver()
+      activeSession?.clearImageAnalyzer()
       activeSession = null
       latestLiveTelemetry = null
       lockedFocusDistanceFallback = null
@@ -2215,6 +2334,7 @@ class CameraSessionManager internal constructor(
                 streamBindingMode = config.streamBindingMode,
                 stillOutputFormat = config.stillOutputFormat,
                 targetStillSize = config.targetStillSize,
+                enableImageAnalysis = config.enableImageAnalysis,
             )
           } catch (t: Throwable) {
             if (requestId != latestRequestId.get()) {
@@ -2274,6 +2394,13 @@ class CameraSessionManager internal constructor(
           session.observeCaptureTelemetry { telemetry ->
             handleLiveCaptureTelemetry(session, resolvedId, telemetry)
           }
+
+      if (config.enableImageAnalysis && session.hasBoundImageAnalysis) {
+        attachMonitoringAnalyzer(session, resolvedId, config.lensFacing)
+      } else {
+        monitoringOverlayGeneration.incrementAndGet()
+        monitoringOverlaySink?.clear()
+      }
 
       if (stateMachine.current is CameraSessionState.Opening ||
           stateMachine.current is CameraSessionState.Recovering) {
@@ -2507,6 +2634,9 @@ class CameraSessionManager internal constructor(
   private fun handleBackgroundStopped() {
     isForegroundActive = false
     cancelRecoveryJob()
+    histogramThrottler.reset()
+    monitoringOverlayGeneration.incrementAndGet()
+    monitoringOverlaySink?.clear()
     if (desiredConfig != null) {
       wasStoppedInBackground = true
     }
@@ -2523,6 +2653,7 @@ class CameraSessionManager internal constructor(
     detachZoomStateObserver()
     detachTelemetryObserver()
     detachLifecycleObserver()
+    activeSession?.clearImageAnalyzer()
     activeRecording?.let { tracker ->
       tracker.recordingHandle?.stop()
       tracker.finalizeDeferred.completeExceptionally(
@@ -2544,6 +2675,11 @@ class CameraSessionManager internal constructor(
     videoEventThrottler.reset()
     proTelemetryThrottler.reset()
     burstEventThrottler.reset()
+    histogramThrottler.reset()
+    monitoringOverlayGeneration.incrementAndGet()
+    monitoringHistogramGeneration.incrementAndGet()
+    monitoringOverlaySink?.clear()
+    currentMonitoringConfig = MonitoringConfig()
     activeSession = null
     activeCameraId = null
     activeLensFacing = null
@@ -2666,6 +2802,7 @@ class CameraSessionManager internal constructor(
             hasAttachedSurface = surfaceProvider != null,
             hasBoundImageCapture = session?.hasBoundImageCapture == true,
             hasBoundVideoCapture = session?.hasBoundVideoCapture == true,
+            hasBoundImageAnalysis = session?.hasBoundImageAnalysis == true,
             activeCaptureFormat = (session?.boundOutputFormat ?: currentStillConfig.format).name,
             isFullResStillMode = currentStillConfig.requiresFullResStillBinding,
             errorCode = (state as? CameraSessionState.Error)?.code?.name,
@@ -2844,6 +2981,79 @@ class CameraSessionManager internal constructor(
       }
     }
     submitProTelemetryEvent(cameraId = cameraId, forceImmediate = changed)
+    if (!shouldRenderAnyOverlay()) {
+      monitoringOverlayGeneration.incrementAndGet()
+      monitoringOverlaySink?.clear()
+    }
+  }
+
+  private fun isActiveCameraFixedFocus(): Boolean {
+    val cameraId = activeCameraId ?: activeSession?.resolvedCameraId ?: return false
+    return capabilityRegistry.isFixedFocusAtZoom(cameraId, currentZoomRatio)
+  }
+
+  private fun shouldRenderAnyOverlay(config: MonitoringConfig = currentMonitoringConfig): Boolean =
+      config.zebraEnabled || (config.focusPeakingEnabled && !isActiveCameraFixedFocus())
+
+  private fun buildMonitoringStatus(): MonitoringStatus {
+    val config = currentMonitoringConfig
+    val isFixed = isActiveCameraFixedFocus()
+    val attached = activeSession?.hasBoundImageAnalysis == true && config.requiresImageAnalysis
+    return MonitoringStatus.fromConfig(
+        config = config,
+        isAnalyzerAttached = attached,
+        isFixedFocus = isFixed,
+    )
+  }
+
+  private fun attachMonitoringAnalyzer(
+      session: BoundCameraSession,
+      cameraId: String,
+      lensFacing: String,
+  ) {
+    val isMirrored = lensFacing.equals("FRONT", ignoreCase = true)
+    session.setImageAnalyzer(analyzerExecutorDelegate) { imageProxy ->
+      if (activeSession !== session) {
+        imageProxy.close()
+        return@setImageAnalyzer
+      }
+      val config = currentMonitoringConfig
+      if (!config.requiresImageAnalysis) {
+        imageProxy.close()
+        return@setImageAnalyzer
+      }
+      val overlayGenBefore = monitoringOverlayGeneration.get()
+      val histogramGenBefore = monitoringHistogramGeneration.get()
+      val isFixed = capabilityRegistry.isFixedFocusAtZoom(cameraId, currentZoomRatio)
+      val processed =
+          monitoringProcessor.processImageProxy(
+              imageProxy = imageProxy,
+              cameraId = cameraId,
+              config = config,
+              isFixedFocus = isFixed,
+              isMirrored = isMirrored,
+          )
+      if (activeSession !== session) {
+        return@setImageAnalyzer
+      }
+      processed.histogramEvent?.let { event ->
+        if (currentMonitoringConfig.histogramEnabled &&
+            monitoringHistogramGeneration.get() == histogramGenBefore) {
+          histogramThrottler.submit(event)
+        }
+      }
+      val sink = monitoringOverlaySink
+      if (sink != null) {
+        val overlayFrame = processed.overlayFrame
+        if (overlayFrame != null &&
+            monitoringOverlayGeneration.get() == overlayGenBefore &&
+            shouldRenderAnyOverlay()) {
+          sink.onOverlayFrame(overlayFrame)
+        } else if (processed.clearOverlay) {
+          sink.clear()
+        }
+      }
+    }
   }
 
   private suspend fun applyActiveProControlsBestEffort() {
@@ -2977,11 +3187,13 @@ class CameraSessionManager internal constructor(
       config: DesiredPreviewConfig,
       cameraIdOverride: String?,
   ): DesiredPreviewConfig {
+    val analysisEnabled = currentMonitoringConfig.requiresImageAnalysis
     if (config.preferVideoOnFallback) {
       return config.copy(
           streamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
           stillOutputFormat = StillCaptureFormat.JPEG,
           targetStillSize = null,
+          enableImageAnalysis = analysisEnabled,
       )
     }
     val stillCfg = currentStillConfig
@@ -3001,6 +3213,7 @@ class CameraSessionManager internal constructor(
         streamBindingMode = streamMode,
         stillOutputFormat = stillCfg.format,
         targetStillSize = resolvedSize,
+        enableImageAnalysis = analysisEnabled,
     )
   }
 
@@ -3737,6 +3950,7 @@ class CameraSessionManager internal constructor(
     private const val VIDEO_ERROR_START_FAILED = "ERROR_VIDEO_START_FAILED"
     private const val VIDEO_ERROR_STORAGE_FAILED = "ERROR_VIDEO_STORAGE_FAILED"
     private const val DEFAULT_EVENT_THROTTLE_MS = 50L
+    private const val DEFAULT_HISTOGRAM_THROTTLE_MS = 100L
     private const val DEFAULT_FOCUS_AUTO_CANCEL_SECONDS = 5L
 
     const val ASPECT_RATIO_4_3 = "4:3"

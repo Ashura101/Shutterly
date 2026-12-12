@@ -11,7 +11,10 @@ import com.shutterly.camera.CameraPreviewStatus
 import com.shutterly.camera.CameraStateChangedEvent
 import com.shutterly.camera.CameraVideoRecordingState
 import com.shutterly.camera.CameraZoomState
+import com.shutterly.camera.FocusPeakingColor
 import com.shutterly.camera.FocusStateChangedEvent
+import com.shutterly.camera.HistogramUpdatedEvent
+import com.shutterly.camera.MonitoringStatus
 import com.shutterly.camera.ProControlMode
 import com.shutterly.camera.ProControlState
 import com.shutterly.camera.ProTelemetryEvent
@@ -386,6 +389,57 @@ class CameraCapabilityMapperTest {
       map.putDouble("activeApertureFNumber", 2.4)
       map.putInt("iso", 200)
       map.putString("afState", "FOCUSED_LOCKED")
+    }
+  }
+
+  @Test
+  fun `toWritableMap maps MonitoringStatus and HistogramUpdatedEvent`() {
+    val map = mockk<WritableMap>(relaxed = true)
+    val array = mockk<WritableArray>(relaxed = true)
+    val mapper = CameraCapabilityMapper(mapFactory = { map }, arrayFactory = { array })
+
+    mapper.toWritableMap(
+        MonitoringStatus(
+            histogramEnabled = true,
+            rgbHistogramEnabled = true,
+            focusPeakingEnabled = true,
+            focusPeakingActive = false,
+            focusPeakingColor = FocusPeakingColor.CYAN,
+            focusPeakingSensitivity = 0.7f,
+            zebraEnabled = true,
+            zebraThreshold = 0.92f,
+            isAnalyzerAttached = true,
+            isFixedFocus = true,
+        ),
+    )
+
+    val bins = List(64) { if (it == 10) 1.0 else 0.0 }
+    mapper.toWritableMap(
+        HistogramUpdatedEvent(
+            cameraId = "0",
+            bins = bins,
+            redBins = bins,
+            greenBins = bins,
+            blueBins = bins,
+            meanLuminance = 0.42,
+            shadowClippingRatio = 0.05,
+            highlightClippingRatio = 0.12,
+            sampleCount = 76800,
+            timestampMs = 888L,
+        ),
+    )
+
+    verify {
+      map.putBoolean("histogramEnabled", true)
+      map.putBoolean("focusPeakingActive", false)
+      map.putString("focusPeakingColor", "CYAN")
+      map.putBoolean("isAnalyzerAttached", true)
+      map.putBoolean("isFixedFocus", true)
+      map.putDouble("meanLuminance", 0.42)
+      map.putDouble("shadowClippingRatio", 0.05)
+      map.putDouble("highlightClippingRatio", 0.12)
+      map.putInt("sampleCount", 76800)
+      map.putDouble("timestampMs", 888.0)
     }
   }
 }
