@@ -5,7 +5,7 @@ Native Android camera, Clicked-inspired guided photography, non-destructive edit
 
 ## Verification Commands
 Run after any relevant code edit before finishing:
-- **JS/TS:** `npm run typecheck && npm run lint && npm test -- --watchAll=false`
+- **JS/TS:** `npm run verify` (`npm run typecheck && npm run lint && npm test -- --watchAll=false`)
 - **Android Kotlin:** `cd android && ./gradlew testDebugUnitTest` (and `assembleDebug` when changing manifests, Gradle, or native bindings)
 
 ## Hard Rules
