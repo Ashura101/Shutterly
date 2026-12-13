@@ -259,7 +259,7 @@ internal object ProPresetsJsonCodec {
   fun decode(rawJson: String?): List<ProShootingPreset> {
     if (rawJson.isNullOrBlank()) return emptyList()
     return runCatching {
-      val root = JsonReader(rawJson).readValue() as? Map<*, *> ?: return emptyList()
+      val root = MiniJson.parse(rawJson) as? Map<*, *> ?: return emptyList()
       val items = root["presets"] as? List<*> ?: return emptyList()
       items.mapNotNull { entry -> (entry as? Map<*, *>)?.let(::parsePreset) }
     }.getOrDefault(emptyList())
@@ -364,9 +364,9 @@ internal object ProPresetsJsonCodec {
 
   private fun appendField(sb: StringBuilder, key: String, value: String, first: Boolean = false) {
     if (!first) sb.append(',')
-    appendJsonString(sb, key)
+    MiniJson.appendString(sb, key)
     sb.append(':')
-    appendJsonString(sb, value)
+    MiniJson.appendString(sb, value)
   }
 
   private fun appendNullableStringField(
@@ -376,210 +376,46 @@ internal object ProPresetsJsonCodec {
       first: Boolean = false,
   ) {
     if (!first) sb.append(',')
-    appendJsonString(sb, key)
+    MiniJson.appendString(sb, key)
     sb.append(':')
-    if (value == null) sb.append("null") else appendJsonString(sb, value)
+    if (value == null) sb.append("null") else MiniJson.appendString(sb, value)
   }
 
   private fun appendBooleanField(sb: StringBuilder, key: String, value: Boolean) {
     sb.append(',')
-    appendJsonString(sb, key)
+    MiniJson.appendString(sb, key)
     sb.append(':').append(value)
   }
 
   private fun appendIntField(sb: StringBuilder, key: String, value: Int) {
     sb.append(',')
-    appendJsonString(sb, key)
+    MiniJson.appendString(sb, key)
     sb.append(':').append(value)
   }
 
   private fun appendLongField(sb: StringBuilder, key: String, value: Long) {
     sb.append(',')
-    appendJsonString(sb, key)
+    MiniJson.appendString(sb, key)
     sb.append(':').append(value)
   }
 
   private fun appendNullableIntField(sb: StringBuilder, key: String, value: Int?) {
     sb.append(',')
-    appendJsonString(sb, key)
+    MiniJson.appendString(sb, key)
     sb.append(':').append(value?.toString() ?: "null")
   }
 
   private fun appendNullableLongField(sb: StringBuilder, key: String, value: Long?) {
     sb.append(',')
-    appendJsonString(sb, key)
+    MiniJson.appendString(sb, key)
     sb.append(':').append(value?.toString() ?: "null")
   }
 
   private fun appendNullableFloatField(sb: StringBuilder, key: String, value: Float?) {
     sb.append(',')
-    appendJsonString(sb, key)
+    MiniJson.appendString(sb, key)
     sb.append(':')
     if (value == null || !value.isFinite()) sb.append("null") else sb.append(value)
   }
 
-  private fun appendJsonString(sb: StringBuilder, text: String) {
-    sb.append('"')
-    for (ch in text) {
-      when (ch) {
-        '"' -> sb.append("\\\"")
-        '\\' -> sb.append("\\\\")
-        '\b' -> sb.append("\\b")
-        '\u000C' -> sb.append("\\f")
-        '\n' -> sb.append("\\n")
-        '\r' -> sb.append("\\r")
-        '\t' -> sb.append("\\t")
-        else ->
-            if (ch.code < 0x20) {
-              sb.append("\\u").append(ch.code.toString(16).padStart(4, '0'))
-            } else {
-              sb.append(ch)
-            }
-      }
-    }
-    sb.append('"')
-  }
-
-  private class JsonReader(private val input: String) {
-    private var pos = 0
-
-    fun readValue(): Any? {
-      skipWhitespace()
-      if (pos >= input.length) throw IllegalArgumentException("Unexpected end of JSON")
-      return when (val ch = input[pos]) {
-        '{' -> readObject()
-        '[' -> readArray()
-        '"' -> readString()
-        't' -> expectLiteral("true", true)
-        'f' -> expectLiteral("false", false)
-        'n' -> expectLiteral("null", null)
-        '-', in '0'..'9' -> readNumber()
-        else -> throw IllegalArgumentException("Unexpected JSON char '$ch' at $pos")
-      }
-    }
-
-    private fun readObject(): Map<String, Any?> {
-      pos += 1 // '{'
-      val map = LinkedHashMap<String, Any?>()
-      skipWhitespace()
-      if (peek() == '}') {
-        pos += 1
-        return map
-      }
-      while (true) {
-        skipWhitespace()
-        val key = readString()
-        skipWhitespace()
-        expectChar(':')
-        val value = readValue()
-        map[key] = value
-        skipWhitespace()
-        when (peek()) {
-          ',' -> pos += 1
-          '}' -> {
-            pos += 1
-            return map
-          }
-          else -> throw IllegalArgumentException("Expected ',' or '}' at $pos")
-        }
-      }
-    }
-
-    private fun readArray(): List<Any?> {
-      pos += 1 // '['
-      val list = ArrayList<Any?>()
-      skipWhitespace()
-      if (peek() == ']') {
-        pos += 1
-        return list
-      }
-      while (true) {
-        list.add(readValue())
-        skipWhitespace()
-        when (peek()) {
-          ',' -> pos += 1
-          ']' -> {
-            pos += 1
-            return list
-          }
-          else -> throw IllegalArgumentException("Expected ',' or ']' at $pos")
-        }
-      }
-    }
-
-    private fun readString(): String {
-      expectChar('"')
-      val sb = StringBuilder()
-      while (pos < input.length) {
-        val ch = input[pos++]
-        when (ch) {
-          '"' -> return sb.toString()
-          '\\' -> {
-            if (pos >= input.length) throw IllegalArgumentException("Unterminated escape")
-            val esc = input[pos++]
-            when (esc) {
-              '"', '\\', '/' -> sb.append(esc)
-              'b' -> sb.append('\b')
-              'f' -> sb.append('\u000C')
-              'n' -> sb.append('\n')
-              'r' -> sb.append('\r')
-              't' -> sb.append('\t')
-              'u' -> {
-                if (pos + 4 > input.length) throw IllegalArgumentException("Invalid unicode escape")
-                val hex = input.substring(pos, pos + 4)
-                sb.append(hex.toInt(16).toChar())
-                pos += 4
-              }
-              else -> throw IllegalArgumentException("Invalid escape '\\$esc'")
-            }
-          }
-          else -> sb.append(ch)
-        }
-      }
-      throw IllegalArgumentException("Unterminated JSON string")
-    }
-
-    private fun readNumber(): Number {
-      val start = pos
-      if (peek() == '-') pos += 1
-      while (pos < input.length && input[pos] in '0'..'9') pos += 1
-      var isFloat = false
-      if (pos < input.length && input[pos] == '.') {
-        isFloat = true
-        pos += 1
-        while (pos < input.length && input[pos] in '0'..'9') pos += 1
-      }
-      if (pos < input.length && (input[pos] == 'e' || input[pos] == 'E')) {
-        isFloat = true
-        pos += 1
-        if (pos < input.length && (input[pos] == '+' || input[pos] == '-')) pos += 1
-        while (pos < input.length && input[pos] in '0'..'9') pos += 1
-      }
-      val raw = input.substring(start, pos)
-      return if (isFloat) raw.toDouble() else raw.toLong()
-    }
-
-    private fun <T> expectLiteral(literal: String, value: T): T {
-      if (!input.startsWith(literal, pos)) {
-        throw IllegalArgumentException("Expected '$literal' at $pos")
-      }
-      pos += literal.length
-      return value
-    }
-
-    private fun expectChar(expected: Char) {
-      if (pos >= input.length || input[pos] != expected) {
-        throw IllegalArgumentException("Expected '$expected' at $pos")
-      }
-      pos += 1
-    }
-
-    private fun peek(): Char? = if (pos < input.length) input[pos] else null
-
-    private fun skipWhitespace() {
-      while (pos < input.length && input[pos].isWhitespace()) {
-        pos += 1
-      }
-    }
-  }
 }
