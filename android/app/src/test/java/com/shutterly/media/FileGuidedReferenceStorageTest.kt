@@ -160,4 +160,23 @@ class FileGuidedReferenceStorageTest {
     assertTrue(imageName.length <= 48 + ".jpg".length)
     assertTrue(imageName.none { it in "/: " })
   }
+
+  @Test
+  fun `reference ids cannot escape the managed references directory`() = runTest {
+    val storage = storage()
+    val source = sourceFile()
+    val siblingFile = File(tempFolder.root, "escape").apply { writeText("keep me") }
+
+    listOf("../escape", "..", ".", "ref/1", "ref\\1", " ").forEach { invalidId ->
+      val error =
+          runCatching { storage.importReference(source, referenceId = invalidId, title = "Bad") }
+              .exceptionOrNull()
+      assertTrue("expected rejection for '$invalidId'", error is IllegalArgumentException)
+    }
+
+    // Deletion must be a no-op for unsafe ids rather than traversing out of the managed tree.
+    storage.deleteReference("../escape")
+    assertTrue(siblingFile.isFile)
+    assertEquals("keep me", siblingFile.readText())
+  }
 }

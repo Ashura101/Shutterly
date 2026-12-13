@@ -143,12 +143,18 @@ internal object GuidedSessionJsonCodec {
     val aspectRatio =
         storedAspectRatio?.takeIf { it.isFinite() && it > 0f }
             ?: if (heightPx > 0) widthPx.toFloat() / heightPx else 1f
-    val analysisState =
+    val storedState =
         ReferenceAnalysisState.entries.firstOrNull { it.name == map.string("analysisState") }
             ?: ReferenceAnalysisState.PENDING
-    val signature = parseSignature(map["signature"]).takeIf {
-      analysisState == ReferenceAnalysisState.READY
-    }
+    val parsedSignature = parseSignature(map["signature"])
+    // Hand-edited/corrupt JSON must not violate the READY ⇔ non-null signature invariant.
+    val analysisState =
+        if (storedState == ReferenceAnalysisState.READY && parsedSignature == null) {
+          ReferenceAnalysisState.PENDING
+        } else {
+          storedState
+        }
+    val signature = parsedSignature.takeIf { analysisState == ReferenceAnalysisState.READY }
 
     return GuidedReference(
         id = id,
@@ -193,6 +199,14 @@ internal object GuidedSessionJsonCodec {
         personMaskUri = map.string("personMaskUri"),
         confidence = ((map["confidence"] as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f),
     )
+        // An empty/garbage signature object carries no usable matching data: treat it as absent so
+        // the reference degrades to PENDING instead of claiming to be READY.
+        .takeIf {
+          landmarks.isNotEmpty() ||
+              it.faceBounds != null ||
+              it.bodyBounds != null ||
+              it.personMaskUri != null
+        }
   }
 
   private fun parseRect(raw: Any?): NormalizedRect? {

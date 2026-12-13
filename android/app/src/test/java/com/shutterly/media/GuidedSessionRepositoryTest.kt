@@ -241,6 +241,7 @@ class GuidedSessionRepositoryTest {
             CreateGuidedSessionRequest(referenceIds = listOf(imported.id))
         )
 
+    harness.clock.nowMs = 9_000L
     assertTrue(harness.repository.deleteReference(imported.id))
     assertFalse(harness.repository.deleteReference(imported.id))
     assertEquals(listOf(imported.id), harness.storage.deletions)
@@ -249,6 +250,7 @@ class GuidedSessionRepositoryTest {
     assertNotNull(updatedSession)
     assertTrue(updatedSession!!.referenceIds.isEmpty())
     assertNull(updatedSession.activeReferenceId)
+    assertEquals(9_000L, updatedSession.updatedAtMs)
   }
 
   @Test
@@ -522,5 +524,20 @@ class GuidedSessionRepositoryTest {
     assertTrue(GuidedSessionJsonCodec.decodeReferences("{\"references\": [broken").isEmpty())
     assertTrue(GuidedSessionJsonCodec.decodeReferences(null).isEmpty())
     assertTrue(GuidedSessionJsonCodec.decodeSessions("not json at all").isEmpty())
+  }
+
+  @Test
+  fun `codec degrades READY references without usable signatures to PENDING`() {
+    fun rawReference(signatureJson: String): String =
+        "{\"version\":1,\"references\":[{\"id\":\"ref_1\",\"title\":\"Ref\"," +
+            "\"imageUri\":\"file:///ref.jpg\",\"widthPx\":100,\"heightPx\":200," +
+            "\"aspectRatio\":0.5,\"analysisState\":\"READY\",\"signature\":$signatureJson," +
+            "\"createdAtMs\":1,\"updatedAtMs\":1}]}"
+
+    listOf("null", "{}", "{\"landmarks\":\"not-a-list\"}").forEach { signatureJson ->
+      val decoded = GuidedSessionJsonCodec.decodeReferences(rawReference(signatureJson)).single()
+      assertEquals(signatureJson, ReferenceAnalysisState.PENDING, decoded.analysisState)
+      assertNull(signatureJson, decoded.signature)
+    }
   }
 }

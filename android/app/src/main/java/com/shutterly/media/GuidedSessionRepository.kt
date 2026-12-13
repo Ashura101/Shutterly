@@ -205,6 +205,7 @@ class DataStoreGuidedSessionRepository(
 
       prefs[KEY_REFERENCES_JSON] = GuidedSessionJsonCodec.encodeReferences(references)
 
+      val nowMs = clockMs()
       val sessions = GuidedSessionJsonCodec.decodeSessions(prefs[KEY_SESSIONS_JSON])
       val updatedSessions =
           sessions.map { session ->
@@ -217,6 +218,7 @@ class DataStoreGuidedSessionRepository(
                   activeReferenceId =
                       if (session.activeReferenceId == normalizedId) remainingIds.firstOrNull()
                       else session.activeReferenceId,
+                  updatedAtMs = nowMs,
               )
             }
           }
