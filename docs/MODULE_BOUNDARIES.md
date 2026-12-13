@@ -22,7 +22,7 @@
 | `guided` | Pose/face/segmentation inference, matching, guidance, auto-capture trigger | `camera` (frame stream + capture trigger interface), `media` |
 | `editor` | Edit recipes, OpenGL ES pipeline, DNG decoding, export | `media` |
 | `ai` | LiteRT local inference, cloud AI client, consent/quota guards | `media`, `editor` (recipe/export interfaces) |
-| `media` | Room DB, DataStore, MediaStore, EXIF, session storage | Android SDK / Room / DataStore only |
+| `media` | DataStore JSON stores, MediaStore, EXIF, session storage (Room from M4) | Android SDK / Room / DataStore only |
 | `bridge` | Thin TurboModules & Fabric view managers | Domain engines (`camera`, `guided`, `editor`, `ai`, `media`) |
 | `di` | Hilt modules & scopes | All packages (wiring only) |
 

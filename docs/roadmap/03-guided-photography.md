@@ -27,10 +27,10 @@ Implement Shutterly's core differentiator: helping users reproduce reference pho
 ## Execution Checklist
 
 ### Phase A — Reference Library, Session Models & Offline Reference Extraction (`com.shutterly.media`, `com.shutterly.guided`)
-- [ ] Define Room / DataStore models and `GuidedSessionRepository` in `com.shutterly.media` for reference photos (immutable app-managed copy, thumbnail URI, aspect ratio, user title/tags, cached pose/framing signature JSON, delete/rename) and multi-attempt shooting sessions (`sessionId`, linked reference IDs, captured attempt URIs, timestamps, match scores)
-- [ ] Implement offline reference photo analyzer in `com.shutterly.guided` to decode an imported reference image, extract normalized body landmarks / face bounds / optional person-only cutout mask (`PNG` with alpha in app storage), and persist the reference signature
-- [ ] Add JVM unit tests in `android/app/src/test/` for `GuidedSessionRepository`, reference CRUD/cleanup, session-attempt grouping, and signature serialization
-- [ ] **Phase A Verify Gate:** Run `npm run verify` and `cd android && ./gradlew testDebugUnitTest` and record pass output in session summary
+- [x] Define Room / DataStore models and `GuidedSessionRepository` in `com.shutterly.media` for reference photos (immutable app-managed copy, thumbnail URI, aspect ratio, user title/tags, cached pose/framing signature JSON, delete/rename) and multi-attempt shooting sessions (`sessionId`, linked reference IDs, captured attempt URIs, timestamps, match scores) — **DataStore JSON path chosen (ADR-004)**.
+- [x] Implement offline reference photo analyzer in `com.shutterly.guided` to decode an imported reference image, extract normalized body landmarks / face bounds / optional person-only cutout mask (`PNG` with alpha in app storage), and persist the reference signature — **Phase A scope: `GuidedReferenceAnalyzer` + `ReferenceFeatureExtractor` contract + `PendingReferenceFeatureExtractor` stub; landmark/mask extraction lands in Phase B (ADR-005).**
+- [x] Add JVM unit tests in `android/app/src/test/` for `GuidedSessionRepository`, reference CRUD/cleanup, session-attempt grouping, and signature serialization (`GuidedSessionRepositoryTest` 13, `FileGuidedReferenceStorageTest` 5, `GuidedReferenceAnalyzerTest` 4).
+- [x] **Phase A Verify Gate:** Run `npm run verify` and `cd android && ./gradlew testDebugUnitTest` and record pass output in session summary — **Passed: JS 40/40 tests, lint + tsc clean; Android `BUILD SUCCESSFUL`, 0 failures.**
 
 ### Phase B — Offline CV Inference Engine: MediaPipe Pose, Face & Segmentation (`com.shutterly.guided`, `android/app/build.gradle`)
 - [ ] Add pinned MediaPipe Tasks Vision (`tasks-vision`) and/or ML Kit Face Detection + Subject Segmentation dependencies in `android/build.gradle` / `android/app/build.gradle` and bundle offline model asset(s) under `android/app/src/main/assets/`
@@ -80,4 +80,7 @@ Implement Shutterly's core differentiator: helping users reproduce reference pho
 5. Users can shoot multiple attempts against one or more references in a session and compare captures side-by-side.
 
 ## Deviations & Notes
-*(Log hardware quirks, model asset choices, or scope adjustments here as phases complete.)*
+- **Phase A (2026-12-13):** Chose DataStore JSON + app-managed files over Room/KSP (ADR-004) — zero Gradle churn, pure-JVM tests, bounded collections. `FileGuidedReferenceStorage` copies originals into `filesDir/guided/references/<id>/` and never mutates the source.
+- **Phase A (2026-12-13):** Reference signature extraction is contract-first (ADR-005). `PendingReferenceFeatureExtractor` returns `UNSUPPORTED`; MediaPipe/ML Kit deps, model assets, landmark/face/mask extraction, and re-analysis of existing `PENDING`/`UNSUPPORTED` records belong to Phase B.
+- **Phase A (2026-12-13):** Shared RFC-8259 JSON reader/writer extracted to `com.shutterly.media.MiniJson` (used by `ProPresetsStore` and `GuidedSessionJsonCodec`) to avoid a second hand-rolled parser; `ProPresetsStoreTest` guards the refactor.
+- **Phase A (2026-12-13):** `GuidedReferenceAnalyzer` is pure classification; callers persist via `GuidedSessionRepository.updateReferenceAnalysis`, which enforces signature invariants (`READY` ⇔ non-null signature).
