@@ -79,6 +79,8 @@ data class GuidedAttempt(
     val matchScore: Float? = null,
     val autoCaptured: Boolean = false,
     val lensFacing: String = LENS_FACING_BACK,
+    /** Reference active when this attempt was captured (null for legacy attempts). */
+    val referenceId: String? = null,
 ) {
   companion object {
     const val LENS_FACING_BACK = "BACK"
@@ -111,6 +113,16 @@ data class ImportGuidedReferenceRequest(
     val title: String? = null,
     val sourceUri: String? = null,
     val tags: List<String> = emptyList(),
+    /** Original display name when [sourceFile] is a staged copy with a synthetic name. */
+    val displayName: String? = null,
+)
+
+/** Request metadata for streaming a picked (`content://`) reference photo into managed storage. */
+data class ImportGuidedReferenceStreamRequest(
+    val sourceDisplayName: String,
+    val title: String? = null,
+    val sourceUri: String? = null,
+    val tags: List<String> = emptyList(),
 )
 
 /** Result of copying a reference photo into immutable app-managed storage. */
@@ -138,4 +150,5 @@ data class RecordGuidedAttemptRequest(
     val autoCaptured: Boolean = false,
     val lensFacing: String = GuidedAttempt.LENS_FACING_BACK,
     val attemptId: String? = null,
+    val referenceId: String? = null,
 )

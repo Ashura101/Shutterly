@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -25,6 +26,16 @@ interface GuidedSessionRepository {
   suspend fun getReference(referenceId: String): GuidedReference?
 
   suspend fun importReference(request: ImportGuidedReferenceRequest): GuidedReference
+
+  /**
+   * Imports a reference photo from a stream (e.g. an Android Photo Picker `content://` URI) by
+   * staging a temporary copy before handing it to [GuidedReferenceStorage]. The stream is consumed
+   * and closed; the original user media is never mutated.
+   */
+  suspend fun importReference(
+      inputStream: InputStream,
+      request: ImportGuidedReferenceStreamRequest,
+  ): GuidedReference
 
   suspend fun renameReference(referenceId: String, newTitle: String): GuidedReference
 
@@ -70,11 +81,14 @@ class DataStoreGuidedSessionRepository(
     private val dataStore: DataStore<Preferences>,
     private val referenceStorage: GuidedReferenceStorage,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val stagingDir: File =
+        File(System.getProperty("java.io.tmpdir") ?: ".", "shutterly_guided_imports"),
 ) : GuidedSessionRepository {
 
   constructor(context: Context) : this(
       context.applicationContext.guidedSessionDataStore,
       FileGuidedReferenceStorage(File(context.applicationContext.filesDir, "guided")),
+      stagingDir = File(context.applicationContext.cacheDir, "guided_imports"),
   )
 
   private val idSeq = AtomicLong(0L)
@@ -113,8 +127,11 @@ class DataStoreGuidedSessionRepository(
       request: ImportGuidedReferenceRequest,
   ): GuidedReference {
     val nowMs = clockMs()
+    val sourceDisplayName =
+        request.displayName?.trim()?.takeIf(String::isNotBlank)
+            ?: request.sourceFile.name.takeIf(String::isNotBlank)
     val title =
-        normalizeTitle(request.title ?: defaultReferenceTitle(request.sourceFile.name))
+        normalizeTitle(request.title ?: defaultReferenceTitle(sourceDisplayName ?: "reference"))
     val tags = normalizeTags(request.tags)
     val referenceId = "ref_${nowMs}_${idSeq.incrementAndGet()}"
     val stored =
@@ -138,7 +155,7 @@ class DataStoreGuidedSessionRepository(
                 widthPx = stored.widthPx,
                 heightPx = stored.heightPx,
                 aspectRatio = stored.aspectRatio,
-                sourceDisplayName = request.sourceFile.name.takeIf(String::isNotBlank),
+                sourceDisplayName = sourceDisplayName,
                 sourceUri = request.sourceUri,
                 tags = tags,
                 createdAtMs = nowMs,
@@ -153,6 +170,46 @@ class DataStoreGuidedSessionRepository(
       // Never leave an orphaned managed copy behind if metadata persistence fails.
       runCatching { referenceStorage.deleteReference(referenceId) }
       throw throwable
+    }
+  }
+
+  override suspend fun importReference(
+      inputStream: InputStream,
+      request: ImportGuidedReferenceStreamRequest,
+  ): GuidedReference {
+    val displayName = request.sourceDisplayName.trim().ifEmpty { DEFAULT_STAGED_DISPLAY_NAME }
+    val extension =
+        displayName.substringAfterLast('.', "")
+            .trim()
+            .lowercase()
+            .filter { it.isLetterOrDigit() }
+            .take(MAX_STAGED_EXTENSION_LENGTH)
+            .ifEmpty { DEFAULT_STAGED_EXTENSION }
+    val stagedFile =
+        try {
+          if (!stagingDir.exists() && !stagingDir.mkdirs()) {
+            throw MediaStorageException("Unable to prepare reference staging directory.")
+          }
+          File.createTempFile("guided_import_", ".$extension", stagingDir)
+        } catch (exception: IOException) {
+          throw MediaStorageException("Unable to stage reference import.", exception)
+        }
+
+    try {
+      inputStream.use { input ->
+        stagedFile.outputStream().use { output -> input.copyTo(output) }
+      }
+      return importReference(
+          ImportGuidedReferenceRequest(
+              sourceFile = stagedFile,
+              title = request.title,
+              sourceUri = request.sourceUri,
+              tags = request.tags,
+              displayName = displayName,
+          ),
+      )
+    } finally {
+      stagedFile.delete()
     }
   }
 
@@ -280,11 +337,21 @@ class DataStoreGuidedSessionRepository(
   ): GuidedSession {
     val normalizedReferenceId = referenceId.trim()
     require(normalizedReferenceId.isNotEmpty()) { "Reference id must not be blank." }
+    val knownReference = getReference(normalizedReferenceId)
+    require(knownReference != null) { "Reference '$normalizedReferenceId' was not found." }
     return updateSession(sessionId) { session, _ ->
-      require(normalizedReferenceId in session.referenceIds) {
-        "Reference '$normalizedReferenceId' does not belong to session '${session.id}'."
-      }
-      session.copy(activeReferenceId = normalizedReferenceId)
+      val referenceIds =
+          if (normalizedReferenceId in session.referenceIds) {
+            session.referenceIds
+          } else {
+            // A reference imported while the session is live can be selected immediately; bind it
+            // into the session history so attempts/codec round-trips keep the relationship.
+            session.referenceIds + normalizedReferenceId
+          }
+      session.copy(
+          referenceIds = referenceIds,
+          activeReferenceId = normalizedReferenceId,
+      )
     }
   }
 
@@ -310,6 +377,7 @@ class DataStoreGuidedSessionRepository(
       require(session.attempts.none { it.attemptId == attemptId }) {
         "Attempt '$attemptId' already exists in session '${session.id}'."
       }
+      val referenceId = request.referenceId?.trim()?.takeIf { it.isNotEmpty() }
       session.copy(
           attempts =
               session.attempts +
@@ -320,6 +388,7 @@ class DataStoreGuidedSessionRepository(
                       matchScore = matchScore,
                       autoCaptured = request.autoCaptured,
                       lensFacing = lensFacing,
+                      referenceId = referenceId,
                   ),
       )
     }
@@ -439,6 +508,9 @@ class DataStoreGuidedSessionRepository(
     const val MAX_TAG_LENGTH = 24
     const val DEFAULT_REFERENCE_TITLE = "Reference"
     const val DEFAULT_SESSION_TITLE = "Guided session"
+    private const val DEFAULT_STAGED_DISPLAY_NAME = "reference.jpg"
+    private const val DEFAULT_STAGED_EXTENSION = "jpg"
+    private const val MAX_STAGED_EXTENSION_LENGTH = 5
 
     private val KEY_REFERENCES_JSON = stringPreferencesKey("guided_references_json_v1")
     private val KEY_SESSIONS_JSON = stringPreferencesKey("guided_sessions_json_v1")

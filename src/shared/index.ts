@@ -7,6 +7,16 @@ export {
   zIndex,
 } from './theme/tokens';
 export {
+  APP_MODES,
+  getAppModeOption,
+  type AppMode,
+  type AppModeOption,
+} from './navigation/appModes';
+export {
+  AppModeSwitcher,
+  type AppModeSwitcherProps,
+} from './ui/AppModeSwitcher';
+export {
   BottomSheetModal,
   type BottomSheetModalProps,
 } from './ui/BottomSheetModal';

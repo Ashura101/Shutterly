@@ -77,12 +77,22 @@ class GuidedReferenceAnalyzer(
     return when (val result = featureExtractor.extract(
         ReferenceExtractionRequest(reference.id, imageFile, maskOutputFile),
     )) {
-      is ReferenceExtractionResult.Extracted ->
+      is ReferenceExtractionResult.Extracted -> {
+        if (GuidedPoseMath.normalize(result.signature.landmarks) == null) {
+          GuidedReferenceAnalysis(
+              referenceId = reference.id,
+              state = ReferenceAnalysisState.FAILED,
+              failureReason =
+                  "Reference pose is missing visible shoulders or hips and cannot be matched.",
+          )
+        } else {
           GuidedReferenceAnalysis(
               referenceId = reference.id,
               state = ReferenceAnalysisState.READY,
               signature = result.signature,
           )
+        }
+      }
       is ReferenceExtractionResult.Unsupported ->
           GuidedReferenceAnalysis(
               referenceId = reference.id,

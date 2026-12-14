@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import android.view.Display
 import android.view.Surface
@@ -103,7 +104,7 @@ class CameraSessionManager internal constructor(
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val recoveryDelaysMs: List<Long> = DEFAULT_RECOVERY_DELAYS_MS,
     private val eventThrottleMs: Long = DEFAULT_EVENT_THROTTLE_MS,
-    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val defaultMeteringPointSource: PreviewMeteringPointSource =
         PreviewMeteringPointSource { x, y ->
           SurfaceOrientedMeteringPointFactory(1f, 1f).createPoint(x, y)
@@ -783,6 +784,7 @@ class CameraSessionManager internal constructor(
       sessionMutex.withLock {
         guidedFrameSink = sink
         guidedFrameBudget = FrameStreamBudget(targetFps, clockMs)
+        normalizeConfigForGuidedStreamLocked()
         reconcileImageAnalysisBindingLocked()
         buildGuidedFrameStreamStatus()
       }
@@ -3366,6 +3368,53 @@ class CameraSessionManager internal constructor(
         framesThrottled = stats.throttled,
         framesDroppedBusy = stats.droppedBusy,
     )
+  }
+
+  /**
+   * Guided Mode always needs standard JPEG still capture and an `ImageAnalysis` stream. Pro RAW /
+   * full-res / HEIF or 10-bit HDR video (VIDEO_ONLY, no ImageCapture) bindings are normalized before
+   * the guided analyzer is attached, then the active binding is rebound if its stream policy changed.
+   */
+  private suspend fun normalizeConfigForGuidedStreamLocked() {
+    val normalizedRatio = normalizeAspectRatio(currentStillConfig.aspectRatio)
+    val stillWasStandard =
+        currentStillConfig.format == StillCaptureFormat.JPEG &&
+            !currentStillConfig.proPhotoMode &&
+            !currentStillConfig.fullResolution &&
+            currentStillConfig.targetResolution == null
+    if (!stillWasStandard) {
+      currentStillConfig = StillCaptureConfig(aspectRatio = normalizedRatio)
+    }
+    val videoWasDefault = currentVideoConfig == VideoConfig()
+    if (!videoWasDefault) {
+      currentVideoConfig = VideoConfig()
+      audioInputMonitor.setPreferredInputId(VideoConfig.DEFAULT_AUDIO_INPUT_ID)
+    }
+
+    val desired = desiredConfig ?: return
+    val cameraId = activeCameraId ?: desired.cameraId
+    val updated =
+        applyStillPolicyToDesiredConfig(
+            desired.copy(
+                preferVideoOnFallback = false,
+                aspectRatio = normalizedRatio,
+                streamBindingMode = StreamBindingMode.PHOTO_AND_VIDEO,
+                stillOutputFormat = StillCaptureFormat.JPEG,
+                targetStillSize = null,
+            ),
+            cameraIdOverride = cameraId,
+        )
+    desiredConfig = updated
+    val bindingChanged =
+        updated.streamBindingMode != desired.streamBindingMode ||
+            updated.stillOutputFormat != desired.stillOutputFormat ||
+            updated.targetStillSize != desired.targetStillSize ||
+            updated.videoConfig != desired.videoConfig ||
+            updated.aspectRatio != desired.aspectRatio ||
+            updated.preferVideoOnFallback != desired.preferVideoOnFallback
+    if (activeSession != null && bindingChanged) {
+      rebindPreservingControlsLocked(updated)
+    }
   }
 
   /**

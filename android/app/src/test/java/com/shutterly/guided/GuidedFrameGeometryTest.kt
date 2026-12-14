@@ -54,6 +54,57 @@ class GuidedFrameGeometryTest {
   }
 
   @Test
+  fun `front camera mirroring swaps left and right landmark semantics`() {
+    val source = GuidedTestFixtures.standardPose()
+    val mirrored =
+        GuidedCoordinateMath.transformLandmarks(
+            source,
+            FrameOrientation(mirrored = true),
+        )
+
+    val expectedLeftWristX = 1f - source[GuidedPoseLandmarks.RIGHT_WRIST].x
+    val expectedRightWristX = 1f - source[GuidedPoseLandmarks.LEFT_WRIST].x
+    assertEquals(expectedLeftWristX, mirrored[GuidedPoseLandmarks.LEFT_WRIST].x, 1e-6f)
+    assertEquals(expectedRightWristX, mirrored[GuidedPoseLandmarks.RIGHT_WRIST].x, 1e-6f)
+    assertEquals(
+        1f - source[GuidedPoseLandmarks.RIGHT_SHOULDER].x,
+        mirrored[GuidedPoseLandmarks.LEFT_SHOULDER].x,
+        1e-6f,
+    )
+    assertEquals(
+        1f - source[GuidedPoseLandmarks.LEFT_HIP].x,
+        mirrored[GuidedPoseLandmarks.RIGHT_HIP].x,
+        1e-6f,
+    )
+    assertEquals(0.5f, mirrored[GuidedPoseLandmarks.NOSE].x, 1e-6f)
+  }
+
+  @Test
+  fun `core confidence ignores occluded lower body and fingers on 33-point poses`() {
+    val pose =
+        GuidedTestFixtures.standardPose().mapIndexed { index, landmark ->
+          if (index in 17..22 || index in 25..32) {
+            landmark.copy(visibility = 0f)
+          } else {
+            landmark
+          }
+        }
+    assertEquals(1f, GuidedCoordinateMath.confidenceOf(pose), 1e-6f)
+
+    val halfConfidentCore =
+        GuidedTestFixtures.standardPose().mapIndexed { index, landmark ->
+          when (index) {
+            GuidedPoseLandmarks.LEFT_SHOULDER -> landmark.copy(visibility = 0.6f)
+            GuidedPoseLandmarks.RIGHT_SHOULDER -> landmark.copy(visibility = 0.6f)
+            in 17..22, in 25..32 -> landmark.copy(visibility = 0f)
+            else -> landmark
+          }
+        }
+    val expected = (7 * 1f + 2 * 0.6f) / 9f
+    assertEquals(expected, GuidedCoordinateMath.confidenceOf(halfConfidentCore), 1e-4f)
+  }
+
+  @Test
   fun `rectangles rotate and mirror without going outside normalized space`() {
     val rect = NormalizedRect(left = 0.1f, top = 0.2f, right = 0.3f, bottom = 0.4f)
 

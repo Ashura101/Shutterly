@@ -55,6 +55,12 @@ class MediaPipeReferenceFeatureExtractor(
                 "No person pose detected in the reference photo.",
             )
           }
+          if (GuidedPoseMath.normalize(landmarks) == null) {
+            return@withContext ReferenceExtractionResult.Failed(
+                "Reference pose is missing visible shoulders or hips. Use a full-body or waist-up " +
+                    "photo where both shoulders and hips are visible.",
+            )
+          }
 
           val faceBounds =
               runCatching { faceDetectorFactory().use { it.detect(bitmap) } }.getOrNull()

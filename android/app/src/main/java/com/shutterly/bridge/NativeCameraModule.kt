@@ -60,6 +60,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 
 /** Event sink abstraction allowing JVM unit tests to verify TurboModule event emissions. */
@@ -117,6 +118,13 @@ class NativeCameraModule(
 
   private val scope = CoroutineScope(SupervisorJob() + dispatcher)
   private var unsubscribeEvents: (() -> Unit)? = null
+
+  /**
+   * Start/stop preview requests are enqueued synchronously on the calling thread and drained FIFO
+   * by one worker, so a screen-unmount stopPreview cannot dispatch after and cancel the next
+   * screen's startPreview on multi-threaded dispatchers.
+   */
+  private val lifecycleOperations = Channel<suspend () -> Unit>(Channel.UNLIMITED)
 
   private val sessionEventListener =
       object : CameraSessionEventListener {
@@ -222,6 +230,15 @@ class NativeCameraModule(
 
   init {
     unsubscribeEvents = sessionManager.addEventListener(sessionEventListener)
+    scope.launch {
+      for (operation in lifecycleOperations) {
+        try {
+          operation()
+        } catch (t: Throwable) {
+          Log.w(TAG, "Camera lifecycle operation failed", t)
+        }
+      }
+    }
   }
 
   override fun getCameraCapabilities(promise: Promise) {
@@ -237,40 +254,48 @@ class NativeCameraModule(
   }
 
   override fun startPreview(cameraId: String?, lensFacing: String?, promise: Promise) {
-    scope.launch {
-      val lifecycleOwner = reactApplicationContext.currentActivity as? LifecycleOwner
-      if (lifecycleOwner == null) {
-        promise.reject(
-            ERROR_NO_LIFECYCLE,
-            "Current activity is unavailable or does not implement LifecycleOwner",
-        )
-        return@launch
-      }
-
-      try {
-        val status =
-            sessionManager.startPreview(
-                lifecycleOwner = lifecycleOwner,
-                cameraId = cameraId,
-                lensFacing = lensFacing ?: "BACK",
+    val enqueued =
+        lifecycleOperations.trySend {
+          val lifecycleOwner = reactApplicationContext.currentActivity as? LifecycleOwner
+          if (lifecycleOwner == null) {
+            promise.reject(
+                ERROR_NO_LIFECYCLE,
+                "Current activity is unavailable or does not implement LifecycleOwner",
             )
-        promise.resolve(mapper.toWritableMap(status))
-      } catch (e: CameraPermissionException) {
-        promise.reject(ERROR_PERMISSION_DENIED, e.message, e)
-      } catch (t: Throwable) {
-        promise.reject(ERROR_PREVIEW_FAILED, "Failed to start CameraX preview", t)
-      }
+            return@trySend
+          }
+
+          try {
+            val status =
+                sessionManager.startPreview(
+                    lifecycleOwner = lifecycleOwner,
+                    cameraId = cameraId,
+                    lensFacing = lensFacing ?: "BACK",
+                )
+            promise.resolve(mapper.toWritableMap(status))
+          } catch (e: CameraPermissionException) {
+            promise.reject(ERROR_PERMISSION_DENIED, e.message, e)
+          } catch (t: Throwable) {
+            promise.reject(ERROR_PREVIEW_FAILED, "Failed to start CameraX preview", t)
+          }
+        }
+    if (enqueued.isFailure) {
+      promise.reject(ERROR_PREVIEW_FAILED, "Camera module is unavailable.")
     }
   }
 
   override fun stopPreview(promise: Promise) {
-    scope.launch {
-      try {
-        val status = sessionManager.stopPreview()
-        promise.resolve(mapper.toWritableMap(status))
-      } catch (t: Throwable) {
-        promise.reject(ERROR_PREVIEW_FAILED, "Failed to stop CameraX preview", t)
-      }
+    val enqueued =
+        lifecycleOperations.trySend {
+          try {
+            val status = sessionManager.stopPreview()
+            promise.resolve(mapper.toWritableMap(status))
+          } catch (t: Throwable) {
+            promise.reject(ERROR_PREVIEW_FAILED, "Failed to stop CameraX preview", t)
+          }
+        }
+    if (enqueued.isFailure) {
+      promise.reject(ERROR_PREVIEW_FAILED, "Camera module is unavailable.")
     }
   }
 
@@ -1281,6 +1306,7 @@ class NativeCameraModule(
     runCatching { orientationMonitor.stop() }
     unsubscribeEvents?.invoke()
     unsubscribeEvents = null
+    lifecycleOperations.close()
     scope.cancel()
     super.invalidate()
   }

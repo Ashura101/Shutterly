@@ -85,6 +85,33 @@ class GuidedPoseMatchingTest {
   }
 
   @Test
+  fun `front camera mirrored observation matches the unmirrored reference pose`() {
+    val observation =
+        GuidedObservationComposer.compose(
+            frameTimestampMs = 0L,
+            rawLandmarks = fixtures.standardPose(),
+            faceBounds = fixtures.FRONT_FACE_BOUNDS,
+            personMask = null,
+            frameWidth = 1080,
+            frameHeight = 1440,
+            orientation = FrameOrientation(mirrored = true),
+        )
+    val match =
+        GuidedPoseMatcher()
+            .compare(
+                reference = fixtures.referenceSignature(),
+                observation = observation,
+            )
+    assertTrue(match.hasPose)
+    assertTrue(
+        "expected mirrored front pose to match near 1, got ${match.overallScore}",
+        match.overallScore > 0.97f,
+    )
+    assertEquals(1f, match.keypointScore, 0.05f)
+    assertNull(match.poseCorrectionHint)
+  }
+
+  @Test
   fun `joint angle math computes angles and penalizes bent elbow against reference`() {
     val rightAngle =
         GuidedPoseMath.angleDegrees(

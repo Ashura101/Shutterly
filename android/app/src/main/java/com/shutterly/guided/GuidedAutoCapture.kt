@@ -272,57 +272,81 @@ class GuidedAutoCaptureController(
     private val listener: GuidedAutoCaptureListener? = null,
     private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
 ) {
+  private val lock = Any()
   private val captureInFlight = AtomicBoolean(false)
 
   @Volatile
   var lastSnapshot: GuidanceSnapshot? = null
     private set
 
-  /** Processes one analyzed frame; safe to call from the camera analyzer executor. */
-  fun handleObservation(observation: GuidedFrameObservation): GuidanceSnapshot {
-    val update = guidanceEngine.update(observation, observation.frameTimestampMs)
-    lastSnapshot = update.snapshot
-    listener?.onGuidanceUpdated(update.snapshot)
-    if (update.autoCaptureTriggered) {
-      launchCapture(
-          automatic = true,
-          matchScore = update.snapshot.overallScore,
-          nowMs = observation.frameTimestampMs,
-      )
-    }
-    return update.snapshot
-  }
+  /**
+   * Processes one analyzed frame; safe to call from the camera analyzer executor. Frame updates and
+   * manual shutter overrides are serialized on [lock] because they arrive on different threads.
+   */
+  fun handleObservation(observation: GuidedFrameObservation): GuidanceSnapshot =
+      synchronized(lock) {
+        val update = guidanceEngine.update(observation, observation.frameTimestampMs)
+        val snapshot = update.snapshot
+        lastSnapshot = snapshot
+        listener?.onGuidanceUpdated(snapshot)
+        if (update.autoCaptureTriggered) {
+          launchCapture(
+              automatic = true,
+              matchScore = snapshot.overallScore,
+              nowMs = observation.frameTimestampMs,
+          )
+        }
+        snapshot
+      }
 
   /**
    * Manual shutter override. Always launches a capture regardless of auto-capture state, and
    * latches the cooldown so an automatic capture does not immediately fire afterwards.
-   * Returns false when a guided capture is already in flight.
+   * Returns false when a guided capture is already in flight, without mutating guidance state.
    */
-  fun triggerManualCapture(nowMs: Long = clockMs()): Boolean {
-    guidanceEngine.notifyManualCapture(nowMs)
-    val base =
-        lastSnapshot ?: GuidanceSnapshot.empty(nowMs, guidanceEngine.autoCaptureState)
-    lastSnapshot =
-        base.copy(
-            timestampMs = nowMs,
-            countdownSeconds = null,
-            autoCaptureState = guidanceEngine.autoCaptureState,
-        )
-    return launchCapture(
-        automatic = false,
-        matchScore = lastSnapshot?.overallScore,
-        nowMs = nowMs,
-    )
-  }
+  fun triggerManualCapture(nowMs: Long = clockMs()): Boolean =
+      synchronized(lock) {
+        // Reserve the capture slot before mutating cooldown/lastSnapshot so a rejected manual
+        // press cannot extend cooldown or clobber the latest guidance snapshot.
+        if (!captureInFlight.compareAndSet(false, true)) return false
+        try {
+          guidanceEngine.notifyManualCapture(nowMs)
+          val base =
+              lastSnapshot ?: GuidanceSnapshot.empty(nowMs, guidanceEngine.autoCaptureState)
+          val updated =
+              base.copy(
+                  timestampMs = nowMs,
+                  countdownSeconds = null,
+                  autoCaptureState = guidanceEngine.autoCaptureState,
+              )
+          lastSnapshot = updated
+          launchCapture(
+              automatic = false,
+              matchScore = updated.overallScore,
+              nowMs = nowMs,
+              alreadyReserved = true,
+          )
+        } catch (throwable: Throwable) {
+          captureInFlight.set(false)
+          throw throwable
+        }
+      }
 
   /** Resets stability/countdown/cooldown state, e.g. after switching active reference. */
   fun reset() {
-    guidanceEngine.reset()
-    lastSnapshot = null
+    synchronized(lock) {
+      guidanceEngine.reset()
+      lastSnapshot = null
+    }
   }
 
-  private fun launchCapture(automatic: Boolean, matchScore: Float?, nowMs: Long): Boolean {
-    if (!captureInFlight.compareAndSet(false, true)) return false
+  private fun launchCapture(
+      automatic: Boolean,
+      matchScore: Float?,
+      nowMs: Long,
+      alreadyReserved: Boolean = false,
+  ): Boolean {
+    if (!alreadyReserved && !captureInFlight.compareAndSet(false, true)) return false
     try {
       scope.launch {
         val outcome =

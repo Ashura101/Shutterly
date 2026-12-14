@@ -46,6 +46,15 @@ interface GuidedFrameListener {
   fun onFrameAnalysisFailed(reason: String)
 }
 
+/** Contract over the live guided frame analyzer so session coordination is JVM-testable. */
+interface GuidedFrameStreamAnalyzer : AutoCloseable {
+  fun start()
+
+  val isReady: Boolean
+
+  fun analyze(frame: CameraAnalysisFrame, listener: GuidedFrameListener)
+}
+
 /**
  * Runs MediaPipe Pose Landmarker (+ optional pose segmentation) and ML Kit face detection over
  * camera analysis frames. Everything stays on-device inside `com.shutterly.guided`; only the compact
@@ -62,7 +71,7 @@ class GuidedFrameAnalyzer(
     },
     private val faceDetectorFactory: () -> FaceBoundsDetector = { MlKitFaceBoundsDetector() },
     private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
-) : AutoCloseable {
+) : GuidedFrameStreamAnalyzer {
 
   @Volatile private var poseEngine: GuidedPoseEngine? = null
   @Volatile private var faceDetector: FaceBoundsDetector? = null
@@ -74,7 +83,7 @@ class GuidedFrameAnalyzer(
 
   /** Initializes inference engines. Safe to call repeatedly; inference is loaded lazily. */
   @Synchronized
-  fun start() {
+  override fun start() {
     if (closed) return
     if (poseEngine == null) {
       poseEngine = poseEngineFactory()
@@ -85,11 +94,11 @@ class GuidedFrameAnalyzer(
   }
 
   /** True once both required engines are available. */
-  val isReady: Boolean
+  override val isReady: Boolean
     get() = !closed && poseEngine != null
 
   @Synchronized
-  fun analyze(frame: CameraAnalysisFrame, listener: GuidedFrameListener) {
+  override fun analyze(frame: CameraAnalysisFrame, listener: GuidedFrameListener) {
     if (closed) return
     val engine =
         poseEngine
