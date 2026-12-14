@@ -2,9 +2,7 @@ package com.shutterly.media
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Matrix
 import android.util.Log
-import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -123,33 +121,12 @@ object AndroidReferenceThumbnailWriter : ReferenceThumbnailWriter {
   }
 
   private fun applyExifTransform(bitmap: Bitmap, orientation: Int): Bitmap {
-    val matrix = createExifMatrix(orientation) ?: return bitmap
+    val matrix = ReferenceImageExif.orientedMatrix(orientation) ?: return bitmap
     return runCatching {
           Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
         }
         .getOrDefault(bitmap)
   }
-
-  private fun createExifMatrix(orientation: Int): Matrix? =
-      when (orientation) {
-        ExifInterface.ORIENTATION_NORMAL -> null
-        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> Matrix().apply { setScale(-1f, 1f) }
-        ExifInterface.ORIENTATION_ROTATE_180 -> Matrix().apply { setRotate(180f) }
-        ExifInterface.ORIENTATION_FLIP_VERTICAL -> Matrix().apply { setScale(1f, -1f) }
-        ExifInterface.ORIENTATION_TRANSPOSE ->
-            Matrix().apply {
-              setRotate(90f)
-              postScale(-1f, 1f)
-            }
-        ExifInterface.ORIENTATION_ROTATE_90 -> Matrix().apply { setRotate(90f) }
-        ExifInterface.ORIENTATION_TRANSVERSE ->
-            Matrix().apply {
-              setRotate(-90f)
-              postScale(-1f, 1f)
-            }
-        ExifInterface.ORIENTATION_ROTATE_270 -> Matrix().apply { setRotate(-90f) }
-        else -> null
-      }
 }
 
 /**

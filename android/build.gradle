@@ -11,6 +11,8 @@ buildscript {
         exifInterfaceVersion = "1.4.1"
         dataStoreVersion = "1.1.4"
         splashScreenVersion = "1.0.1"
+        mediaPipeTasksVisionVersion = "0.10.35"
+        mlKitFaceDetectionVersion = "16.1.7"
         junitVersion = "4.13.2"
         mockkVersion = "1.14.2"
     }
