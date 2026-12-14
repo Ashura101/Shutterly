@@ -1,5 +1,6 @@
 package com.shutterly.media
 
+import android.graphics.Matrix
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
 
@@ -48,5 +49,27 @@ internal object ReferenceImageExif {
         ReferenceImageDimensions(widthPx = heightPx, heightPx = widthPx)
       } else {
         ReferenceImageDimensions(widthPx = widthPx, heightPx = heightPx)
+      }
+
+  /** Full EXIF transform (rotation + mirrors) used by thumbnails and guided reference decoding. */
+  fun orientedMatrix(orientation: Int): Matrix? =
+      when (orientation) {
+        ExifInterface.ORIENTATION_NORMAL -> null
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> Matrix().apply { setScale(-1f, 1f) }
+        ExifInterface.ORIENTATION_ROTATE_180 -> Matrix().apply { setRotate(180f) }
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> Matrix().apply { setScale(1f, -1f) }
+        ExifInterface.ORIENTATION_TRANSPOSE ->
+            Matrix().apply {
+              setRotate(90f)
+              postScale(-1f, 1f)
+            }
+        ExifInterface.ORIENTATION_ROTATE_90 -> Matrix().apply { setRotate(90f) }
+        ExifInterface.ORIENTATION_TRANSVERSE ->
+            Matrix().apply {
+              setRotate(-90f)
+              postScale(-1f, 1f)
+            }
+        ExifInterface.ORIENTATION_ROTATE_270 -> Matrix().apply { setRotate(-90f) }
+        else -> null
       }
 }

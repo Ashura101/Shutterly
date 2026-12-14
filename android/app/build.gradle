@@ -145,6 +145,12 @@ dependencies {
     implementation("androidx.datastore:datastore-preferences:${rootProject.ext.dataStoreVersion}")
     implementation("androidx.core:core-splashscreen:${rootProject.ext.splashScreenVersion}")
 
+    // Offline guided-photography CV (com.shutterly.guided): pose landmarks + person segmentation
+    // masks run from the bundled `assets/models/pose_landmarker_lite.task`; face bounds use the
+    // bundled ML Kit face detector. Both work with zero network access at runtime.
+    implementation("com.google.mediapipe:tasks-vision:${rootProject.ext.mediaPipeTasksVisionVersion}")
+    implementation("com.google.mlkit:face-detection:${rootProject.ext.mlKitFaceDetectionVersion}")
+
     // JVM unit testing
     testImplementation("junit:junit:${rootProject.ext.junitVersion}")
     testImplementation("io.mockk:mockk:${rootProject.ext.mockkVersion}")

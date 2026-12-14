@@ -1315,6 +1315,102 @@ class CameraSessionManagerTest {
       }
 
   @Test
+  fun `guided frame stream binds analysis only while active and throttles stale frames`() = runTest {
+    val dispatcher = StandardTestDispatcher(testScheduler)
+    val backend = FakeCameraSessionBackend()
+    val manager =
+        createManager(
+            backend = backend,
+            dispatcher = dispatcher,
+            analyzerExecutor = Executor { it.run() },
+        )
+    val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+    val initial = manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+    advanceUntilIdle()
+    assertFalse(initial.hasBoundImageAnalysis)
+
+    val frames = mutableListOf<CameraAnalysisFrame>()
+    val started =
+        manager.startGuidedFrameStream(CameraFrameSink { frames.add(it) }, targetFps = 10)
+    advanceUntilIdle()
+    assertTrue(started.isEnabled)
+    assertTrue(started.isAnalyzerAttached)
+    assertEquals(10, started.targetFps)
+    assertTrue(backend.bindCalls.last().enableImageAnalysis)
+    val session = backend.activeSessions.last()
+    assertEquals(1, session.analyzerAttachCount)
+
+    val first = createSyntheticYuvImageProxy(width = 8, height = 8, lumaValue = 40)
+    session.emitAnalysisFrame(first)
+    assertEquals(1, frames.size)
+    verify(exactly = 1) { first.close() }
+    assertEquals("0", frames.single().cameraId)
+    assertEquals("BACK", frames.single().lensFacing)
+    assertEquals(90, frames.single().rotationDegrees)
+    assertFalse(frames.single().isMirrored)
+
+    // Second frame arrives inside the 100 ms budget window and is dropped, not queued.
+    val throttled = createSyntheticYuvImageProxy(width = 8, height = 8, lumaValue = 50)
+    session.emitAnalysisFrame(throttled)
+    assertEquals(1, frames.size)
+    verify(exactly = 1) { throttled.close() }
+
+    advanceTimeBy(100L)
+    val third = createSyntheticYuvImageProxy(width = 8, height = 8, lumaValue = 60)
+    session.emitAnalysisFrame(third)
+    assertEquals(2, frames.size)
+    verify(exactly = 1) { third.close() }
+
+    val activeStatus = manager.getGuidedFrameStreamStatus()
+    assertEquals(2L, activeStatus.framesDispatched)
+    assertEquals(1L, activeStatus.framesThrottled)
+
+    val stopped = manager.stopGuidedFrameStream()
+    advanceUntilIdle()
+    assertFalse(stopped.isEnabled)
+    assertFalse(stopped.isAnalyzerAttached)
+    assertFalse(backend.bindCalls.last().enableImageAnalysis)
+    assertTrue(session.analyzerClearCount >= 1)
+  }
+
+  @Test
+  fun `guided frame stream reports front lens mirroring and keeps monitoring analysis bound`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val manager =
+            createManager(
+                backend = backend,
+                dispatcher = dispatcher,
+                analyzerExecutor = Executor { it.run() },
+            )
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+        manager.startPreview(lifecycleOwner, cameraId = "1", lensFacing = "FRONT")
+        advanceUntilIdle()
+        manager.setMonitoringConfig(MonitoringConfigPatch(histogramEnabled = true))
+        advanceUntilIdle()
+        val frames = mutableListOf<CameraAnalysisFrame>()
+        manager.startGuidedFrameStream(CameraFrameSink { frames.add(it) })
+        advanceUntilIdle()
+
+        val session = backend.activeSessions.last()
+        session.emitAnalysisFrame(createSyntheticYuvImageProxy(width = 8, height = 8, lumaValue = 40))
+
+        assertEquals(1, frames.size)
+        assertEquals("1", frames.single().cameraId)
+        assertEquals("FRONT", frames.single().lensFacing)
+        assertTrue(frames.single().isMirrored)
+
+        // Histogram monitoring still needs ImageAnalysis after guided mode stops.
+        manager.stopGuidedFrameStream()
+        advanceUntilIdle()
+        assertTrue(backend.bindCalls.last().enableImageAnalysis)
+        assertTrue(manager.getMonitoringConfig().isAnalyzerAttached)
+      }
+
+  @Test
   fun `bindWithStreamPolicy falls back gracefully when ImageAnalysis conflicts with 4-stream limits`() {
     var fallbackCalls = 0
     val result =

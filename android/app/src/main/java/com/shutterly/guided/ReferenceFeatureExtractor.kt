@@ -10,6 +10,8 @@ import java.io.File
 data class ReferenceExtractionRequest(
     val referenceId: String,
     val imageFile: File,
+    /** Optional destination for the person-only cutout PNG (alpha mask). */
+    val maskOutputFile: File? = null,
 )
 
 /** Outcome of running the CV backend against a reference photo. */
@@ -59,7 +61,11 @@ class GuidedReferenceAnalyzer(
     private val imageDecoder: ReferenceImageDecoder,
     private val featureExtractor: ReferenceFeatureExtractor,
 ) {
-  suspend fun analyze(reference: GuidedReference, imageFile: File): GuidedReferenceAnalysis {
+  suspend fun analyze(
+      reference: GuidedReference,
+      imageFile: File,
+      maskOutputFile: File? = null,
+  ): GuidedReferenceAnalysis {
     if (imageDecoder.decodeDimensions(imageFile) == null) {
       return GuidedReferenceAnalysis(
           referenceId = reference.id,
@@ -68,7 +74,9 @@ class GuidedReferenceAnalyzer(
       )
     }
 
-    return when (val result = featureExtractor.extract(ReferenceExtractionRequest(reference.id, imageFile))) {
+    return when (val result = featureExtractor.extract(
+        ReferenceExtractionRequest(reference.id, imageFile, maskOutputFile),
+    )) {
       is ReferenceExtractionResult.Extracted ->
           GuidedReferenceAnalysis(
               referenceId = reference.id,

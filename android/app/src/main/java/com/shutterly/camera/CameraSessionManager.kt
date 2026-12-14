@@ -398,6 +398,9 @@ class CameraSessionManager internal constructor(
   @Volatile private var currentMonitoringConfig: MonitoringConfig = MonitoringConfig()
   @Volatile private var monitoringOverlaySink: MonitoringOverlaySink? = null
   @Volatile private var currentVideoConfig: VideoConfig = VideoConfig()
+  @Volatile private var guidedFrameSink: CameraFrameSink? = null
+  @Volatile private var guidedFrameBudget: FrameStreamBudget =
+      FrameStreamBudget(FrameStreamBudget.DEFAULT_TARGET_FPS, clockMs)
 
   private var observedLifecycleOwnerRef: WeakReference<LifecycleOwner>? = null
   private var lifecycleUnsubscribe: (() -> Unit)? = null
@@ -602,6 +605,8 @@ class CameraSessionManager internal constructor(
         monitoringHistogramGeneration.incrementAndGet()
         monitoringOverlaySink?.clear()
         currentMonitoringConfig = MonitoringConfig()
+        guidedFrameSink = null
+        guidedFrameBudget.reset()
         currentVideoConfig = VideoConfig()
         audioInputMonitor.setPreferredInputId(VideoConfig.DEFAULT_AUDIO_INPUT_ID)
         activeCameraId = null
@@ -718,7 +723,7 @@ class CameraSessionManager internal constructor(
           monitoringOverlaySink?.clear()
         }
 
-        val needsAnalysis = next.requiresImageAnalysis
+        val needsAnalysis = requiresImageAnalysis(next)
         val session = activeSession
         val existingDesired = desiredConfig
         if (existingDesired != null) {
@@ -732,6 +737,12 @@ class CameraSessionManager internal constructor(
                   activeBurst != null
           if (bindingMismatch && !recordingOrBurstActive) {
             rebindPreservingControlsLocked(updatedDesired)
+          } else if (session != null && needsAnalysis && session.hasBoundImageAnalysis) {
+            attachFrameAnalyzer(
+                session = session,
+                cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown",
+                lensFacing = activeLensFacing ?: updatedDesired.lensFacing,
+            )
           } else if (session != null && !needsAnalysis) {
             session.clearImageAnalyzer()
           }
@@ -753,6 +764,37 @@ class CameraSessionManager internal constructor(
               zebraThreshold = MonitoringConfig.DEFAULT_ZEBRA_THRESHOLD,
           ),
       )
+
+  /** Returns the guided frame stream lifecycle/attachment status and drop counters. */
+  fun getGuidedFrameStreamStatus(): GuidedFrameStreamStatus = buildGuidedFrameStreamStatus()
+
+  /**
+   * Registers a native guided CV consumer. `ImageAnalysis` is bound (or the active session is
+   * rebound) only while a sink is registered, and every incoming frame is subject to
+   * [FrameStreamBudget] throttling/backpressure so stale frames are dropped instead of queued.
+   *
+   * Frames are delivered on the single CameraX analyzer executor with `STRATEGY_KEEP_ONLY_LATEST`.
+   * Callers must invoke [stopGuidedFrameStream] when Guided Mode is left.
+   */
+  suspend fun startGuidedFrameStream(
+      sink: CameraFrameSink,
+      targetFps: Int = FrameStreamBudget.DEFAULT_TARGET_FPS,
+  ): GuidedFrameStreamStatus =
+      sessionMutex.withLock {
+        guidedFrameSink = sink
+        guidedFrameBudget = FrameStreamBudget(targetFps, clockMs)
+        reconcileImageAnalysisBindingLocked()
+        buildGuidedFrameStreamStatus()
+      }
+
+  /** Detaches the guided CV consumer and drops `ImageAnalysis` when no monitoring tool needs it. */
+  suspend fun stopGuidedFrameStream(): GuidedFrameStreamStatus =
+      sessionMutex.withLock {
+        guidedFrameSink = null
+        guidedFrameBudget.reset()
+        reconcileImageAnalysisBindingLocked()
+        buildGuidedFrameStreamStatus()
+      }
 
   /** Returns the capability-filtered active video configuration for the current camera. */
   fun getVideoConfig(): ResolvedVideoConfig {
@@ -1987,7 +2029,7 @@ class CameraSessionManager internal constructor(
                       },
                   stillOutputFormat = StillCaptureFormat.JPEG,
                   targetStillSize = null,
-                  enableImageAnalysis = currentMonitoringConfig.requiresImageAnalysis,
+                  enableImageAnalysis = requiresImageAnalysis(),
                   videoConfig = resolvedVideo,
                   videoAudioSource = desiredAudioSource,
               )
@@ -2690,7 +2732,7 @@ class CameraSessionManager internal constructor(
           }
 
       if (config.enableImageAnalysis && session.hasBoundImageAnalysis) {
-        attachMonitoringAnalyzer(session, resolvedId, config.lensFacing)
+        attachFrameAnalyzer(session, resolvedId, config.lensFacing)
       } else {
         monitoringOverlayGeneration.incrementAndGet()
         monitoringOverlaySink?.clear()
@@ -3294,6 +3336,11 @@ class CameraSessionManager internal constructor(
   private fun shouldRenderAnyOverlay(config: MonitoringConfig = currentMonitoringConfig): Boolean =
       config.zebraEnabled || (config.focusPeakingEnabled && !isActiveCameraFixedFocus())
 
+  /** ImageAnalysis must stay bound while either a monitoring tool or the guided stream needs frames. */
+  private fun requiresImageAnalysis(
+      monitoringConfig: MonitoringConfig = currentMonitoringConfig,
+  ): Boolean = monitoringConfig.requiresImageAnalysis || guidedFrameSink != null
+
   private fun buildMonitoringStatus(): MonitoringStatus {
     val config = currentMonitoringConfig
     val isFixed = isActiveCameraFixedFocus()
@@ -3305,7 +3352,53 @@ class CameraSessionManager internal constructor(
     )
   }
 
-  private fun attachMonitoringAnalyzer(
+  private fun buildGuidedFrameStreamStatus(): GuidedFrameStreamStatus {
+    val sink = guidedFrameSink
+    val budget = guidedFrameBudget
+    val stats = budget.snapshot()
+    return GuidedFrameStreamStatus(
+        isEnabled = sink != null,
+        isAnalyzerAttached = sink != null && activeSession?.hasBoundImageAnalysis == true,
+        targetFps = budget.targetFps,
+        cameraId = activeCameraId,
+        lensFacing = activeLensFacing,
+        framesDispatched = stats.dispatched,
+        framesThrottled = stats.throttled,
+        framesDroppedBusy = stats.droppedBusy,
+    )
+  }
+
+  /**
+   * Brings the active binding in line with [requiresImageAnalysis]. Rebinding attaches the analyzer
+   * through the normal bind path; when only the analyzer needs detaching we avoid a full rebind if a
+   * recording/burst is in flight.
+   */
+  private suspend fun reconcileImageAnalysisBindingLocked() {
+    val needed = requiresImageAnalysis()
+    val session = activeSession
+    val desired = desiredConfig ?: return
+    val updatedDesired = desired.copy(enableImageAnalysis = needed)
+    desiredConfig = updatedDesired
+    if (session == null) return
+
+    val recordingOrBurstActive =
+        activeRecording != null ||
+            stateMachine.current is CameraSessionState.Recording ||
+            activeBurst != null
+    when {
+      session.hasBoundImageAnalysis != needed && !recordingOrBurstActive ->
+          rebindPreservingControlsLocked(updatedDesired)
+      needed && session.hasBoundImageAnalysis ->
+          attachFrameAnalyzer(
+              session = session,
+              cameraId = activeCameraId ?: session.resolvedCameraId ?: "unknown",
+              lensFacing = activeLensFacing ?: desired.lensFacing,
+          )
+      !needed -> session.clearImageAnalyzer()
+    }
+  }
+
+  private fun attachFrameAnalyzer(
       session: BoundCameraSession,
       cameraId: String,
       lensFacing: String,
@@ -3317,10 +3410,44 @@ class CameraSessionManager internal constructor(
         return@setImageAnalyzer
       }
       val config = currentMonitoringConfig
-      if (!config.requiresImageAnalysis) {
+      val monitoringNeeded = config.requiresImageAnalysis
+      val guidedSink = guidedFrameSink
+      if (!monitoringNeeded && guidedSink == null) {
         imageProxy.close()
         return@setImageAnalyzer
       }
+
+      if (guidedSink != null) {
+        val budget = guidedFrameBudget
+        if (budget.tryAcquire() == FrameAdmission.ADMITTED) {
+          try {
+            guidedSink.onFrame(
+                CameraAnalysisFrame(
+                    imageProxy = imageProxy,
+                    cameraId = cameraId,
+                    lensFacing = lensFacing,
+                    rotationDegrees = imageProxy.imageInfo.rotationDegrees,
+                    isMirrored = isMirrored,
+                    frameTimestampMs = clockMs(),
+                ),
+            )
+          } catch (throwable: Throwable) {
+            Log.w(TAG, "Guided frame sink failed: ${throwable.message}", throwable)
+          } finally {
+            budget.release()
+          }
+        }
+        if (activeSession !== session) {
+          imageProxy.close()
+          return@setImageAnalyzer
+        }
+      }
+
+      if (!monitoringNeeded) {
+        imageProxy.close()
+        return@setImageAnalyzer
+      }
+
       val overlayGenBefore = monitoringOverlayGeneration.get()
       val histogramGenBefore = monitoringHistogramGeneration.get()
       val isFixed = capabilityRegistry.isFixedFocusAtZoom(cameraId, currentZoomRatio)
@@ -3499,7 +3626,7 @@ class CameraSessionManager internal constructor(
       config: DesiredPreviewConfig,
       cameraIdOverride: String?,
   ): DesiredPreviewConfig {
-    val analysisEnabled = currentMonitoringConfig.requiresImageAnalysis
+    val analysisEnabled = requiresImageAnalysis()
     val targetCamId = cameraIdOverride ?: config.cameraId
     val profile = targetCamId?.let(capabilityRegistry::getLensProfile)
     val resolvedVideo = VideoProfileResolver.resolve(targetCamId, currentVideoConfig, profile)

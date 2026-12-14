@@ -12,7 +12,9 @@ Native Android camera, Clicked-inspired guided photography, non-destructive edit
 | :--- | :--- | :--- | :--- |
 | **M0** | Foundation, New Architecture Bridge & S25 Diagnostics | Done | [docs/roadmap/00-foundation.md](docs/roadmap/00-foundation.md) |
 | **M1** | Camera Engine, MediaStore/EXIF Storage & Core Camera UI | Phases A–F Complete | [docs/roadmap/01-camera-mvp.md](docs/roadmap/01-camera-mvp.md) |
-| **M2–M6** | Pro/RAW, Guided Photography, Non-Destructive Editor, AI & Beta | Planned | [docs/roadmap/README.md](docs/roadmap/README.md) |
+| **M2** | Pro Controls, RAW/DNG & Advanced Video | Complete | [docs/roadmap/02-pro-camera.md](docs/roadmap/02-pro-camera.md) |
+| **M3** | Clicked-Inspired Guided Photography & Auto-Capture | Phases A–C Complete (next: Phase D) | [docs/roadmap/03-guided-photography.md](docs/roadmap/03-guided-photography.md) |
+| **M4–M6** | Non-Destructive Editor, AI & Beta | Planned | [docs/roadmap/README.md](docs/roadmap/README.md) |
 
 ### What's Implemented (M0 + M1)
 - **Native Camera Engine (`com.shutterly.camera`):** Thread-safe `CameraSessionManager` state machine (`Idle` → `Opening` → `Previewing` → `Capturing` / `Recording` / `Recovering` / `Error`), runtime `CameraCapabilityRegistry`, CameraX + Camera2 interop (`Preview`, `ImageCapture`, `VideoCapture` with stream-combination fallback), and foreground/background/error lifecycle recovery.
