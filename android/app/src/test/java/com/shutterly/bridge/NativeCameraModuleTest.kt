@@ -69,6 +69,7 @@ import com.shutterly.media.ProPresetsRepository
 import com.shutterly.media.ProShootingPreset
 import com.shutterly.media.SaveProPresetRequest
 import io.mockk.coEvery
+import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
@@ -233,6 +234,52 @@ class NativeCameraModuleTest {
 
     verify(exactly = 2) { promise.resolve(previewMap) }
     verify(exactly = 1) { promise.resolve(captureMap) }
+    module.invalidate()
+  }
+
+  @Test
+  fun `queues start stop start lifecycle requests FIFO across asynchronous dispatch`() = runTest {
+    val dispatcher = StandardTestDispatcher(testScheduler)
+    val reactContext = mockk<ReactApplicationContext>(relaxed = true)
+    val sessionManager = createSessionManagerMock()
+    val mapper = mockk<CameraCapabilityMapper>()
+    val promise = mockk<Promise>(relaxed = true)
+    val activity = mockk<ComponentActivity>(relaxed = true)
+    val previewMap = mockk<WritableMap>()
+    val previewStatus =
+        CameraPreviewStatus(
+            isPreviewActive = true,
+            activeCameraId = "0",
+            lensFacing = "BACK",
+            hasAttachedSurface = true,
+            hasBoundImageCapture = true,
+        )
+
+    every { reactContext.currentActivity } returns activity
+    coEvery { sessionManager.startPreview(any(), any(), any()) } returns previewStatus
+    coEvery { sessionManager.stopPreview() } returns previewStatus.copy(isPreviewActive = false)
+    every { mapper.toWritableMap(any<CameraPreviewStatus>()) } returns previewMap
+
+    val module =
+        NativeCameraModule(
+            reactContext,
+            sessionManager,
+            mapper,
+            dispatcher,
+            preferencesRepository = createPreferencesRepoMock(),
+        )
+    // Enqueue all three synchronously before letting the background dispatcher drain.
+    module.startPreview(null, "BACK", promise)
+    module.stopPreview(promise)
+    module.startPreview(null, "FRONT", promise)
+    advanceUntilIdle()
+
+    coVerifyOrder {
+      sessionManager.startPreview(any(), null, "BACK")
+      sessionManager.stopPreview()
+      sessionManager.startPreview(any(), null, "FRONT")
+    }
+    verify(exactly = 3) { promise.resolve(previewMap) }
     module.invalidate()
   }
 

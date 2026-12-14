@@ -1411,6 +1411,90 @@ class CameraSessionManagerTest {
       }
 
   @Test
+  fun `guided stream normalizes Pro RAW full-res binding to JPEG photo and attaches analysis`() =
+      runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeCameraSessionBackend()
+        val manager =
+            createManager(
+                backend = backend,
+                dispatcher = dispatcher,
+                analyzerExecutor = Executor { it.run() },
+            )
+        val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+        manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+        advanceUntilIdle()
+        manager.setStillCaptureConfig(
+            StillCaptureConfigPatch(
+                format = StillCaptureFormat.RAW,
+                proPhotoMode = true,
+                fullResolution = true,
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(StreamBindingMode.STILL_FULL_RES, backend.bindCalls.last().streamBindingMode)
+
+        val frames = mutableListOf<CameraAnalysisFrame>()
+        val started =
+            manager.startGuidedFrameStream(CameraFrameSink { frames.add(it) }, targetFps = 20)
+        advanceUntilIdle()
+
+        assertTrue(started.isEnabled)
+        assertTrue(started.isAnalyzerAttached)
+        val guidedBind = backend.bindCalls.last()
+        assertEquals(StreamBindingMode.PHOTO_AND_VIDEO, guidedBind.streamBindingMode)
+        assertEquals(StillCaptureFormat.JPEG, guidedBind.stillOutputFormat)
+        assertTrue(guidedBind.enableImageAnalysis)
+        assertEquals(StillCaptureFormat.JPEG, manager.getStillCaptureConfig().format)
+        assertFalse(manager.getStillCaptureConfig().proPhotoMode)
+        assertFalse(manager.getStillCaptureConfig().fullResolution)
+
+        val session = backend.activeSessions.last()
+        session.emitAnalysisFrame(createSyntheticYuvImageProxy(width = 8, height = 8, lumaValue = 40))
+        assertEquals(1, frames.size)
+        manager.stopGuidedFrameStream()
+      }
+
+  @Test
+  fun `guided stream normalizes 10-bit HDR video-only binding to photo and analysis`() = runTest {
+    val dispatcher = StandardTestDispatcher(testScheduler)
+    val backend = FakeCameraSessionBackend()
+    val manager =
+        createManager(
+            backend = backend,
+            dispatcher = dispatcher,
+            analyzerExecutor = Executor { it.run() },
+        )
+    val lifecycleOwner = mockk<LifecycleOwner>(relaxed = true)
+
+    manager.inspectCapabilities()
+    manager.startPreview(lifecycleOwner, cameraId = "0", lensFacing = "BACK")
+    advanceUntilIdle()
+    manager.setVideoConfig(
+        VideoConfigPatch(
+            resolution = VideoResolutionPreset.UHD_4K,
+            fps = 60,
+            hdrMode = VideoHdrMode.HLG10,
+        ),
+    )
+    advanceUntilIdle()
+    assertEquals(StreamBindingMode.VIDEO_ONLY, backend.bindCalls.last().streamBindingMode)
+
+    val started = manager.startGuidedFrameStream(CameraFrameSink {})
+    advanceUntilIdle()
+
+    assertTrue(started.isEnabled)
+    assertTrue(started.isAnalyzerAttached)
+    val guidedBind = backend.bindCalls.last()
+    assertEquals(StreamBindingMode.PHOTO_AND_VIDEO, guidedBind.streamBindingMode)
+    assertEquals(StillCaptureFormat.JPEG, guidedBind.stillOutputFormat)
+    assertTrue(guidedBind.enableImageAnalysis)
+    assertEquals(VideoHdrMode.SDR, manager.getVideoConfig().hdrMode)
+    manager.stopGuidedFrameStream()
+  }
+
+  @Test
   fun `bindWithStreamPolicy falls back gracefully when ImageAnalysis conflicts with 4-stream limits`() {
     var fallbackCalls = 0
     val result =

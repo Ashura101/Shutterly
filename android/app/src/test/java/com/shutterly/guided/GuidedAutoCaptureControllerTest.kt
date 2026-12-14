@@ -266,4 +266,67 @@ class GuidedAutoCaptureControllerTest {
         advanceUntilIdle()
         coVerify(exactly = 2) { manager.capturePhoto(options = options, onShutter = null) }
       }
+
+  @Test
+  fun `rejected manual capture during in-flight capture does not mutate cooldown or snapshot`() =
+      runTest {
+        val trigger = FakeCaptureTrigger()
+        trigger.gate = CompletableDeferred()
+        val controller =
+            GuidedAutoCaptureController(
+                guidanceEngine =
+                    engine(
+                        defaultAutoConfig(
+                            enabled = true,
+                            holdMs = 100L,
+                            countdownMs = 100L,
+                            cooldownMs = 1_000L,
+                        ),
+                    ),
+                captureTrigger = trigger,
+                scope = this,
+            )
+
+        assertTrue(controller.triggerManualCapture(nowMs = 0L))
+        val firstSnapshot = controller.lastSnapshot
+        assertEquals(0L, firstSnapshot?.timestampMs)
+        assertEquals(AutoCaptureState.COOLDOWN, firstSnapshot?.autoCaptureState)
+
+        // Second press while the first capture is still in flight must be a no-op.
+        assertFalse(controller.triggerManualCapture(nowMs = 10L))
+        assertEquals(0L, controller.lastSnapshot?.timestampMs)
+        assertEquals(AutoCaptureState.COOLDOWN, controller.lastSnapshot?.autoCaptureState)
+
+        trigger.gate?.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(1, trigger.calls)
+
+        // Cooldown was latched at t=0 for 1000 ms, so t=1005 expires rather than staying stuck
+        // at a cooldown extended by the rejected press (which would expire at 1010).
+        val afterCooldown = controller.handleObservation(fixtures.observation(timestampMs = 1_005L))
+        assertEquals(AutoCaptureState.ALIGNING, afterCooldown.autoCaptureState)
+      }
+
+  @Test
+  fun `manual shutter clock advances with the same monotonic timeline as frames after sleep`() =
+      runTest {
+        var nowMs = 10_000L
+        val trigger = FakeCaptureTrigger()
+        val controller =
+            GuidedAutoCaptureController(
+                guidanceEngine = engine(defaultAutoConfig(cooldownMs = 1_000L)),
+                captureTrigger = trigger,
+                scope = this,
+                clockMs = { nowMs },
+            )
+
+        assertTrue(controller.triggerManualCapture())
+        advanceUntilIdle()
+        assertEquals(1, trigger.calls)
+
+        nowMs = 11_001L
+        val frame = controller.handleObservation(fixtures.observation(timestampMs = nowMs))
+        assertEquals(AutoCaptureState.ALIGNING, frame.autoCaptureState)
+      }
+
 }

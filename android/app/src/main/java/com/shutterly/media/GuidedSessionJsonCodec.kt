@@ -130,6 +130,7 @@ internal object GuidedSessionJsonCodec {
     sb.appendNullableFloatField("matchScore", attempt.matchScore)
     sb.appendBooleanField("autoCaptured", attempt.autoCaptured)
     sb.appendField("lensFacing", attempt.lensFacing)
+    sb.appendNullableStringField("referenceId", attempt.referenceId)
     sb.append('}')
   }
 
@@ -261,6 +262,7 @@ internal object GuidedSessionJsonCodec {
             } else {
               GuidedAttempt.LENS_FACING_BACK
             },
+        referenceId = map.string("referenceId"),
     )
   }
 

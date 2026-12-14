@@ -13,7 +13,7 @@ Native Android camera, Clicked-inspired guided photography, non-destructive edit
 | **M0** | Foundation, New Architecture Bridge & S25 Diagnostics | Done | [docs/roadmap/00-foundation.md](docs/roadmap/00-foundation.md) |
 | **M1** | Camera Engine, MediaStore/EXIF Storage & Core Camera UI | Phases A–F Complete | [docs/roadmap/01-camera-mvp.md](docs/roadmap/01-camera-mvp.md) |
 | **M2** | Pro Controls, RAW/DNG & Advanced Video | Complete | [docs/roadmap/02-pro-camera.md](docs/roadmap/02-pro-camera.md) |
-| **M3** | Clicked-Inspired Guided Photography & Auto-Capture | Phases A–C Complete (next: Phase D) | [docs/roadmap/03-guided-photography.md](docs/roadmap/03-guided-photography.md) |
+| **M3** | Clicked-Inspired Guided Photography & Auto-Capture | Phases A–E Complete, Phase E AI-review approved (next: Phase F S25 verification) | [docs/roadmap/03-guided-photography.md](docs/roadmap/03-guided-photography.md) |
 | **M4–M6** | Non-Destructive Editor, AI & Beta | Planned | [docs/roadmap/README.md](docs/roadmap/README.md) |
 
 ### What's Implemented (M0 + M1)
@@ -95,6 +95,8 @@ cd android && ./gradlew assembleDebug
 
 ## Verification Gates
 
+> **Standard Workflow:** Every roadmap phase must pass deterministic verification and the bounded read-only Gemini review gate (`./scripts/ai-review-phase.sh`, max 2 rounds) with `PHASE_STATUS: approved` before the phase is marked complete. See `GEMINI.md` / `docs/AI_CODE_REVIEW.md`.
+
 Run these checks before pushing changes or opening a PR:
 
 ```sh
@@ -114,3 +116,4 @@ cd android && ./gradlew testDebugUnitTest assembleDebug
 - [docs/DECISIONS.md](docs/DECISIONS.md) — Architectural Decision Records (ADRs)
 - [docs/CAMERA_CAPABILITY_MATRIX.md](docs/CAMERA_CAPABILITY_MATRIX.md) — Live Samsung Galaxy S25 (`SM-S931B`) hardware capabilities & M1 endurance notes
 - [docs/roadmap/README.md](docs/roadmap/README.md) — Milestone index and checklist workflow
+- [docs/AI_CODE_REVIEW.md](docs/AI_CODE_REVIEW.md) — Automated read-only Gemini phase review runner (`scripts/ai-review-phase.sh`) & DeepSeek → Gemini workflow

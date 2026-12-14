@@ -30,7 +30,7 @@ class GuidedReferenceAnalysisRunnerTest {
     override suspend fun extract(request: ReferenceExtractionRequest): ReferenceExtractionResult {
       requests.add(request)
       return ReferenceExtractionResult.Extracted(
-          ReferenceSignature(landmarks = emptyList(), confidence = 0.8f),
+          ReferenceSignature(landmarks = GuidedTestFixtures.standardPose(), confidence = 0.8f),
       )
     }
   }

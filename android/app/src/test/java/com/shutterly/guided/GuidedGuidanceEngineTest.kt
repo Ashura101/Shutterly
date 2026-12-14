@@ -172,6 +172,32 @@ class GuidedGuidanceEngineTest {
     assertEquals(AutoCaptureState.SEARCHING, noPose.autoCaptureState)
   }
 
+  @Test
+  fun `waist-up frames with occluded legs remain valid when core landmarks are confident`() {
+    val waistUp =
+        fixtures.standardPose().mapIndexed { index, landmark ->
+          if (index in 17..22 || index in 25..32) {
+            landmark.copy(visibility = 0f)
+          } else {
+            landmark
+          }
+        }
+    val reference = fixtures.referenceSignature(landmarks = waistUp)
+    val observation = fixtures.observation(landmarks = waistUp, timestampMs = 50L)
+    assertEquals(1f, observation.confidence, 1e-6f)
+    val waistUpEngine =
+        GuidedGuidanceEngine(
+            reference,
+            GuidedGuidanceConfig(smoothingAlpha = 1f, autoCapture = autoDisabled),
+        )
+
+    val snapshot = waistUpEngine.update(observation).snapshot
+    assertTrue("expected high waist-up score, got ${snapshot.overallScore}", snapshot.overallScore > 0.95f)
+    assertEquals(HorizontalCue.CENTERED, snapshot.horizontalCue)
+    assertEquals(VerticalCue.CENTERED, snapshot.verticalCue)
+    assertTrue(snapshot.confidence >= 0.95f)
+  }
+
   private fun boundsWithCenterX(centerX: Float): NormalizedRect {
     val halfWidth = 0.18f
     return NormalizedRect(

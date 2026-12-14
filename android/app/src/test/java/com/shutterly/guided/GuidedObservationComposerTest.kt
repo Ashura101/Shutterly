@@ -78,6 +78,36 @@ class GuidedObservationComposerTest {
   }
 
   @Test
+  fun `front camera composition swaps left and right landmarks for matching`() {
+    val raw = GuidedTestFixtures.standardPose()
+    val observation =
+        GuidedObservationComposer.compose(
+            frameTimestampMs = 12L,
+            rawLandmarks = raw,
+            faceBounds = GuidedTestFixtures.FRONT_FACE_BOUNDS,
+            personMask = null,
+            frameWidth = 1080,
+            frameHeight = 1440,
+            orientation = FrameOrientation(mirrored = true),
+        )
+
+    assertEquals(
+        1f - raw[GuidedPoseLandmarks.RIGHT_WRIST].x,
+        observation.landmarks[GuidedPoseLandmarks.LEFT_WRIST].x,
+        1e-6f,
+    )
+    assertEquals(
+        1f - raw[GuidedPoseLandmarks.LEFT_WRIST].x,
+        observation.landmarks[GuidedPoseLandmarks.RIGHT_WRIST].x,
+        1e-6f,
+    )
+    assertEquals(
+        raw[GuidedPoseLandmarks.RIGHT_WRIST].visibility,
+        observation.landmarks[GuidedPoseLandmarks.LEFT_WRIST].visibility,
+    )
+  }
+
+  @Test
   fun `empty detections produce a frameless observation without bounds`() {
     val observation =
         GuidedObservationComposer.compose(

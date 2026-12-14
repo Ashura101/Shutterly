@@ -74,10 +74,10 @@ class GuidedReferenceAnalyzerTest {
   }
 
   @Test
-  fun `extracted signatures make the reference ready`() = runTest {
+  fun `extracted signatures with a usable torso frame make the reference ready`() = runTest {
     val signature =
         ReferenceSignature(
-            landmarks = listOf(),
+            landmarks = GuidedTestFixtures.standardPose(),
             faceBounds = NormalizedRect(0.4f, 0.2f, 0.6f, 0.4f),
             confidence = 0.9f,
         )
@@ -92,6 +92,31 @@ class GuidedReferenceAnalyzerTest {
     assertNull(analysis.failureReason)
     assertEquals("ref_1", extractor.lastRequest?.referenceId)
     assertEquals(imageFile, extractor.lastRequest?.imageFile)
+  }
+
+  @Test
+  fun `extracted signatures missing shoulders or hips are rejected as failed`() = runTest {
+    val missingHip =
+        GuidedTestFixtures.withLandmark(
+            GuidedTestFixtures.standardPose(),
+            GuidedPoseLandmarks.LEFT_HIP,
+            0.56f,
+            0.60f,
+            visibility = 0f,
+        )
+    val signature = ReferenceSignature(landmarks = missingHip, confidence = 0.8f)
+    val extractor = FakeFeatureExtractor(ReferenceExtractionResult.Extracted(signature))
+    val analyzer =
+        GuidedReferenceAnalyzer(
+            FakeImageDecoder(ReferenceImageDimensions(4000, 3000)),
+            extractor,
+        )
+
+    val analysis = analyzer.analyze(reference(), tempFolder.newFile("portrait.jpg"))
+
+    assertEquals(ReferenceAnalysisState.FAILED, analysis.state)
+    assertNull(analysis.signature)
+    assertTrue(analysis.failureReason!!.contains("shoulders"))
   }
 
   @Test

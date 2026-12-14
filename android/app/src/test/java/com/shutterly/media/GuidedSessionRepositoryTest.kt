@@ -3,6 +3,7 @@ package com.shutterly.media
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import java.io.ByteArrayInputStream
 import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -28,6 +29,8 @@ class GuidedSessionRepositoryTest {
     val imports = mutableListOf<Triple<String, File, String>>()
     val deletions = mutableListOf<String>()
     var importFailure: Throwable? = null
+    var lastSourceFile: File? = null
+    var lastSourceBytes: ByteArray? = null
 
     override suspend fun importReference(
         sourceFile: File,
@@ -35,6 +38,8 @@ class GuidedSessionRepositoryTest {
         title: String,
     ): StoredReferenceImage {
       importFailure?.let { throw it }
+      lastSourceFile = sourceFile
+      lastSourceBytes = sourceFile.readBytes()
       imports += Triple(referenceId, sourceFile, title)
       return StoredReferenceImage(
           imageUri = "file:///managed/$referenceId/source.jpg",
@@ -62,7 +67,8 @@ class GuidedSessionRepositoryTest {
   )
 
   private fun TestScope.newHarness(
-      storage: FakeReferenceStorage = FakeReferenceStorage()
+      storage: FakeReferenceStorage = FakeReferenceStorage(),
+      stagingDir: File = File(tempFolder.root, "guided_staging"),
   ): Harness {
     val prefsFile = File(tempFolder.root, "guided.preferences_pb")
     val dataStore =
@@ -73,7 +79,13 @@ class GuidedSessionRepositoryTest {
         }
     val clock = Clock()
     return Harness(
-        repository = DataStoreGuidedSessionRepository(dataStore, storage, clock::read),
+        repository =
+            DataStoreGuidedSessionRepository(
+                dataStore = dataStore,
+                referenceStorage = storage,
+                clockMs = clock::read,
+                stagingDir = stagingDir,
+            ),
         storage = storage,
         clock = clock,
         dataStore = dataStore,
@@ -127,6 +139,55 @@ class GuidedSessionRepositoryTest {
 
     assertEquals(DataStoreGuidedSessionRepository.DEFAULT_REFERENCE_TITLE, imported.title)
     assertTrue(imported.tags.isEmpty())
+  }
+
+  @Test
+  fun `importReference from stream stages bytes, keeps display name, and cleans up staging`() =
+      runTest {
+        val storage = FakeReferenceStorage()
+        val stagingDir = File(tempFolder.root, "staging")
+        val harness = newHarness(storage, stagingDir)
+        val bytes = byteArrayOf(9, 8, 7, 6)
+
+        val imported =
+            harness.repository.importReference(
+                ByteArrayInputStream(bytes),
+                ImportGuidedReferenceStreamRequest(
+                    sourceDisplayName = "IMG_0042.HEIC",
+                    title = "Studio",
+                    sourceUri = "content://media/picker/42",
+                    tags = listOf(" Portrait "),
+                ),
+            )
+
+        assertEquals("Studio", imported.title)
+        assertEquals("IMG_0042.HEIC", imported.sourceDisplayName)
+        assertEquals("content://media/picker/42", imported.sourceUri)
+        assertEquals(listOf("Portrait"), imported.tags)
+        assertEquals("file:///managed/${imported.id}/source.jpg", imported.imageUri)
+        assertArrayEquals(bytes, storage.lastSourceBytes)
+        val staged = storage.lastSourceFile
+        assertNotNull(staged)
+        assertTrue(staged!!.name.endsWith(".heic"))
+        assertFalse("staging file should be deleted", staged.exists())
+        assertEquals(1, harness.repository.listReferences().size)
+      }
+
+  @Test
+  fun `importReference from stream derives default title from display name`() = runTest {
+    val storage = FakeReferenceStorage()
+    val harness = newHarness(storage)
+
+    val imported =
+        harness.repository.importReference(
+            ByteArrayInputStream(byteArrayOf(1, 2)),
+            ImportGuidedReferenceStreamRequest(sourceDisplayName = "Vacation.png"),
+        )
+
+    assertEquals("Vacation", imported.title)
+    assertEquals("Vacation.png", imported.sourceDisplayName)
+    assertTrue(storage.lastSourceFile!!.name.endsWith(".png"))
+    assertFalse(storage.lastSourceFile!!.exists())
   }
 
   @Test
@@ -309,29 +370,38 @@ class GuidedSessionRepositoryTest {
       }
 
   @Test
-  fun `selectActiveReference only accepts references bound to the session`() = runTest {
-    val harness = newHarness()
-    val first =
-        harness.repository.importReference(
-            ImportGuidedReferenceRequest(sourceFile = newSourceFile("a.jpg"))
-        )
-    val second =
-        harness.repository.importReference(
-            ImportGuidedReferenceRequest(sourceFile = newSourceFile("b.jpg"))
-        )
-    val session =
-        harness.repository.createSession(
-            CreateGuidedSessionRequest(referenceIds = listOf(first.id, second.id))
-        )
+  fun `selectActiveReference accepts session references and binds newly imported references`() =
+      runTest {
+        val harness = newHarness()
+        val first =
+            harness.repository.importReference(
+                ImportGuidedReferenceRequest(sourceFile = newSourceFile("a.jpg"))
+            )
+        val second =
+            harness.repository.importReference(
+                ImportGuidedReferenceRequest(sourceFile = newSourceFile("b.jpg"))
+            )
+        val session =
+            harness.repository.createSession(
+                CreateGuidedSessionRequest(referenceIds = listOf(first.id, second.id))
+            )
 
-    val selected = harness.repository.selectActiveReference(session.id, " ${second.id} ")
-    assertEquals(second.id, selected.activeReferenceId)
+        val selected = harness.repository.selectActiveReference(session.id, " ${second.id} ")
+        assertEquals(second.id, selected.activeReferenceId)
 
-    val error =
-        runCatching { harness.repository.selectActiveReference(session.id, "ref_foreign") }
-            .exceptionOrNull()
-    assertTrue(error is IllegalArgumentException)
-  }
+        val importedLater =
+            harness.repository.importReference(
+                ImportGuidedReferenceRequest(sourceFile = newSourceFile("c.jpg"))
+            )
+        val switched = harness.repository.selectActiveReference(session.id, importedLater.id)
+        assertEquals(importedLater.id, switched.activeReferenceId)
+        assertEquals(listOf(first.id, second.id, importedLater.id), switched.referenceIds)
+
+        val error =
+            runCatching { harness.repository.selectActiveReference(session.id, "ref_foreign") }
+                .exceptionOrNull()
+        assertTrue(error is IllegalArgumentException)
+      }
 
   @Test
   fun `recordAttempt clamps scores, normalizes lens facing, and blocks completed sessions`() =
@@ -354,10 +424,12 @@ class GuidedSessionRepositoryTest {
                     matchScore = 1.7f,
                     autoCaptured = true,
                     lensFacing = "front",
+                    referenceId = " ${reference.id} ",
                 )
             )
         val attempt = firstAttempt.attempts.single()
         assertEquals("content://media/1", attempt.mediaUri)
+        assertEquals(reference.id, attempt.referenceId)
         assertEquals(1f, attempt.matchScore!!, 0f)
         assertEquals(GuidedAttempt.LENS_FACING_FRONT, attempt.lensFacing)
         assertTrue(attempt.autoCaptured)
@@ -502,6 +574,7 @@ class GuidedSessionRepositoryTest {
                         matchScore = 0.63f,
                         autoCaptured = true,
                         lensFacing = GuidedAttempt.LENS_FACING_FRONT,
+                        referenceId = "ref_1",
                     )
                 ),
             startedAtMs = 15L,

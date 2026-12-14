@@ -61,14 +61,51 @@ object GuidedCoordinateMath {
     return displayX.coerceIn(0f, 1f) to rotatedY.coerceIn(0f, 1f)
   }
 
+  /**
+   * BlazePose left/right landmark pairs that must swap semantic indices after a horizontal mirror.
+   * Mirrored display coordinates flip handedness; without swapping, a live LEFT_WRIST would sit in
+   * the RIGHT_WRIST slot and mirrored front-camera poses would not match reference signatures.
+   */
+  private val MIRROR_SWAP_PAIRS =
+      listOf(
+          1 to 4,
+          2 to 5,
+          3 to 6,
+          7 to 8,
+          9 to 10,
+          GuidedPoseLandmarks.LEFT_SHOULDER to GuidedPoseLandmarks.RIGHT_SHOULDER,
+          GuidedPoseLandmarks.LEFT_ELBOW to GuidedPoseLandmarks.RIGHT_ELBOW,
+          GuidedPoseLandmarks.LEFT_WRIST to GuidedPoseLandmarks.RIGHT_WRIST,
+          17 to 18,
+          19 to 20,
+          21 to 22,
+          GuidedPoseLandmarks.LEFT_HIP to GuidedPoseLandmarks.RIGHT_HIP,
+          GuidedPoseLandmarks.LEFT_KNEE to GuidedPoseLandmarks.RIGHT_KNEE,
+          GuidedPoseLandmarks.LEFT_ANKLE to GuidedPoseLandmarks.RIGHT_ANKLE,
+          29 to 30,
+          31 to 32,
+      )
+
   fun transformLandmarks(
       landmarks: List<NormalizedLandmark>,
       orientation: FrameOrientation,
-  ): List<NormalizedLandmark> =
-      landmarks.map { landmark ->
-        val (x, y) = transformPoint(landmark.x, landmark.y, orientation)
-        landmark.copy(x = x, y = y)
+  ): List<NormalizedLandmark> {
+    val transformed =
+        landmarks.map { landmark ->
+          val (x, y) = transformPoint(landmark.x, landmark.y, orientation)
+          landmark.copy(x = x, y = y)
+        }
+    if (!orientation.mirrored) return transformed
+    val mirrored = transformed.toMutableList()
+    for ((leftIndex, rightIndex) in MIRROR_SWAP_PAIRS) {
+      if (leftIndex < mirrored.size && rightIndex < mirrored.size) {
+        val left = mirrored[leftIndex]
+        mirrored[leftIndex] = mirrored[rightIndex]
+        mirrored[rightIndex] = left
       }
+    }
+    return mirrored
+  }
 
   fun transformRect(rect: NormalizedRect, orientation: FrameOrientation): NormalizedRect {
     val corners =
@@ -106,9 +143,38 @@ object GuidedCoordinateMath {
     return NormalizedRect(left = left, top = top, right = right, bottom = bottom)
   }
 
-  /** Mean landmark visibility (or presence when visibility is absent), clamped to `[0,1]`. */
+  /**
+   * Core upper-body/torso landmarks used for pose confidence. Lower-body and finger points are
+   * excluded so waist-up, seated, or occluded-feet frames are not rejected as low confidence.
+   */
+  private val CORE_CONFIDENCE_INDICES =
+      listOf(
+          GuidedPoseLandmarks.NOSE,
+          GuidedPoseLandmarks.LEFT_SHOULDER,
+          GuidedPoseLandmarks.RIGHT_SHOULDER,
+          GuidedPoseLandmarks.LEFT_ELBOW,
+          GuidedPoseLandmarks.RIGHT_ELBOW,
+          GuidedPoseLandmarks.LEFT_WRIST,
+          GuidedPoseLandmarks.RIGHT_WRIST,
+          GuidedPoseLandmarks.LEFT_HIP,
+          GuidedPoseLandmarks.RIGHT_HIP,
+      )
+
+  /**
+   * Mean landmark visibility (or presence when visibility is absent), clamped to `[0,1]`.
+   *
+   * For full 33-point BlazePose output this averages the upper-body/core landmarks listed in
+   * [CORE_CONFIDENCE_INDICES]; synthetic shorter landmark lists keep averaging all entries.
+   */
   fun confidenceOf(landmarks: List<NormalizedLandmark>): Float {
     if (landmarks.isEmpty()) return 0f
+    if (landmarks.size >= 33) {
+      val sum =
+          CORE_CONFIDENCE_INDICES.sumOf { index ->
+            (landmarks.getOrNull(index)?.visibility ?: 0.5f).toDouble()
+          }
+      return (sum / CORE_CONFIDENCE_INDICES.size).toFloat().coerceIn(0f, 1f)
+    }
     val sum = landmarks.sumOf { (it.visibility ?: 0.5f).toDouble() }
     return (sum / landmarks.size).toFloat().coerceIn(0f, 1f)
   }

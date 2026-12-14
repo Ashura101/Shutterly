@@ -48,3 +48,21 @@ Record major technical choices here when made or revised. Keep entries short: Co
 - **Decision:** Keep matching/guidance/auto-capture as pure Kotlin in `com.shutterly.guided` (`GuidedPoseMatching`, `GuidedGuidance`, `GuidedAutoCapture`) using torso-frame normalized landmarks, EMA smoothing, cue/capture hysteresis, and an explicit state machine. `GuidedAutoCaptureController` launches `CameraSessionManager.capturePhoto` on a native `CoroutineScope` through `CameraSessionManagerCaptureTrigger` (or `forCameraSession`), with manual override sharing the cooldown latch; only compact `GuidanceSnapshot`/`GuidedCaptureOutcome` events leave the engine.
 - **Consequences:** Phase D only maps compact bridge payloads/config and wires engine/controller lifecycles; `com.shutterly.guided` depends on `com.shutterly.camera` (allowed direction), while `camera/` remains free of guided logic. New references require a new engine or `reset()`, and no raw pixels or frames cross JS.
 - **Supersedes:** none.
+
+---
+
+## ADR-008: Native Guided Session Coordinator + Stream Import Behind a Thin Bridge (M3 Phase D)
+- **Status:** Accepted (Milestone 3, Phase D)
+- **Context:** The `NativeGuided` TurboModule must expose reference CRUD/preparation, session lifecycle, auto-capture/guidance configuration, manual override, and throttled events without putting CV/session logic in `bridge/` or sending pixels to JS. The Android Photo Picker also hands back `content://` URIs rather than files.
+- **Decision:** Add `GuidedSessionCoordinator` and `GuidedReferencePreparationService` in `com.shutterly.guided`; `NativeGuidedModule` only validates maps, marshals coroutines, opens reference source streams (`GuidedReferenceSourceOpener` for `content://`/`file:`), and maps compact payloads via `GuidedBridgeMapper`. The coordinator requires a `READY` reference, attaches `GuidedFrameAnalyzer` through `CameraSessionManager.startGuidedFrameStream`, rebuilds the engine/controller on reference/config changes, records completed captures as session attempts, and emits throttled guidance + capture + session events. Reference stream imports stage bytes in cache storage before delegating to the immutable `GuidedReferenceStorage` copy.
+- **Consequences:** Domain logic stays testable on the JVM in `guided/` and `media/`; `bridge/` remains a thin adapter registered in `ShutterlyPackage`. All client payloads are typed and normalized in `src/native/guided.ts`, with explicit `NativeBridgeUnavailableError` handling when the module is absent. Changing settings or active reference resets guidance smoothing/auto-capture latches (intentional). Phase E consumes these wrappers for the Guided Photography UI.
+- **Supersedes:** none (extends ADR-004, ADR-006, ADR-007).
+
+---
+
+## ADR-009: Guided Studio UI + Native Document Picker on the Thin Bridge (M3 Phase E)
+- **Status:** Accepted (Milestone 3, Phase E)
+- **Context:** The Guided Studio needs to pick gallery photos, render a translucent reference overlay over the camera preview, show live pose guidance, and compare attempts without importing camera internals into `src/features/guided/` or passing frames through JS.
+- **Decision:** Keep top-level mode switching in `App.tsx` via shared `AppMode`/`AppModeSwitcher`; keep all overlay transform math in pure `guidedGeometry.ts`; read compact native events through `src/native/guided.ts`; and add `NativeGuided.pickReferenceImage` (Android `ACTION_OPEN_DOCUMENT` via `ActivityEventListener`) so the picker returns only a content URI string to JS. Reference imports still stage/copy through the immutable repository path.
+- **Consequences:** `src/features/guided` imports only `src/shared` and `src/native`, never `src/features/camera`; media bytes remain native-only. Adding the picker method changes `NativeGuidedSpec` codegen, so spec-native changes require `assembleDebug` in addition to unit tests. Cancellation resolves an empty string and invalidation rejects pending picker promises.
+- **Supersedes:** none (extends ADR-001, ADR-008).

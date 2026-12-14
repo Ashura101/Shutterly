@@ -1,5 +1,6 @@
 package com.shutterly.camera
 
+import android.os.SystemClock
 import androidx.camera.core.ImageProxy
 
 /**
@@ -60,7 +61,7 @@ internal enum class FrameAdmission {
  */
 internal class FrameStreamBudget(
     targetFps: Int,
-    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() },
 ) {
   val targetFps: Int = targetFps.coerceIn(MIN_TARGET_FPS, MAX_TARGET_FPS)
 
