@@ -90,11 +90,21 @@ export function describeGuidanceCues(
 export function describePoseCorrection(
   guidance: GuidanceUpdatedEvent | null,
 ): string {
-  const hint = guidance?.poseCorrectionHint?.trim();
-  if (!hint) {
-    return guidance ? 'Pose matches reference' : 'Waiting for live pose…';
+  if (!guidance) {
+    return 'Waiting for live pose…';
   }
-  return hint;
+  const hint = guidance.poseCorrectionHint?.trim();
+  if (hint) {
+    return hint;
+  }
+  const hasActivePoseMatch =
+    guidance.overallScore > 0 ||
+    guidance.distanceCue !== 'UNKNOWN' ||
+    guidance.horizontalCue !== 'UNKNOWN' ||
+    guidance.verticalCue !== 'UNKNOWN';
+  return hasActivePoseMatch
+    ? 'Pose matches reference'
+    : 'Align full torso in frame…';
 }
 
 export function describeAutoCaptureState(

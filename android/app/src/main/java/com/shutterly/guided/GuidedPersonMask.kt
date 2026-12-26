@@ -79,34 +79,80 @@ object PersonMaskSummarizer {
 }
 
 /**
- * Writes a person-only cutout PNG with alpha from a MediaPipe confidence mask. RGB is white so the
- * JS overlay can tint it; alpha carries the mask confidence. Files live in app-managed reference
- * storage and never replace the user's original photo.
+ * Writes a person-only cutout PNG with alpha from a MediaPipe confidence mask. RGB stays the
+ * reference photo's original pixels (so hand placement, clothing, and pose details remain visible);
+ * alpha carries the mask confidence and removes the background. Files live in app-managed
+ * reference storage and never replace the user's original photo.
  */
 object PersonMaskPngWriter {
 
+  /**
+   * Composites source pixels with the mask into ARGB cutout pixels. Mask dimensions may differ
+   * from the source bitmap; each source pixel samples the nearest mask texel by normalized
+   * position so EXIF-oriented/scaled decodes still line up with the person mask.
+   */
+  fun compositeCutoutPixels(
+      sourcePixels: IntArray,
+      sourceWidth: Int,
+      sourceHeight: Int,
+      maskWidth: Int,
+      maskHeight: Int,
+      channels: Int,
+      sample: (Int) -> Float,
+  ): IntArray {
+    if (sourceWidth <= 0 || sourceHeight <= 0 || maskWidth <= 0 || maskHeight <= 0 || channels <= 0) {
+      return IntArray(0)
+    }
+    require(sourcePixels.size >= sourceWidth * sourceHeight) {
+      "sourcePixels must contain sourceWidth * sourceHeight ARGB values."
+    }
+    val output = IntArray(sourceWidth * sourceHeight)
+    for (y in 0 until sourceHeight) {
+      val maskY = (((y + 0.5f) * maskHeight) / sourceHeight).toInt().coerceIn(0, maskHeight - 1)
+      val maskRowBase = maskY * maskWidth * channels
+      for (x in 0 until sourceWidth) {
+        val maskX = (((x + 0.5f) * maskWidth) / sourceWidth).toInt().coerceIn(0, maskWidth - 1)
+        val rawConfidence = sample(maskRowBase + maskX * channels)
+        val confidence = if (rawConfidence.isFinite()) rawConfidence.coerceIn(0f, 1f) else 0f
+        val source = sourcePixels[y * sourceWidth + x]
+        val sourceAlpha = (source ushr 24) and 0xFF
+        val alpha = ((confidence * sourceAlpha.toFloat()).toInt()).coerceIn(0, 255)
+        output[y * sourceWidth + x] = (alpha shl 24) or (source and RGB_MASK)
+      }
+    }
+    return output
+  }
+
   fun write(
       targetFile: File,
-      width: Int,
-      height: Int,
+      sourcePixels: IntArray,
+      sourceWidth: Int,
+      sourceHeight: Int,
+      maskWidth: Int,
+      maskHeight: Int,
       channels: Int,
       sample: (Int) -> Float,
   ): Boolean {
-    if (width <= 0 || height <= 0 || channels <= 0) return false
-    val pixels = IntArray(width * height)
-    for (y in 0 until height) {
-      val rowBase = y * width * channels
-      for (x in 0 until width) {
-        val confidence = sample(rowBase + x * channels).coerceIn(0f, 1f)
-        val alpha = (confidence * 255f).toInt().coerceIn(0, 255)
-        pixels[y * width + x] = (alpha shl 24) or WHITE_RGB
-      }
+    if (sourceWidth <= 0 || sourceHeight <= 0 || maskWidth <= 0 || maskHeight <= 0 || channels <= 0) {
+      return false
     }
+    if (sourcePixels.size < sourceWidth * sourceHeight) return false
+    val pixels =
+        compositeCutoutPixels(
+            sourcePixels = sourcePixels,
+            sourceWidth = sourceWidth,
+            sourceHeight = sourceHeight,
+            maskWidth = maskWidth,
+            maskHeight = maskHeight,
+            channels = channels,
+            sample = sample,
+        )
+    if (pixels.isEmpty()) return false
 
     var bitmap: Bitmap? = null
     return try {
-      bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-      bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+      bitmap = Bitmap.createBitmap(sourceWidth, sourceHeight, Bitmap.Config.ARGB_8888)
+      bitmap.setPixels(pixels, 0, sourceWidth, 0, 0, sourceWidth, sourceHeight)
       targetFile.parentFile?.mkdirs()
       FileOutputStream(targetFile).use { stream ->
         bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
@@ -120,5 +166,5 @@ object PersonMaskPngWriter {
     }
   }
 
-  private const val WHITE_RGB = 0x00FFFFFF
+  private const val RGB_MASK = 0x00FFFFFF
 }

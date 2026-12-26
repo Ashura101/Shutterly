@@ -37,6 +37,18 @@ class MediaPipeReferenceFeatureExtractor(
                 )
 
         try {
+          // MediaPipe closes the MPImage wrapping this bitmap after inference, so snapshot pixels
+          // up front for the person cutout that is written afterwards.
+          val sourceWidth = bitmap.width
+          val sourceHeight = bitmap.height
+          val sourcePixels =
+              if (sourceWidth > 0 && sourceHeight > 0) {
+                IntArray(sourceWidth * sourceHeight).also { pixels ->
+                  bitmap.getPixels(pixels, 0, sourceWidth, 0, 0, sourceWidth, sourceHeight)
+                }
+              } else {
+                IntArray(0)
+              }
           val detection =
               runCatching { poseEngineFactory(poseConfig).use { it.detectImage(bitmap) } }
                   .getOrElse { throwable ->
@@ -64,7 +76,14 @@ class MediaPipeReferenceFeatureExtractor(
 
           val faceBounds =
               runCatching { faceDetectorFactory().use { it.detect(bitmap) } }.getOrNull()
-          val personMaskUri = writePersonMask(request, detection.personMask)
+          val personMaskUri =
+              writePersonMask(
+                  request = request,
+                  sourcePixels = sourcePixels,
+                  sourceWidth = sourceWidth,
+                  sourceHeight = sourceHeight,
+                  mask = detection.personMask,
+              )
           val signature =
               ReferenceSignature(
                   landmarks = landmarks,
@@ -80,12 +99,15 @@ class MediaPipeReferenceFeatureExtractor(
               "Reference analysis failed: ${throwable.message ?: throwable.javaClass.simpleName}",
           )
         } finally {
-          bitmap.recycle()
+          if (!bitmap.isRecycled) bitmap.recycle()
         }
       }
 
   private fun writePersonMask(
       request: ReferenceExtractionRequest,
+      sourcePixels: IntArray,
+      sourceWidth: Int,
+      sourceHeight: Int,
       mask: PersonMaskData?,
   ): String? {
     if (mask == null) return null
@@ -96,8 +118,11 @@ class MediaPipeReferenceFeatureExtractor(
     val written =
         PersonMaskPngWriter.write(
             targetFile = target,
-            width = mask.width,
-            height = mask.height,
+            sourcePixels = sourcePixels,
+            sourceWidth = sourceWidth,
+            sourceHeight = sourceHeight,
+            maskWidth = mask.width,
+            maskHeight = mask.height,
             channels = mask.channels,
             sample = mask::sample,
         )

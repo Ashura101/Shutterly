@@ -127,3 +127,22 @@ Queried via `ExtensionsManager.getInstanceAsync(...)` across `ProcessCameraProvi
   - Detected live USB-C microphone (`USB-Audio - AB13X USB Audio`) with `Auto (External Priority)` routing and automatic fallback to `SM-S931B (BUILTIN)` on disconnect.
   - Recorded `SHT_20261213_002556_608.mp4` (`HEVC Main 10`, `yuv420p10le`, `bt2020nc` / `arib-std-b67` HLG10, `59.98 fps`, `75.2 Mbps`, AAC `48 kHz` stereo) and `SHT_20261213_002644_569.mp4` (`H.264`, `59.98 fps`). Note: under `60 fps` target frame rate, CameraX `QualitySelector` resolved `Preview + VideoCapture` to `1920×1080` (vs `4K` at `30 fps`).
   - Custom presets persisted in `ProPresetsStore` across `am force-stop` cold restart and restored cleanly (`BottomSheetModal` updated with `KeyboardAvoidingView` for soft-keyboard clearance).
+
+---
+
+## 10. Milestone 3 Guided Photography Hardware Observations (`2026-12-15` / `2026-12-26`)
+
+- **Reference Import, Cutout & Immutability (`SM-S931B`):**
+  - `ACTION_OPEN_DOCUMENT` picker import copies the source into app-managed `files/guided/references/<id>/` without mutating the original (SHA-256 of `Download/GuidedTest/guided-ref-man.jpg` unchanged before/after; managed copy matches source hash).
+  - Full-body standing reference (`600×853`) analyzed to `READY` (`100%` pose confidence) with `thumb.jpg` and `person_mask.png` (`600×853` RGBA) generated; the cutout preserves the photo's original RGB pixels with mask confidence as alpha (no white silhouette).
+  - Pose extraction requires visible shoulders and hips; a waist-up street portrait failed analysis with retryable `Analysis Failed` rather than crashing.
+- **Guided Overlay & Lens Switching:**
+  - Full-image and person-only overlay modes, opacity (`10%–100%`), scale, `±90°`/rotation, X/Y offset, drag, and reset verified in Guided mode.
+  - Overlay stays rendered across rear (`cameraId=0`) and front (`cameraId=1`) preview switching; front-camera landmarks are mirrored/swapped in native coordinates per Phase E fix.
+- **Guided Session, Captures & Compare:**
+  - Three manual guided captures saved to `Pictures/Shutterly` as `4080×3060` JPEG (~`4.1 MB` each) and grouped into one session (`2026-12-15`); four additional captures (`4000×3000` JPEG, ~`2.2 MB` each) recorded on `2026-12-26` with `Compare (4)`. Session Compare displayed attempt navigation, manual/rear badges, split reveal, and side-by-side panes.
+- **Standalone Offline Release APK & Performance (`2026-12-26`):**
+  - Standalone debug-signed `app-release.apk` (`141 MB`, all ABIs, bundling `assets/index.android.bundle` + `assets/models/pose_landmarker_lite.task`) launched offline with zero Metro while preserving existing reference data.
+  - **Preview FPS (`SurfaceFlinger --latency`):** **`30.0 FPS`** (`refresh_hz=60.0`, `avg_delta_ms=33.3 ms`, `max_delta_ms=50.0 ms`); UI `gfxinfo`: `2.11%` janky (`p50=5 ms`, `p90=6 ms`, `p95=9 ms`, `p99=32 ms`).
+  - **Guided CV Analysis (`GuidedFrameAnalyzer`, `640×480` `ImageAnalysis`):** **`14.4–14.9 FPS`** (`avg 32.5–45.1 ms` per frame) after fixing recycled-bitmap dimension reads (`0` warnings) and raising `DEFAULT_FACE_DETECTION_INTERVAL_MS` from `250 ms` → `1_000 ms` (`~1.03 s` actual cadence). Because `FrameStreamBudget` sets `DEFAULT_TARGET_FPS = 20` (`minIntervalMs = 50 ms`), a `30 FPS` camera stream naturally caps delivered frames at `15.0 FPS` (`66.7 ms` spacing).
+  - **Live Acceptance:** User confirmed Airplane Mode live pose estimation/cues and stability-gated auto-capture (without duplicate spam under noisy motion) working on S25.

@@ -70,15 +70,15 @@ function setupMocks() {
     PermissionsAndroid.RESULTS.GRANTED,
   );
   jest.spyOn(camera, 'isNativeCameraAvailable').mockReturnValue(true);
-  jest.spyOn(camera, 'startCameraPreview').mockResolvedValue({
+  jest.spyOn(camera, 'startCameraPreview').mockImplementation(async options => ({
     isPreviewActive: true,
-    activeCameraId: '0',
-    lensFacing: 'BACK',
+    activeCameraId: options?.lensFacing === 'FRONT' ? '1' : '0',
+    lensFacing: options?.lensFacing === 'FRONT' ? 'FRONT' : 'BACK',
     hasAttachedSurface: true,
     hasBoundImageCapture: true,
     hasBoundVideoCapture: true,
     sessionState: 'PREVIEWING',
-  });
+  }));
   jest.spyOn(camera, 'stopCameraPreview').mockResolvedValue({
     isPreviewActive: false,
     hasAttachedSurface: false,
@@ -301,6 +301,68 @@ describe('GuidedScreen', () => {
     expect(
       renderer?.root.findByProps({ testID: 'guided-compare-empty' }),
     ).toBeDefined();
+
+    await ReactTestRenderer.act(async () => {
+      renderer?.unmount();
+    });
+  });
+
+  it('keeps the reference overlay available on both rear and front cameras', async () => {
+    setupMocks();
+    let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+    await ReactTestRenderer.act(async () => {
+      renderer = ReactTestRenderer.create(<GuidedScreen />);
+      for (let i = 0; i < 8; i += 1) {
+        await Promise.resolve();
+      }
+    });
+
+    expect(
+      renderer?.root.findByProps({ testID: 'guided-flip-camera-button' })
+        .props.accessibilityLabel,
+    ).toBe('Switch camera, currently back');
+    expect(
+      renderer?.root.findByProps({ testID: 'guided-reference-overlay-image' })
+        .props.source,
+    ).toEqual({ uri: 'file:///managed/ref_1/source.jpg' });
+
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root
+        .findByProps({ testID: 'guided-flip-camera-button' })
+        .props.onPress();
+      for (let i = 0; i < 8; i += 1) {
+        await Promise.resolve();
+      }
+    });
+
+    expect(camera.startCameraPreview).toHaveBeenLastCalledWith({
+      lensFacing: 'FRONT',
+    });
+    expect(
+      renderer?.root.findByProps({ testID: 'guided-flip-camera-button' })
+        .props.accessibilityLabel,
+    ).toBe('Switch camera, currently front');
+    expect(
+      renderer?.root.findByProps({ testID: 'guided-reference-overlay-image' })
+        .props.source,
+    ).toEqual({ uri: 'file:///managed/ref_1/source.jpg' });
+
+    await ReactTestRenderer.act(async () => {
+      await renderer?.root
+        .findByProps({ testID: 'guided-flip-camera-button' })
+        .props.onPress();
+      for (let i = 0; i < 8; i += 1) {
+        await Promise.resolve();
+      }
+    });
+
+    expect(camera.startCameraPreview).toHaveBeenLastCalledWith({
+      lensFacing: 'BACK',
+    });
+    expect(
+      renderer?.root.findByProps({ testID: 'guided-reference-overlay-image' })
+        .props.source,
+    ).toEqual({ uri: 'file:///managed/ref_1/source.jpg' });
 
     await ReactTestRenderer.act(async () => {
       renderer?.unmount();
