@@ -87,6 +87,19 @@ describe('ReferenceOverlay', () => {
     expect(image?.props.accessibilityLabel).toBe(
       'Person-only reference overlay',
     );
+    expect(image?.props.style).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          opacity: 0.7,
+          transform: [
+            { translateX: 20 },
+            { translateY: -10 },
+            { rotate: '15deg' },
+            { scale: 1.5 },
+          ],
+        }),
+      ]),
+    );
 
     await ReactTestRenderer.act(async () => {
       renderer?.update(

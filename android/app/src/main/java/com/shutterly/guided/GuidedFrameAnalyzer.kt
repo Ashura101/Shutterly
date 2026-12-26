@@ -21,7 +21,7 @@ data class GuidedFrameAnalyzerConfig(
     val mirrorFrontCameraLandmarks: Boolean = true,
 ) {
   companion object {
-    const val DEFAULT_FACE_DETECTION_INTERVAL_MS = 250L
+    const val DEFAULT_FACE_DETECTION_INTERVAL_MS = 1_000L
   }
 }
 
@@ -78,6 +78,9 @@ class GuidedFrameAnalyzer(
   private var lastFaceDetectionAtMs: Long = Long.MIN_VALUE
   private var cachedFaceBounds: NormalizedRect? = null
   private var lastPoseTimestampMs: Long = Long.MIN_VALUE
+  private var perfWindowStartMs: Long = Long.MIN_VALUE
+  private var perfWindowFrames: Int = 0
+  private var perfWindowTotalMs: Long = 0L
 
   @Volatile private var closed = false
 
@@ -116,6 +119,9 @@ class GuidedFrameAnalyzer(
         }
 
     val upright = rotateUpright(source, frame.rotationDegrees)
+    // Capture dimensions before MediaPipe wraps/closes the bitmap, which may recycle it.
+    val frameWidth = upright.width
+    val frameHeight = upright.height
     try {
       val nowMs = clockMs()
       val faceBounds = updateFaceBounds(upright, nowMs)
@@ -150,11 +156,12 @@ class GuidedFrameAnalyzer(
               rawLandmarks = detection?.landmarks.orEmpty(),
               faceBounds = faceBounds,
               personMask = personMask,
-              frameWidth = upright.width,
-              frameHeight = upright.height,
+              frameWidth = frameWidth,
+              frameHeight = frameHeight,
               orientation = orientation,
           ),
       )
+      recordPerfSample(nowMs, clockMs() - nowMs)
     } finally {
       if (!upright.isRecycled) upright.recycle()
     }
@@ -187,6 +194,24 @@ class GuidedFrameAnalyzer(
         .also { rotated -> if (rotated !== source) source.recycle() }
   }
 
+  private fun recordPerfSample(startMs: Long, elapsedMs: Long) {
+    if (!Log.isLoggable(TAG, Log.DEBUG)) return
+    if (perfWindowStartMs == Long.MIN_VALUE) {
+      perfWindowStartMs = startMs
+    }
+    perfWindowFrames += 1
+    perfWindowTotalMs += elapsedMs.coerceAtLeast(0L)
+    val windowMs = startMs - perfWindowStartMs
+    if (windowMs >= PERF_LOG_INTERVAL_MS) {
+      val fps = if (windowMs > 0L) perfWindowFrames * 1000f / windowMs else 0f
+      val avgMs = perfWindowTotalMs.toFloat() / perfWindowFrames
+      Log.d(TAG, "Guided analysis: %.1f FPS (avg %.1f ms, %d frames)".format(fps, avgMs, perfWindowFrames))
+      perfWindowStartMs = startMs
+      perfWindowFrames = 0
+      perfWindowTotalMs = 0L
+    }
+  }
+
   @Synchronized
   override fun close() {
     closed = true
@@ -198,5 +223,6 @@ class GuidedFrameAnalyzer(
 
   companion object {
     private const val TAG = "GuidedFrameAnalyzer"
+    private const val PERF_LOG_INTERVAL_MS = 2_000L
   }
 }

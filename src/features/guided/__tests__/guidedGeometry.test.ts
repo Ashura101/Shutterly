@@ -181,6 +181,17 @@ describe('guided guidance copy and overlay source resolution', () => {
       'Move down',
     ]);
     expect(describePoseCorrection(null)).toBe('Waiting for live pose…');
+    expect(
+      describePoseCorrection({
+        ...guidance,
+        overallScore: 0,
+        confidence: 0.47,
+        distanceCue: 'UNKNOWN',
+        horizontalCue: 'UNKNOWN',
+        verticalCue: 'UNKNOWN',
+        poseCorrectionHint: undefined,
+      }),
+    ).toBe('Align full torso in frame…');
     expect(describePoseCorrection({ ...guidance, poseCorrectionHint: '' })).toBe(
       'Pose matches reference',
     );

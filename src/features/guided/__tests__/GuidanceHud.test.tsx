@@ -205,6 +205,32 @@ describe('LiveGuidanceHud', () => {
       renderer?.unmount();
     });
   });
+
+  it('prompts for full torso framing when guidance has no matched pose', async () => {
+    const { props } = renderHud({
+      guidance: guidance({
+        overallScore: 0,
+        confidence: 0.47,
+        distanceCue: 'UNKNOWN',
+        horizontalCue: 'UNKNOWN',
+        verticalCue: 'UNKNOWN',
+        poseCorrectionHint: undefined,
+        autoCaptureState: 'SEARCHING',
+      }),
+      autoCaptureEnabled: true,
+    });
+    let renderer: ReactTestRenderer.ReactTestRenderer | undefined;
+    await ReactTestRenderer.act(async () => {
+      renderer = ReactTestRenderer.create(<LiveGuidanceHud {...props} />);
+    });
+    expect(
+      renderer?.root.findByProps({ testID: 'guided-pose-hint' }).props
+        .children,
+    ).toBe('Align full torso in frame…');
+    await ReactTestRenderer.act(async () => {
+      renderer?.unmount();
+    });
+  });
 });
 
 describe('GuidedPermissionView', () => {
